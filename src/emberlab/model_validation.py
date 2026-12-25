@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -20,6 +23,7 @@ from emberlab.damping import (
 )
 from emberlab.data import QualityFlag, Session
 from emberlab.identification import (
+    DEFAULT_MIN_RELATIVE_VARIATION,
     FirstOrderIdentificationResult,
     FirstOrderModel,
     FirstOrderUncertainty,
@@ -37,6 +41,10 @@ MODEL_VALIDATION_METHOD = "holdout_model_validation"
 MODEL_VALIDATION_ALGORITHM_VERSION = "0.1.0"
 DEFAULT_MIN_VALIDATION_SAMPLES = 4
 OVERLAP_TIME_EPS = 1e-12
+DUPLICATE_VALUE_REL_TOL = 1e-12
+DUPLICATE_VALUE_ABS_TOL = 1e-12
+MIN_SHIFTED_DUPLICATE_RUN = 4
+HALF_FLOAT64_MAX = 0.5 * sys.float_info.max
 VALID_INITIAL_OUTPUT_MODES = frozenset({"first_sample", "model_steady_state", "explicit"})
 FAILED_CHECK_BLOCK_REASON: dict[str, str] = {
     "rmse": "rmse_exceeded",
@@ -55,6 +63,7 @@ OverlapScope = Literal[
     "same_dataset",
     "same_session",
     "same_source_ref",
+    "duplicate_samples",
 ]
 CheckOperator = Literal["<=", ">="]
 IdentifiableResult = FirstOrderIdentificationResult | DampingEstimationResult
@@ -65,11 +74,32 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _readonly_float_array(data: object) -> np.ndarray:
-    """构造不可写 float64 NumPy 数组。"""
-    arr = np.asarray(data, dtype=np.float64)
-    arr.flags.writeable = False
-    return arr
+def _immutable_array(data: object, dtype: object) -> np.ndarray:
+    """构造与入参解耦且底层 bytes 缓冲不可恢复写权限的只读 NumPy 数组。"""
+    copied = np.array(data, dtype=dtype, copy=True)
+    raw_bytes = copied.tobytes()
+    return np.frombuffer(raw_bytes, dtype=copied.dtype).reshape(copied.shape)
+
+
+def _immutable_float_array(data: object) -> np.ndarray:
+    """构造独立不可写 float64 NumPy 数组。"""
+    return _immutable_array(data, np.float64)
+
+
+def _clone_immutable_signal(signal: ValidatedSignal) -> ValidatedSignal:
+    """深拷贝 ValidatedSignal 并将其全部数组字段绑定到独立不可写底层缓冲。"""
+    return ValidatedSignal(
+        channel_id=signal.channel_id,
+        declaration=signal.declaration,
+        declaration_source=signal.declaration_source,
+        unit=signal.unit,
+        quantity=signal.quantity,
+        raw_values=tuple(signal.raw_values),
+        physical_values=_immutable_float_array(signal.physical_values),
+        source_timestamps=_immutable_float_array(signal.source_timestamps),
+        interpolated_mask=_immutable_array(signal.interpolated_mask, np.bool_),
+        valid_mask=_immutable_array(signal.valid_mask, np.bool_),
+    )
 
 
 def _json_float_list(arr: np.ndarray) -> list[float | None]:
@@ -87,6 +117,14 @@ def _append_unique(items: list[str], value: str) -> None:
         items.append(value)
 
 
+def _normalize_source_ref(source_ref: str) -> str:
+    """规范化数据源引用，使等价本地文件路径可稳定比对。"""
+    cleaned = source_ref.strip()
+    if not cleaned or "://" in cleaned:
+        return cleaned
+    return os.path.normcase(str(Path(cleaned).expanduser().resolve(strict=False)))
+
+
 def _validate_finite_float(value: object, name: str) -> float:
     """校验参数为有限非布尔浮点数。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -100,15 +138,28 @@ def _validate_finite_float(value: object, name: str) -> float:
     return numeric
 
 
+def _safe_half_span(values: np.ndarray) -> float:
+    """按 0.5*max - 0.5*min 计算半跨度，避免满量程相减溢出。"""
+    if values.size == 0:
+        return 0.0
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        hi = float(np.max(values))
+        lo = float(np.min(values))
+        return 0.5 * hi - 0.5 * lo
+
+
 def _scaled_rms(values: np.ndarray) -> float:
     """按最大绝对值预缩放计算均方根，覆盖直至 float64 上限且不溢出。"""
-    abs_max = float(np.max(np.abs(values)))
-    if abs_max == 0.0:
+    if values.size == 0:
         return 0.0
-    if not math.isfinite(abs_max):
-        return float("nan")
-    scaled = values / abs_max
-    return abs_max * float(np.sqrt(np.mean(scaled**2)))
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        abs_max = float(np.max(np.abs(values)))
+        if abs_max == 0.0:
+            return 0.0
+        if not math.isfinite(abs_max):
+            return float("nan")
+        scaled = values / abs_max
+        return abs_max * float(np.sqrt(np.mean(scaled**2)))
 
 
 @dataclass(frozen=True)
@@ -209,6 +260,7 @@ class ValidationMetrics:
     r2: float | None
     unit: str
     sample_count: int
+    excluded_initial_sample: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的留出验证指标字典。"""
@@ -220,6 +272,7 @@ class ValidationMetrics:
             "r2": self.r2,
             "unit": self.unit,
             "sample_count": self.sample_count,
+            "excluded_initial_sample": self.excluded_initial_sample,
         }
 
 
@@ -614,11 +667,291 @@ def _check_same_stream_preprocessing(
     return changed
 
 
+def _sample_pair_matches(
+    y_a: float,
+    y_b: float,
+    u_a: float | None,
+    u_b: float | None,
+) -> bool:
+    """判断两条对齐样本的物理输出及可选输入是否在浮点精度内完全重合。"""
+    if not (math.isfinite(y_a) and math.isfinite(y_b)):
+        return False
+    if not math.isclose(
+        y_a, y_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=DUPLICATE_VALUE_ABS_TOL
+    ):
+        return False
+    if u_a is None or u_b is None:
+        return True
+    if not (math.isfinite(u_a) and math.isfinite(u_b)):
+        return False
+    return math.isclose(
+        u_a, u_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=DUPLICATE_VALUE_ABS_TOL
+    )
+
+
+def _detect_same_timestamp_duplicates(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+) -> tuple[float, float] | None:
+    """检测换名重导后同时间戳的完整副本或含动态变化的重复样本区间。"""
+    fit_lookup: dict[int, list[int]] = {}
+    for idx in range(int(fit_ts.size)):
+        ts_val = float(fit_ts[idx])
+        if not math.isfinite(ts_val):
+            continue
+        key = round(ts_val * 1e9)
+        fit_lookup.setdefault(key, []).append(idx)
+
+    matched_ts: list[float] = []
+    matched_y: list[float] = []
+    for jdx in range(int(val_ts.size)):
+        ts_val = float(val_ts[jdx])
+        if not math.isfinite(ts_val):
+            continue
+        candidates = fit_lookup.get(round(ts_val * 1e9), ())
+        u_b = float(val_u[jdx]) if val_u is not None else None
+        y_b = float(val_y[jdx])
+        found = any(
+            abs(float(fit_ts[idx]) - ts_val) <= OVERLAP_TIME_EPS
+            and _sample_pair_matches(
+                float(fit_y[idx]),
+                y_b,
+                float(fit_u[idx]) if fit_u is not None else None,
+                u_b,
+            )
+            for idx in candidates
+        )
+        if found:
+            matched_ts.append(ts_val)
+            matched_y.append(y_b)
+
+    if not matched_ts:
+        return None
+    if len(matched_ts) == int(val_ts.size):
+        return (min(matched_ts), max(matched_ts))
+    if len(matched_ts) < 2:
+        return None
+    matched_arr = np.asarray(matched_y, dtype=np.float64)
+    half_span = _safe_half_span(matched_arr)
+    abs_max = float(np.max(np.abs(matched_arr)))
+    if half_span > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * max(1.0, abs_max):
+        return (min(matched_ts), max(matched_ts))
+    return None
+
+
+def _run_matches_at(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+    fit_start: int,
+    val_start: int,
+) -> int:
+    """从给定起点计算相对时间步长与物理值连续一致的动态样本长度。"""
+    max_len = min(int(fit_ts.size) - fit_start, int(val_ts.size) - val_start)
+    if max_len < MIN_SHIFTED_DUPLICATE_RUN:
+        return 0
+    t0_fit = float(fit_ts[fit_start])
+    t0_val = float(val_ts[val_start])
+    matched = 0
+    for offset in range(max_len):
+        dt_fit = float(fit_ts[fit_start + offset]) - t0_fit
+        dt_val = float(val_ts[val_start + offset]) - t0_val
+        if not math.isclose(dt_fit, dt_val, rel_tol=1e-9, abs_tol=1e-9):
+            break
+        ok = _sample_pair_matches(
+            float(fit_y[fit_start + offset]),
+            float(val_y[val_start + offset]),
+            float(fit_u[fit_start + offset]) if fit_u is not None else None,
+            float(val_u[val_start + offset]) if val_u is not None else None,
+        )
+        if not ok:
+            break
+        matched += 1
+    return matched
+
+
+def _find_shifted_match_from_candidates(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+    candidates: Sequence[int],
+    val_start: int,
+) -> tuple[float, float] | None:
+    """在候选拟合起点中查找连续动态重合片段，命中时返回留出区间。"""
+    for fit_start in candidates:
+        run_len = _run_matches_at(
+            fit_ts, fit_y, fit_u, val_ts, val_y, val_u, fit_start, val_start
+        )
+        if run_len < MIN_SHIFTED_DUPLICATE_RUN:
+            continue
+        seg_y = val_y[val_start : val_start + run_len]
+        abs_max = float(np.max(np.abs(seg_y)))
+        if _safe_half_span(seg_y) > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * max(1.0, abs_max):
+            return (float(val_ts[val_start]), float(val_ts[val_start + run_len - 1]))
+    return None
+
+
+def _detect_shifted_dynamic_duplicates(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+) -> tuple[float, float] | None:
+    """检测平移时间轴后的换名复制片段（连续 >= 4 个含动态变化的精确重合样本）。"""
+    if fit_ts.size < MIN_SHIFTED_DUPLICATE_RUN or val_ts.size < MIN_SHIFTED_DUPLICATE_RUN:
+        return None
+    fit_by_y: dict[float, list[int]] = {}
+    for idx in range(int(fit_y.size) - MIN_SHIFTED_DUPLICATE_RUN + 1):
+        val = float(fit_y[idx])
+        if not math.isfinite(val):
+            continue
+        fit_by_y.setdefault(round(val, 9), []).append(idx)
+
+    limit_v = int(val_y.size) - MIN_SHIFTED_DUPLICATE_RUN + 1
+    for jdx in range(limit_v):
+        y_val = float(val_y[jdx])
+        if not math.isfinite(y_val):
+            continue
+        matched = _find_shifted_match_from_candidates(
+            fit_ts, fit_y, fit_u, val_ts, val_y, val_u, fit_by_y.get(round(y_val, 9), ()), jdx
+        )
+        if matched is not None:
+            return matched
+    return None
+
+
+def _detect_duplicate_recording_samples(
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+) -> tuple[float, float] | None:
+    """针对不同标识/换名来源的录制数据，基于样本内容指纹识别直接重放或片段复制。"""
+    if meta.timestamps.size == 0 or validation_io.timestamps.size == 0:
+        return None
+    fit_y = meta.output_snapshot.physical_values
+    val_y = validation_io.output.physical_values
+    fit_u = meta.input_snapshot.physical_values if meta.input_snapshot is not None else None
+    val_u = (
+        validation_io.actual_input.physical_values
+        if validation_io.actual_input is not None
+        else None
+    )
+    if (fit_u is None) != (val_u is None):
+        fit_u = None
+        val_u = None
+
+    same_ts_ov = _detect_same_timestamp_duplicates(
+        meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
+    )
+    if same_ts_ov is not None:
+        return same_ts_ov
+    return _detect_shifted_dynamic_duplicates(
+        meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
+    )
+
+
+def _resolve_stream_scope(
+    *,
+    independent_runs: bool,
+    same_dataset: bool,
+    same_session: bool,
+    same_source_ref: bool,
+) -> OverlapScope:
+    """根据共享维度确定同数据源流的重叠作用域标签。"""
+    if same_dataset and independent_runs:
+        return "same_dataset"
+    if not independent_runs:
+        return "same_run"
+    if same_session:
+        return "same_session"
+    if same_source_ref:
+        return "same_source_ref"
+    return "same_source_ref"
+
+
+def _evaluate_same_stream_overlap(
+    *,
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+    stream_scope: OverlapScope,
+    fit_aligned_range: tuple[float, float] | None,
+    val_aligned_range: tuple[float, float] | None,
+    fit_span: tuple[float, float] | None,
+    val_span: tuple[float, float] | None,
+    reasons: list[str],
+    diagnostics: list[str],
+    remediations: list[str],
+) -> tuple[bool, bool, OverlapScope, tuple[float, float] | None]:
+    """核查同一数据流内的对齐区间、窗口边界、源时间戳越界与预处理一致性。"""
+    overlap_detected = False
+    leakage_detected = False
+    overlap_scope: OverlapScope = "none"
+    overlap_interval: tuple[float, float] | None = None
+
+    aligned_ov = _interval_overlap(fit_aligned_range, val_aligned_range)
+    window_ov = _interval_overlap(fit_span, validation_io.window_time_range)
+    effective_ov = _interval_overlap(fit_span, val_span)
+
+    if aligned_ov is not None:
+        overlap_detected = True
+        leakage_detected = True
+        overlap_scope = stream_scope
+        overlap_interval = aligned_ov
+        _append_unique(reasons, "interval_overlap")
+        diagnostics.append(
+            f"拟合与留出段来自同一数据源且对齐时间区间存在重叠或端点相接 "
+            f"[{aligned_ov[0]:.6g}, {aligned_ov[1]:.6g}]。"
+        )
+    elif window_ov is not None:
+        overlap_detected = True
+        leakage_detected = True
+        overlap_scope = stream_scope
+        overlap_interval = window_ov
+        _append_unique(reasons, "window_range_overlap")
+        diagnostics.append(
+            f"留出冻结窗口时间范围侵入拟合区间 [{window_ov[0]:.6g}, {window_ov[1]:.6g}]，"
+            "拒绝在可能泄漏边界样本的窗口上验证。"
+        )
+    elif effective_ov is not None:
+        overlap_detected = True
+        leakage_detected = True
+        overlap_scope = stream_scope
+        overlap_interval = effective_ov
+        _append_unique(reasons, "preprocessing_alignment_leakage")
+        diagnostics.append(
+            "留出段预处理对齐的源时间戳侵入拟合区间 "
+            f"[{effective_ov[0]:.6g}, {effective_ov[1]:.6g}]，存在跨界信息泄漏。"
+        )
+
+    if overlap_detected:
+        remediations.append("确保留出窗口与拟合区间之间保留明确时间间隔，或改用另一次独立实测运行。")
+
+    preproc_changed = _check_same_stream_preprocessing(
+        meta, validation_io, reasons, diagnostics, remediations
+    )
+    if preproc_changed:
+        leakage_detected = True
+        overlap_scope = stream_scope if overlap_scope == "none" else overlap_scope
+
+    return (overlap_detected, leakage_detected, overlap_scope, overlap_interval)
+
+
 def _check_overlap_and_leakage(
     meta: _IdentificationMeta,
     validation_io: IOValidationResult,
 ) -> tuple[OverlapReport, list[str], list[str], list[str]]:
-    """核查拟合段与留出段的独立性、区间重叠、对齐源时间戳越界及同流预处理一致性。"""
+    """核查拟合段与留出段的独立性、来源/内容重放、区间重叠及同流预处理一致性。"""
     independent_runs = meta.run_id != validation_io.run_id
     same_io = meta.io_validation_id == validation_io.validation_id
     same_win = meta.window_snapshot_id == validation_io.window_snapshot_id
@@ -631,13 +964,27 @@ def _check_overlap_and_leakage(
         meta.session.session_id == validation_io.session.session_id
         and meta.session.source_id == validation_io.session.source_id
     )
-    same_source_ref = (
-        meta.source_ref == validation_io.source_ref
-        and meta.session.session_id == validation_io.session.session_id
+    both_recordings = (
+        meta.session.source_kind == "recording"
+        and validation_io.session.source_kind == "recording"
+    )
+    norm_ref_match = _normalize_source_ref(meta.source_ref) == _normalize_source_ref(
+        validation_io.source_ref
+    )
+    same_source_ref = norm_ref_match and (
+        both_recordings or meta.session.session_id == validation_io.session.session_id
+    )
+    same_recording_source_id = (
+        both_recordings and meta.session.source_id == validation_io.session.source_id
     )
     same_stream = (
-        same_io or same_win or (not independent_runs) or same_dataset or same_session
+        same_io
+        or same_win
+        or (not independent_runs)
+        or same_dataset
+        or same_session
         or same_source_ref
+        or same_recording_source_id
     )
 
     fit_aligned_range = meta.time_range
@@ -691,60 +1038,44 @@ def _check_overlap_and_leakage(
         diagnostics.append("留出验证复用了拟合阶段的冻结窗口快照，无法验证模型泛化能力。")
         remediations.append("冻结独立于拟合区间的新窗口或使用另一次实测运行。")
     elif same_stream:
-        stream_scope: OverlapScope = (
-            "same_dataset"
-            if (same_dataset and independent_runs)
-            else ("same_run" if not independent_runs else (
-                "same_session" if same_session else "same_source_ref"
-            ))
+        stream_scope = _resolve_stream_scope(
+            independent_runs=independent_runs,
+            same_dataset=same_dataset,
+            same_session=same_session,
+            same_source_ref=same_source_ref or same_recording_source_id,
         )
-        aligned_ov = _interval_overlap(fit_aligned_range, val_aligned_range)
-        window_ov = _interval_overlap(fit_span, validation_io.window_time_range)
-        effective_ov = _interval_overlap(fit_span, val_span)
-        if aligned_ov is not None:
+        overlap_detected, leakage_detected, overlap_scope, overlap_interval = (
+            _evaluate_same_stream_overlap(
+                meta=meta,
+                validation_io=validation_io,
+                stream_scope=stream_scope,
+                fit_aligned_range=fit_aligned_range,
+                val_aligned_range=val_aligned_range,
+                fit_span=fit_span,
+                val_span=val_span,
+                reasons=reasons,
+                diagnostics=diagnostics,
+                remediations=remediations,
+            )
+        )
+    else:
+        dup_interval = _detect_duplicate_recording_samples(meta, validation_io)
+        if dup_interval is not None:
+            same_stream = True
             overlap_detected = True
             leakage_detected = True
-            overlap_scope = stream_scope
-            overlap_interval = aligned_ov
-            _append_unique(reasons, "interval_overlap")
+            overlap_scope = "duplicate_samples"
+            overlap_interval = dup_interval
+            _append_unique(reasons, "duplicate_sample_data")
             diagnostics.append(
-                f"拟合与留出段来自同一数据源且对齐时间区间存在重叠或端点相接 "
-                f"[{aligned_ov[0]:.6g}, {aligned_ov[1]:.6g}]。"
+                "检测到留出样本与拟合样本内容精确重合"
+                f"（区间 [{dup_interval[0]:.6g}, {dup_interval[1]:.6g}]），"
+                "即使更换来源标识也禁止使用重复原始记录自证验证。"
             )
-        elif window_ov is not None:
-            overlap_detected = True
-            leakage_detected = True
-            overlap_scope = stream_scope
-            overlap_interval = window_ov
-            _append_unique(reasons, "window_range_overlap")
-            diagnostics.append(
-                f"留出冻结窗口时间范围侵入拟合区间 [{window_ov[0]:.6g}, {window_ov[1]:.6g}]，"
-                "拒绝在可能泄漏边界样本的窗口上验证。"
-            )
-        elif effective_ov is not None:
-            overlap_detected = True
-            leakage_detected = True
-            overlap_scope = stream_scope
-            overlap_interval = effective_ov
-            _append_unique(reasons, "preprocessing_alignment_leakage")
-            diagnostics.append(
-                "留出段预处理对齐的源时间戳侵入拟合区间 "
-                f"[{effective_ov[0]:.6g}, {effective_ov[1]:.6g}]，存在跨界信息泄漏。"
-            )
-
-        if overlap_detected:
-            remediations.append(
-                "确保留出窗口与拟合区间之间保留明确时间间隔，或改用另一次独立实测运行。"
-            )
-        if _check_same_stream_preprocessing(
-            meta, validation_io, reasons, diagnostics, remediations
-        ):
-            leakage_detected = True
-            if overlap_scope == "none":
-                overlap_scope = stream_scope
+            remediations.append("使用真正独立采集或严格不重叠的实测留出记录重新验证。")
 
     if overlap_detected or leakage_detected:
-        summary = "检测到拟合与留出区间重叠或预处理信息泄漏，已拒绝验证。"
+        summary = "检测到拟合与留出区间重叠、重复样本重放或预处理信息泄漏，已拒绝验证。"
     elif not same_stream:
         summary = "独立运行留出记录，与拟合数据无共享流。"
     else:
@@ -784,8 +1115,10 @@ def _check_first_order_validation_io(
     model: FirstOrderModel,
     validation_io: IOValidationResult,
     thresholds: ValidationThresholds,
+    *,
+    initial_output_mode: InitialOutputMode,
 ) -> tuple[list[str], list[str], list[str], list[QualityFlag]]:
-    """校验一阶模型留出段 I/O 就绪性、有效样本、单位一致性、时间轴单调性与缺失区间。"""
+    """校验一阶模型留出段 I/O 就绪性、有效计分样本数、单位一致性、单调性与缺失区间。"""
     reasons: list[str] = []
     diagnostics: list[str] = []
     remediations: list[str] = []
@@ -844,12 +1177,16 @@ def _check_first_order_validation_io(
         extra_flags.append("invalid")
 
     ts = validation_io.timestamps
-    if ts.size < thresholds.min_sample_count:
+    scored_count = (
+        max(0, int(ts.size) - 1) if initial_output_mode == "first_sample" else int(ts.size)
+    )
+    if scored_count < thresholds.min_sample_count:
         _append_unique(reasons, "insufficient_validation_samples")
         diagnostics.append(
-            f"留出段有效样本数为 {ts.size}，低于预登记最小样本数 {thresholds.min_sample_count}。"
+            f"留出段有效计分样本数为 {scored_count}（总样本 {ts.size}），"
+            f"低于预登记最小样本数 {thresholds.min_sample_count}。"
         )
-        remediations.append("延长独立留出观测区间以满足最小样本数要求。")
+        remediations.append("延长独立留出观测区间以满足最小计分样本数要求。")
         extra_flags.append("insufficient")
 
     if validation_io.actual_input is None:
@@ -900,15 +1237,16 @@ def _check_free_decay_constant_input(
     diagnostics: list[str],
     extra_flags: list[QualityFlag],
 ) -> None:
-    """校验自由衰减留出段中可选的实际输入保持恒定。"""
+    """按防溢出半跨度校验自由衰减留出段中可选的实际输入保持恒定。"""
     if validation_io.actual_input is None or validation_io.timestamps.size < 2:
         return
     u_vals = validation_io.actual_input.physical_values
     if not np.all(np.isfinite(u_vals)):
         return
-    u_span = float(np.max(u_vals) - np.min(u_vals))
-    tol = DEFAULT_MAX_RELATIVE_INPUT_VARIATION * float(np.max(np.abs(u_vals)))
-    if u_span <= tol:
+    half_span = _safe_half_span(u_vals)
+    u_abs_max = float(np.max(np.abs(u_vals)))
+    half_tol = 0.5 * DEFAULT_MAX_RELATIVE_INPUT_VARIATION * u_abs_max
+    if math.isfinite(half_span) and half_span <= half_tol:
         return
     _append_unique(reasons, "non_constant_input_in_free_decay")
     diagnostics.append("留出段存在变化的实际输入，属于受迫响应而非自由衰减。")
@@ -995,6 +1333,30 @@ def _check_free_decay_validation_io(
     return (reasons, diagnostics, remediations, extra_flags)
 
 
+def _has_validation_dynamics(
+    model: FirstOrderModel | DampingModel,
+    u_vals: np.ndarray | None,
+    y_vals: np.ndarray,
+    y_pred: np.ndarray,
+    thresholds: ValidationThresholds,
+) -> bool:
+    """判断留出轨迹是否包含可检验模型动态的有效激励或初态瞬变。"""
+    if isinstance(model, FirstOrderModel) and u_vals is not None and u_vals.size >= 2:
+        # 仅前 N-1 点参与零阶保持递推，末点 u[-1] 不驱动任何一步状态演化。
+        u_active = u_vals[:-1]
+        u_half_span = _safe_half_span(u_active)
+        u_abs_max = float(np.max(np.abs(u_active)))
+        u_half_tol = 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * u_abs_max
+        if u_half_span > 0.0 and u_half_span >= u_half_tol:
+            return True
+
+    # 恒定有效输入或自由衰减场景：须存在显著高于误差阈值的初态瞬变/衰减幅值。
+    pred_half_span = _safe_half_span(y_pred)
+    meas_half_span = _safe_half_span(y_vals)
+    min_half_excursion = 0.5 * thresholds.max_rmse
+    return pred_half_span > min_half_excursion or meas_half_span > min_half_excursion
+
+
 def _resolve_initial_output(
     model: FirstOrderModel,
     u_vals: np.ndarray,
@@ -1007,41 +1369,56 @@ def _resolve_initial_output(
     if mode == "first_sample":
         return float(y_vals[0])
     if mode == "model_steady_state":
-        return float(model.baseline_output + model.gain * (float(u_vals[0]) - model.baseline_input))
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            du = float(u_vals[0]) - model.baseline_input
+            return float(model.baseline_output + model.gain * du)
     if explicit_initial_output is None:
         raise ValueError("initial_output_mode='explicit' 时必须提供有限的 initial_output")
     return explicit_initial_output
+
+
+def _safe_r2(score_y_meas: np.ndarray, rmse: float) -> tuple[float | None, bool]:
+    """在防溢出上下文中核算决定系数 R²，返回 (R², 是否数值有效)。"""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        y_abs_max = float(np.max(np.abs(score_y_meas)))
+        if y_abs_max == 0.0:
+            return (None, True)
+        y_scaled = score_y_meas / y_abs_max
+        y_std_pop = y_abs_max * _scaled_rms(y_scaled - float(np.mean(y_scaled)))
+        if y_std_pop <= 0.0:
+            return (None, True)
+        ratio = rmse / y_std_pop
+        r2 = 1.0 - ratio * ratio
+    if not math.isfinite(ratio) or not math.isfinite(r2):
+        return (None, False)
+    return (r2, True)
 
 
 def _compute_validation_metrics(
     y_meas: np.ndarray,
     y_pred: np.ndarray,
     unit: str,
+    *,
+    exclude_first_sample: bool,
 ) -> ValidationMetrics | None:
     """按统一符号约定 residuals = y_meas - y_pred 核算留出区间的 RMSE、偏差与 R²。"""
-    residuals = y_meas - y_pred
-    if not np.all(np.isfinite(residuals)):
+    score_y_meas = y_meas[1:] if exclude_first_sample else y_meas
+    score_y_pred = y_pred[1:] if exclude_first_sample else y_pred
+    if score_y_meas.size == 0:
         return None
-    max_abs = float(np.max(np.abs(residuals)))
-    rmse = _scaled_rms(residuals)
-    bias = 0.0 if max_abs == 0.0 else max_abs * float(np.mean(residuals / max_abs))
-    abs_bias = abs(bias)
 
-    y_abs_max = float(np.max(np.abs(y_meas)))
-    y_std_pop = 0.0
-    if y_abs_max > 0.0:
-        y_scaled = y_meas / y_abs_max
-        y_std_pop = y_abs_max * _scaled_rms(y_scaled - float(np.mean(y_scaled)))
-
-    r2: float | None = None
-    if y_std_pop > 0.0:
-        ratio = rmse / y_std_pop
-        if not math.isfinite(ratio) or not math.isfinite(ratio * ratio):
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        residuals = score_y_meas - score_y_pred
+        if not np.all(np.isfinite(residuals)):
             return None
-        r2 = 1.0 - ratio * ratio
+        max_abs = float(np.max(np.abs(residuals)))
+        rmse = _scaled_rms(residuals)
+        bias = 0.0 if max_abs == 0.0 else max_abs * float(np.mean(residuals / max_abs))
+        abs_bias = abs(bias)
 
+    r2, r2_valid = _safe_r2(score_y_meas, rmse)
     scalars = (rmse, bias, abs_bias, max_abs)
-    if not all(math.isfinite(v) for v in scalars) or (r2 is not None and not math.isfinite(r2)):
+    if not r2_valid or not all(math.isfinite(v) for v in scalars):
         return None
     return ValidationMetrics(
         rmse=rmse,
@@ -1050,7 +1427,8 @@ def _compute_validation_metrics(
         max_abs_error=max_abs,
         r2=r2,
         unit=unit,
-        sample_count=int(y_meas.size),
+        sample_count=int(score_y_meas.size),
+        excluded_initial_sample=exclude_first_sample,
     )
 
 
@@ -1135,14 +1513,20 @@ def _make_rejected_result(
     remediations: Sequence[str],
     extra_flags: Sequence[QualityFlag],
 ) -> ModelValidationResult:
-    """构造未通过前置核查或不可辨识时的拒绝验证结果，保留完整溯源与补测建议。"""
-    ts = _readonly_float_array(validation_io.timestamps)
+    """构造未通过前置核查或不可辨识时的拒绝验证结果，保留独立只读溯源与补测建议。"""
+    ts = _immutable_float_array(validation_io.timestamps)
     u_vals = (
-        _readonly_float_array(validation_io.actual_input.physical_values)
+        _immutable_float_array(validation_io.actual_input.physical_values)
         if validation_io.actual_input is not None
         else None
     )
-    y_vals = _readonly_float_array(validation_io.output.physical_values)
+    y_vals = _immutable_float_array(validation_io.output.physical_values)
+    in_snapshot = (
+        _clone_immutable_signal(validation_io.actual_input)
+        if validation_io.actual_input is not None
+        else None
+    )
+    out_snapshot = _clone_immutable_signal(validation_io.output)
     val_range = (float(ts[0]), float(ts[-1])) if ts.size > 0 else validation_io.window_time_range
     quality_flags = merge_quality_flags(
         merge_quality_flags(meta.quality_flags, validation_io.quality_flags),
@@ -1220,8 +1604,8 @@ def _make_rejected_result(
         measured_output=y_vals,
         predicted_output=None,
         residuals=None,
-        validation_input_snapshot=validation_io.actual_input,
-        validation_output_snapshot=validation_io.output,
+        validation_input_snapshot=in_snapshot,
+        validation_output_snapshot=out_snapshot,
         alignment=validation_io.alignment,
         missing_intervals=validation_io.missing_intervals,
         quality_flags=quality_flags,
@@ -1245,7 +1629,7 @@ def _predict_validation_curve(
     initial_output_mode: InitialOutputMode,
     explicit_y0: float | None,
 ) -> tuple[np.ndarray | None, float | None, str | None]:
-    """执行只读前向预测并校验有限数值，返回 (预测曲线, 初态值, 溢出错误描述)。"""
+    """执行只读前向预测并校验有限数值，返回 (独立不可写预测曲线, 初态值, 溢出错误描述)。"""
     if isinstance(model, FirstOrderModel):
         assert u_vals is not None
         resolved_y0 = _resolve_initial_output(
@@ -1257,18 +1641,29 @@ def _predict_validation_curve(
         )
         if not math.isfinite(resolved_y0):
             return (None, None, "留出预测初始状态超出 float64 有限范围。")
-        y_pred = model.predict(ts, u_vals, initial_output=resolved_y0)
-        if not np.all(np.isfinite(y_pred)):
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            raw_pred = model.predict(ts, u_vals, initial_output=resolved_y0)
+        if not np.all(np.isfinite(raw_pred)):
             return (None, None, "一阶模型前向预测出现非有限值。")
-        return (y_pred, resolved_y0, None)
+        return (_immutable_float_array(raw_pred), resolved_y0, None)
 
     try:
-        y_pred = model.predict(ts)
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            raw_pred = model.predict(ts)
     except ValueError as exc:
         return (None, None, f"自由衰减前向预测超出有限浮点范围：{exc}")
-    if not np.all(np.isfinite(y_pred)):
+    if not np.all(np.isfinite(raw_pred)):
         return (None, None, "自由衰减前向预测出现非有限值。")
-    return (y_pred, None, None)
+    return (_immutable_float_array(raw_pred), None, None)
+
+
+def _safe_residuals(y_vals: np.ndarray, y_pred: np.ndarray) -> np.ndarray | None:
+    """在屏蔽溢出告警下计算 y_vals - y_pred，存在非有限值时返回 None。"""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        diff = y_vals - y_pred
+    if not np.all(np.isfinite(diff)):
+        return None
+    return _immutable_float_array(diff)
 
 
 def _build_evaluated_result(
@@ -1285,10 +1680,10 @@ def _build_evaluated_result(
     u_vals: np.ndarray | None,
     y_vals: np.ndarray,
     y_pred: np.ndarray,
+    residuals: np.ndarray,
     metrics: ValidationMetrics,
 ) -> ModelValidationResult:
-    """核算留出阈值判定、四态状态与整定门禁，返回最终 ModelValidationResult。"""
-    residuals = _readonly_float_array(y_vals - y_pred)
+    """核算留出阈值判定、四态状态与整定门禁，返回深度只读 ModelValidationResult。"""
     checks = _evaluate_thresholds(metrics, thresholds)
     failed_checks = [chk for chk in checks if not chk.passed]
     all_passed = not failed_checks
@@ -1312,6 +1707,22 @@ def _build_evaluated_result(
         limitations.append(FREE_DECAY_TUNING_LIMITATION)
         remediations.append("若需进行 PID 参数整定，须采集带实际输入的受迫响应并辨识完整对象模型。")
 
+    assumptions = [
+        "验证阶段保持拟合得到的模型参数与物理换算不变，仅按留出输入或衰减时间轴前向仿真预测。",
+        f"预登记阈值来源：{thresholds.source}。",
+    ]
+    if metrics.excluded_initial_sample:
+        assumptions.append(
+            "first_sample 模式使用留出首样本初始化状态，展示数组保留首点，"
+            "误差计分与有效样本数已排除首点。"
+        )
+
+    in_snapshot = (
+        _clone_immutable_signal(validation_io.actual_input)
+        if validation_io.actual_input is not None
+        else None
+    )
+    out_snapshot = _clone_immutable_signal(validation_io.output)
     ready_for_tuning = all_passed and meta.is_complete_plant_model
     val_range = (float(ts[0]), float(ts[-1])) if ts.size > 0 else validation_io.window_time_range
     quality_flags = merge_quality_flags(meta.quality_flags, validation_io.quality_flags)
@@ -1369,15 +1780,12 @@ def _build_evaluated_result(
         measured_output=y_vals,
         predicted_output=y_pred,
         residuals=residuals,
-        validation_input_snapshot=validation_io.actual_input,
-        validation_output_snapshot=validation_io.output,
+        validation_input_snapshot=in_snapshot,
+        validation_output_snapshot=out_snapshot,
         alignment=validation_io.alignment,
         missing_intervals=validation_io.missing_intervals,
         quality_flags=quality_flags,
-        assumptions=(
-            "验证阶段保持拟合得到的模型参数与物理换算不变，仅按留出输入或衰减时间轴前向仿真预测。",
-            f"预登记阈值来源：{thresholds.source}。",
-        ),
+        assumptions=tuple(assumptions),
         diagnostics=tuple(item.detail for item in checks),
         limitations=tuple(limitations),
         remediation_suggestions=tuple(remediations),
@@ -1442,7 +1850,10 @@ def validate_holdout_model(
 
     if isinstance(meta.model, FirstOrderModel):
         io_reasons, io_diag, io_rem, io_flags = _check_first_order_validation_io(
-            meta.model, validation_io, thresholds
+            meta.model,
+            validation_io,
+            thresholds,
+            initial_output_mode=initial_output_mode,
         )
         effective_mode: InitialOutputMode | None = initial_output_mode
     else:
@@ -1478,10 +1889,10 @@ def validate_holdout_model(
             extra_flags=extra_flags,
         )
 
-    ts = _readonly_float_array(validation_io.timestamps)
-    y_vals = _readonly_float_array(validation_io.output.physical_values)
+    ts = _immutable_float_array(validation_io.timestamps)
+    y_vals = _immutable_float_array(validation_io.output.physical_values)
     u_vals = (
-        _readonly_float_array(validation_io.actual_input.physical_values)
+        _immutable_float_array(validation_io.actual_input.physical_values)
         if isinstance(meta.model, FirstOrderModel) and validation_io.actual_input is not None
         else None
     )
@@ -1493,12 +1904,16 @@ def validate_holdout_model(
         initial_output_mode=initial_output_mode,
         explicit_y0=explicit_y0,
     )
+    residuals = _safe_residuals(y_vals, y_pred) if y_pred is not None else None
+    exclude_first = effective_mode == "first_sample"
     metrics = (
-        _compute_validation_metrics(y_vals, y_pred, thresholds.unit)
-        if y_pred is not None
+        _compute_validation_metrics(
+            y_vals, y_pred, thresholds.unit, exclude_first_sample=exclude_first
+        )
+        if y_pred is not None and residuals is not None
         else None
     )
-    if y_pred is None or metrics is None:
+    if y_pred is None or residuals is None or metrics is None:
         return _make_rejected_result(
             run_id=run_id,
             experiment_name=experiment_name,
@@ -1509,9 +1924,28 @@ def validate_holdout_model(
             status="unvalidated",
             initial_output_mode=effective_mode,
             reasons=("prediction_numeric_overflow",),
-            diagnostics=(pred_err or "留出误差指标计算超出 float64 有限范围。",),
+            diagnostics=(pred_err or "留出预测残差或误差指标计算超出 float64 有限范围。",),
             remediations=("核查留出时间区间与通道量级后再执行验证。",),
             extra_flags=("invalid",),
+        )
+
+    if not _has_validation_dynamics(meta.model, u_vals, y_vals, y_pred, thresholds):
+        return _make_rejected_result(
+            run_id=run_id,
+            experiment_name=experiment_name,
+            meta=meta,
+            validation_io=validation_io,
+            thresholds=thresholds,
+            overlap=overlap,
+            status="unvalidated",
+            initial_output_mode=effective_mode,
+            reasons=("insufficient_validation_dynamics",),
+            diagnostics=(
+                "留出区间内有效输入未驱动动态演化且不存在高于误差阈值的初态瞬变，"
+                "无法检验模型动态参数，已拒绝验证。"
+            ),
+            remediations=("在留出区间施加有效阶跃/多阶跃激励，或选取包含显著初态瞬变的独立记录。"),
+            extra_flags=("insufficient",),
         )
 
     return _build_evaluated_result(
@@ -1527,5 +1961,6 @@ def validate_holdout_model(
         u_vals=u_vals,
         y_vals=y_vals,
         y_pred=y_pred,
+        residuals=residuals,
         metrics=metrics,
     )

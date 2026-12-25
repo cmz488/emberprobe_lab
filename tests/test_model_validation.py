@@ -1134,10 +1134,23 @@ def test_ownership_argument_validation_readonly_and_json_serialization() -> None
         dataset_id="dataset-s4-fit",
         duration=12.0,
     )
-    val_src, val_cmap = _build_split_recording_run(
+    ts_val = [round(i * 0.1, 6) for i in range(101)]
+    u_val = [15.0 if t < 1.5 else 45.0 for t in ts_val]
+    y_val = _analytical_first_order_piecewise(
+        ts_val,
+        u_val,
+        y_init=25.0 + 0.8 * (15.0 - 10.0),
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    val_src, val_cmap = _make_thermal_source(
+        ts_val,
+        u_val,
+        y_val,
         session_id="sess-s4-val",
         dataset_id="dataset-s4-val",
-        duration=10.0,
     )
     fit_run = emberlab.create_run(fit_src, name="s4-fit")
     val_run = emberlab.create_run(val_src, name="s4-val")
@@ -1319,3 +1332,787 @@ def test_builtin_paired_thermal_recordings_end_to_end_holdout_validation() -> No
     assert result.metrics.rmse < 0.25
     assert result.metrics.abs_bias < 0.1
     assert json.loads(json.dumps(result.to_dict(), allow_nan=False))["ready_for_tuning"] is True
+
+
+def test_r1_rejects_same_recording_source_ref_replay_and_allows_independent_time_reset() -> None:
+    """R1（P1）：同 recording source_ref 重建标识重放须拦截，不同独立运行时间重置须放行。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts_fit]
+    y_fit = _analytical_first_order_piecewise(
+        ts_fit,
+        u_fit,
+        y_init=25.0,
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="sess-r1-fit",
+        dataset_id="dataset-r1-fit",
+        source_ref="memory://recording-r1-shared",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r1-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.2,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r1/v1",
+    )
+
+    # 1) 保留相同 recording source_ref 但重建 session_id / dataset_id / source_id 重放原样本 -> 拒绝
+    replay_src, replay_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="reload-new-session",
+        dataset_id="reload-new-dataset",
+        source_ref=fit_io.source_ref,
+    )
+    replay_run = emberlab.create_run(replay_src, name="r1-replay")
+    replay_io = replay_run.validate_io(
+        replay_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=replay_cmap,
+        loop_mode="open_loop",
+    )
+    res_replay = replay_run.validate_model(identified, replay_io, thresholds=thresholds)
+    assert res_replay.status == "unvalidated"
+    assert res_replay.ready_for_tuning is False
+    assert res_replay.metrics is None
+    assert res_replay.overlap.same_source_stream is True
+    assert res_replay.overlap.overlap_detected is True
+    assert res_replay.overlap.overlap_scope == "same_source_ref"
+    assert "interval_overlap" in res_replay.rejection_reasons
+
+    # 2) 对照：不同独立录制文件、不同 dataset/session，但时间轴均从 t=0.0 开始 -> 放行
+    u_indep = [15.0 if t < 1.0 else 50.0 for t in ts_fit]
+    y_indep = _analytical_first_order_piecewise(
+        ts_fit,
+        u_indep,
+        y_init=25.0 + 0.8 * (15.0 - 10.0),
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    indep_src, indep_cmap = _make_thermal_source(
+        ts_fit,
+        u_indep,
+        y_indep,
+        session_id="sess-r1-independent",
+        dataset_id="dataset-r1-independent",
+        source_ref="memory://recording-r1-independent",
+    )
+    indep_run = emberlab.create_run(indep_src, name="r1-indep")
+    indep_io = indep_run.validate_io(
+        indep_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=indep_cmap,
+        loop_mode="open_loop",
+    )
+    res_indep = indep_run.validate_model(identified, indep_io, thresholds=thresholds)
+    assert res_indep.status == "validated"
+    assert res_indep.ready_for_tuning is True
+    assert res_indep.overlap.same_source_stream is False
+    assert res_indep.overlap.overlap_detected is False
+
+    # 3) 对照：实时采集源共享同一 Bridge source_ref 但为不同 session 且时间轴重置 -> 放行
+    live_session_fit = emberlab.Session(
+        session_id="live-sess-001",
+        source_id="bridge://localhost:9000",
+        source_kind="live",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        firmware="stm32f4@0.1.0",
+    )
+    live_session_val = emberlab.Session(
+        session_id="live-sess-002",
+        source_id="bridge://localhost:9000",
+        source_kind="live",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        firmware="stm32f4@0.1.0",
+    )
+    live_ds_fit = emberlab.RecordedDataset(
+        dataset_id="live-ds-1",
+        source_ref="bridge://localhost:9000",
+        session=live_session_fit,
+        channels=fit_src.channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="live-sess-001",
+                samples=fit_src.dataset.batches[0].samples,
+            ),
+        ),
+    )
+    live_ds_val = emberlab.RecordedDataset(
+        dataset_id="live-ds-2",
+        source_ref="bridge://localhost:9000",
+        session=live_session_val,
+        channels=indep_src.channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="live-sess-002",
+                samples=indep_src.dataset.batches[0].samples,
+            ),
+        ),
+    )
+    live_fit_run = emberlab.create_run(emberlab.RecordingSource(live_ds_fit), name="live-fit")
+    live_fit_io = live_fit_run.validate_io(
+        live_fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    live_id = live_fit_run.identify_first_order(live_fit_io)
+    live_val_run = emberlab.create_run(emberlab.RecordingSource(live_ds_val), name="live-val")
+    live_val_io = live_val_run.validate_io(
+        live_val_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=indep_cmap,
+        loop_mode="open_loop",
+    )
+    res_live = live_val_run.validate_model(live_id, live_val_io, thresholds=thresholds)
+    assert res_live.status == "validated"
+    assert res_live.ready_for_tuning is True
+    assert res_live.overlap.same_source_stream is False
+
+
+def test_r2_rejects_flat_or_last_sample_only_input_and_allows_constant_input_transient() -> None:
+    """R2（P1）：恒定平衡点与仅末拍跳变无动态证据须判 unvalidated；恒输入但有真实初态瞬变须放行。"""
+    fit_src, fit_cmap = _build_split_recording_run(
+        session_id="sess-r2-fit",
+        dataset_id="dataset-r2-fit",
+        duration=12.0,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r2-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.05,
+        max_abs_bias=0.05,
+        unit="degC",
+        source="preregistered://r2/v1",
+    )
+
+    # 1) 20 个恒定平衡点 u=10, y=25 -> 无动态证据，拒绝验证
+    ts_flat = [round(i * 0.1, 6) for i in range(20)]
+    flat_src, flat_cmap = _make_thermal_source(
+        ts_flat,
+        [10.0] * 20,
+        [25.0] * 20,
+        session_id="sess-r2-flat",
+        dataset_id="dataset-r2-flat",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    flat_run = emberlab.create_run(flat_src, name="r2-flat")
+    flat_io = flat_run.validate_io(
+        flat_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=flat_cmap,
+        loop_mode="open_loop",
+    )
+    res_flat = flat_run.validate_model(identified, flat_io, thresholds=thresholds)
+    assert res_flat.status == "unvalidated"
+    assert res_flat.ready_for_tuning is False
+    assert res_flat.metrics is None
+    assert "insufficient_validation_dynamics" in res_flat.rejection_reasons
+
+    # 2) 仅最后一拍改变 u（ZOH 递推未作用）-> 无动态证据，拒绝验证（5 点保证样本数充足）
+    ts_last = [round(i * 0.1, 6) for i in range(5)]
+    last_src, last_cmap = _make_thermal_source(
+        ts_last,
+        [10.0, 10.0, 10.0, 10.0, 60.0],
+        [25.0] * 5,
+        session_id="sess-r2-last",
+        dataset_id="dataset-r2-last",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    last_run = emberlab.create_run(last_src, name="r2-last")
+    last_io = last_run.validate_io(
+        last_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=last_cmap,
+        loop_mode="open_loop",
+    )
+    res_last = last_run.validate_model(identified, last_io, thresholds=thresholds)
+    assert res_last.status == "unvalidated"
+    assert res_last.ready_for_tuning is False
+    assert "insufficient_validation_dynamics" in res_last.rejection_reasons
+
+    # 3) 对照：恒定输入 u=10%，但初态偏离平衡点 y(0)=55 degC 真实指数衰减至 25 degC -> 有效验证通过
+    ts_trans = [round(i * 0.1, 6) for i in range(51)]
+    u_trans = [10.0] * len(ts_trans)
+    y_trans = _analytical_first_order_piecewise(
+        ts_trans,
+        u_trans,
+        y_init=55.0,
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    trans_src, trans_cmap = _make_thermal_source(
+        ts_trans,
+        u_trans,
+        y_trans,
+        session_id="sess-r2-transient",
+        dataset_id="dataset-r2-transient",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    trans_run = emberlab.create_run(trans_src, name="r2-transient")
+    trans_io = trans_run.validate_io(
+        trans_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=trans_cmap,
+        loop_mode="open_loop",
+    )
+    res_trans = trans_run.validate_model(
+        identified,
+        trans_io,
+        thresholds=thresholds,
+        initial_output_mode="first_sample",
+    )
+    assert res_trans.status == "validated"
+    assert res_trans.ready_for_tuning is True
+    assert res_trans.metrics is not None and res_trans.metrics.rmse < 1e-3
+
+
+def test_r3_first_sample_excludes_init_point_from_scoring_without_affecting_other_modes() -> None:
+    """R3（P1）：first_sample 首点保留展示但排除计分及有效样本数，其他初态模式不误删首点。"""
+    fit_src, fit_cmap = _build_split_recording_run(
+        session_id="sess-r3-fit",
+        dataset_id="dataset-r3-fit",
+        duration=12.0,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r3-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    assert identified.model is not None
+
+    # 1) 5 点残差 [0, 1, 1, 1, 1]，阈值 0.9：排除首点后 4 个预测点误差均为 1.0 -> 必须 failed
+    ts_5 = [0.0, 0.1, 0.2, 0.3, 0.4]
+    u_5 = [10.0, 60.0, 60.0, 60.0, 60.0]
+    y_pred_5 = identified.model.predict(ts_5, u_5, initial_output=25.0)
+    y_meas_5 = (y_pred_5 + np.asarray([0.0, 1.0, 1.0, 1.0, 1.0])).tolist()
+
+    src_5, cmap_5 = _make_thermal_source(
+        ts_5,
+        u_5,
+        y_meas_5,
+        session_id="sess-r3-init5",
+        dataset_id="dataset-r3-init5",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_5 = emberlab.create_run(src_5, name="r3-init5")
+    io_5 = run_5.validate_io(
+        run_5.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_5,
+        loop_mode="open_loop",
+    )
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.9,
+        max_abs_bias=0.9,
+        unit="degC",
+        source="preregistered://r3/v1",
+        min_sample_count=4,
+    )
+    res_first = run_5.validate_model(
+        identified,
+        io_5,
+        thresholds=thresholds,
+        initial_output_mode="first_sample",
+    )
+    assert res_first.status == "failed"
+    assert res_first.ready_for_tuning is False
+    # 展示数组保留全部 5 点，首点残差为 0
+    assert res_first.timestamps.size == 5
+    assert res_first.predicted_output is not None and res_first.predicted_output.size == 5
+    assert res_first.residuals is not None and res_first.residuals.size == 5
+    assert res_first.residuals[0] == pytest.approx(0.0, abs=1e-12)
+    # 计分与有效样本数排除首点
+    assert res_first.metrics is not None
+    assert res_first.metrics.sample_count == 4
+    assert res_first.metrics.excluded_initial_sample is True
+    assert res_first.metrics.rmse == pytest.approx(1.0, abs=1e-6)
+    assert res_first.metrics.bias == pytest.approx(1.0, abs=1e-6)
+    assert res_first.metrics.abs_bias == pytest.approx(1.0, abs=1e-6)
+
+    # 2) 其他初态模式（model_steady_state / explicit）保留全部 5 点计分不误删
+    res_ss = run_5.validate_model(
+        identified,
+        io_5,
+        thresholds=thresholds,
+        initial_output_mode="model_steady_state",
+    )
+    assert res_ss.metrics is not None
+    assert res_ss.metrics.sample_count == 5
+    assert res_ss.metrics.excluded_initial_sample is False
+    assert res_ss.metrics.rmse == pytest.approx(math.sqrt(4.0 / 5.0), abs=1e-4)
+    assert res_ss.metrics.bias == pytest.approx(0.8, abs=1e-4)
+
+    res_exp = run_5.validate_model(
+        identified,
+        io_5,
+        thresholds=thresholds,
+        initial_output_mode="explicit",
+        initial_output=25.0,
+    )
+    assert res_exp.metrics is not None
+    assert res_exp.metrics.sample_count == 5
+    assert res_exp.metrics.excluded_initial_sample is False
+
+    # 3) 4 点样本在 first_sample 下有效计分样本仅为 3 < min_sample_count=4 -> unvalidated
+    src_4, cmap_4 = _make_thermal_source(
+        ts_5[:4],
+        u_5[:4],
+        y_pred_5[:4].tolist(),
+        session_id="sess-r3-init4",
+        dataset_id="dataset-r3-init4",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_4 = emberlab.create_run(src_4, name="r3-init4")
+    io_4 = run_4.validate_io(
+        run_4.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_4,
+        loop_mode="open_loop",
+    )
+    res_short_first = run_4.validate_model(
+        identified,
+        io_4,
+        thresholds=thresholds,
+        initial_output_mode="first_sample",
+    )
+    assert res_short_first.status == "unvalidated"
+    assert "insufficient_validation_samples" in res_short_first.rejection_reasons
+    # 同 4 点在 explicit 模式下不排除首点，有效计分样本为 4 >= 4 -> validated
+    res_short_exp = run_4.validate_model(
+        identified,
+        io_4,
+        thresholds=thresholds,
+        initial_output_mode="explicit",
+        initial_output=25.0,
+    )
+    assert res_short_exp.status == "validated"
+    assert res_short_exp.metrics is not None and res_short_exp.metrics.sample_count == 4
+
+
+def test_r4_extreme_float64_subtraction_overflow_returns_strict_json_unvalidated() -> None:
+    """R4（P2）：极端有限值相减溢出不抛 RuntimeWarning，返回严格 JSON 的 unvalidated。"""
+    import json
+    import warnings
+
+    fit_src, fit_cmap = _build_split_recording_run(
+        session_id="sess-r4-fit",
+        dataset_id="dataset-r4-fit",
+        duration=12.0,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r4-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r4-overflow/v1",
+    )
+
+    ts_5 = [0.0, 0.1, 0.2, 0.3, 0.4]
+    ov_src, ov_cmap = _make_thermal_source(
+        ts_5,
+        [10.0, 60.0, 60.0, 60.0, 60.0],
+        [1e308, -1e308, 1e308, -1e308, 1e308],
+        session_id="sess-r4-overflow",
+        dataset_id="dataset-r4-overflow",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    ov_run = emberlab.create_run(ov_src, name="r4-overflow")
+    ov_io = ov_run.validate_io(
+        ov_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=ov_cmap,
+        loop_mode="open_loop",
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_ov = ov_run.validate_model(
+            identified,
+            ov_io,
+            thresholds=thresholds,
+            initial_output_mode="first_sample",
+        )
+    assert res_ov.status == "unvalidated"
+    assert res_ov.ready_for_tuning is False
+    assert res_ov.metrics is None
+    assert "prediction_numeric_overflow" in res_ov.rejection_reasons
+    encoded = json.dumps(res_ov.to_dict(), allow_nan=False)
+    assert json.loads(encoded)["status"] == "unvalidated"
+
+
+def test_r5_result_arrays_and_snapshots_use_independent_immutable_buffers() -> None:
+    """R5（P2）：结果数组与快照不与原 IO 共享别名，且底层缓冲禁止 setflags(write=True) 篡改。"""
+    fit_src, fit_cmap = _build_split_recording_run(
+        session_id="sess-r5-fit",
+        dataset_id="dataset-r5-fit",
+        duration=12.0,
+    )
+    ts_val = [round(i * 0.1, 6) for i in range(101)]
+    u_val = [15.0 if t < 1.5 else 45.0 for t in ts_val]
+    y_val = _analytical_first_order_piecewise(
+        ts_val,
+        u_val,
+        y_init=25.0 + 0.8 * (15.0 - 10.0),
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    val_src, val_cmap = _make_thermal_source(
+        ts_val,
+        u_val,
+        y_val,
+        session_id="sess-r5-val",
+        dataset_id="dataset-r5-val",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r5-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+
+    val_run = emberlab.create_run(val_src, name="r5-val")
+    val_io = val_run.validate_io(
+        val_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=val_cmap,
+        loop_mode="open_loop",
+    )
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r5-immutable/v1",
+    )
+    result = val_run.validate_model(identified, val_io, thresholds=thresholds)
+
+    # 1) 零别名检查
+    assert result.timestamps is not val_io.timestamps
+    assert result.measured_output is not val_io.output.physical_values
+    assert result.measured_input is not None
+    assert val_io.actual_input is not None
+    assert result.measured_input is not val_io.actual_input.physical_values
+    assert result.validation_output_snapshot is not val_io.output
+    assert result.validation_output_snapshot.physical_values is not val_io.output.physical_values
+    assert result.validation_input_snapshot is not None
+    assert result.validation_input_snapshot is not val_io.actual_input
+    assert (
+        result.validation_input_snapshot.physical_values
+        is not val_io.actual_input.physical_values
+    )
+
+    # 2) 所有关键数组（含预测、残差与快照数组）禁止恢复写权限
+    immutable_arrays = [
+        result.timestamps,
+        result.measured_input,
+        result.measured_output,
+        result.predicted_output,
+        result.residuals,
+        result.validation_output_snapshot.physical_values,
+        result.validation_output_snapshot.source_timestamps,
+        result.validation_output_snapshot.interpolated_mask,
+        result.validation_output_snapshot.valid_mask,
+        result.validation_input_snapshot.physical_values,
+        result.validation_input_snapshot.source_timestamps,
+        result.validation_input_snapshot.interpolated_mask,
+        result.validation_input_snapshot.valid_mask,
+    ]
+    for arr in immutable_arrays:
+        assert arr is not None
+        assert arr.flags.writeable is False
+        with pytest.raises(ValueError):
+            arr.setflags(write=True)
+
+    # 3) 即使调用方强行改写原 val_io 数组，也不得污染已冻结的验证结果
+    orig_y0 = float(result.measured_output[0])
+    val_io.output.physical_values.setflags(write=True)
+    val_io.output.physical_values[0] = -9999.0
+    assert float(result.measured_output[0]) == pytest.approx(orig_y0)
+    assert float(result.validation_output_snapshot.physical_values[0]) == pytest.approx(orig_y0)
+
+
+def test_r6_rejects_renamed_full_partial_and_shifted_replay_and_free_decay_input_overflow() -> None:
+    """R6：换名重导全量/部分/平移重复样本均须拦截；自由衰减极端输入跨度不抛 RuntimeWarning。"""
+    import warnings
+
+    # 1) 换名重导（更换 session_id / dataset_id / source_ref）的全量与部分重叠重放 -> 拒绝
+    ts_all = [round(i * 0.1, 6) for i in range(241)]
+    u_all = [
+        10.0 if t < 1.0 else (55.0 if t < 12.0 else (20.0 if t < 15.0 else 50.0))
+        for t in ts_all
+    ]
+    y_all = _analytical_first_order_piecewise(
+        ts_all,
+        u_all,
+        y_init=25.0,
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_all,
+        u_all,
+        y_all,
+        session_id="sess-r6-fit",
+        dataset_id="dataset-r6-fit",
+        source_ref="memory://r6-fit-original",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r6-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(start_time=0.0, end_time=12.0),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r6/v1",
+    )
+
+    # 1a) 全量换名重放 [0, 12]
+    renamed_src, renamed_cmap = _make_thermal_source(
+        ts_all,
+        u_all,
+        y_all,
+        session_id="sess-r6-renamed",
+        dataset_id="dataset-r6-renamed",
+        source_ref="memory://r6-totally-different-ref",
+    )
+    renamed_run = emberlab.create_run(renamed_src, name="r6-renamed")
+    full_io = renamed_run.validate_io(
+        renamed_run.freeze_window(start_time=0.0, end_time=12.0),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=renamed_cmap,
+        loop_mode="open_loop",
+    )
+    res_full = renamed_run.validate_model(
+        identified, full_io, thresholds=thresholds, initial_output_mode="model_steady_state"
+    )
+    assert res_full.status == "unvalidated"
+    assert res_full.ready_for_tuning is False
+    assert res_full.overlap.overlap_detected is True
+    assert res_full.overlap.overlap_scope == "duplicate_samples"
+    assert "duplicate_sample_data" in res_full.rejection_reasons
+
+    # 1b) 部分重叠换名重放 [6, 18]
+    partial_io = renamed_run.validate_io(
+        renamed_run.freeze_window(start_time=6.0, end_time=18.0),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=renamed_cmap,
+        loop_mode="open_loop",
+    )
+    res_partial = renamed_run.validate_model(
+        identified, partial_io, thresholds=thresholds, initial_output_mode="first_sample"
+    )
+    assert res_partial.status == "unvalidated"
+    assert res_partial.ready_for_tuning is False
+    assert res_partial.overlap.overlap_scope == "duplicate_samples"
+    assert "duplicate_sample_data" in res_partial.rejection_reasons
+
+    # 1c) 平移时间轴后的换名复制片段（把 [2.0, 10.0] 平移到 [0.0, 8.0]）
+    shifted_ts = [round(t - 2.0, 6) for t in ts_all[20:101]]
+    shifted_src, shifted_cmap = _make_thermal_source(
+        shifted_ts,
+        u_all[20:101],
+        y_all[20:101],
+        session_id="sess-r6-shifted",
+        dataset_id="dataset-r6-shifted",
+        source_ref="memory://r6-shifted-copy",
+    )
+    shifted_run = emberlab.create_run(shifted_src, name="r6-shifted")
+    shifted_io = shifted_run.validate_io(
+        shifted_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=shifted_cmap,
+        loop_mode="open_loop",
+    )
+    res_shifted = shifted_run.validate_model(
+        identified, shifted_io, thresholds=thresholds, initial_output_mode="first_sample"
+    )
+    assert res_shifted.status == "unvalidated"
+    assert res_shifted.ready_for_tuning is False
+    assert "duplicate_sample_data" in res_shifted.rejection_reasons
+
+    # 2) 自由衰减验证输入跨度 [-1e308, 1e308] 不触发 RuntimeWarning，明确拒为受迫输入
+    decay_src, decay_cmap = _make_free_decay_source(
+        session_id="sess-r6-decay",
+        dataset_id="dataset-r6-decay",
+    )
+    decay_run = emberlab.create_run(decay_src, name="r6-decay")
+    decay_fit_io = decay_run.validate_io(
+        decay_run.freeze_window(start_time=0.0, end_time=2.0),
+        output_channel="disp_enc",
+        channel_map=decay_cmap,
+        loop_mode="open_loop",
+    )
+    decay_est = decay_run.estimate_damping(decay_fit_io)
+
+    ts_ext = [2.2, 2.3, 2.4, 2.5, 2.6]
+    ext_samples = [
+        emberlab.Sample(channel_id="disp_enc", timestamp=t, value=12.0 + idx * 0.5)
+        for idx, t in enumerate(ts_ext)
+    ] + [
+        emberlab.Sample(channel_id="u_ext", timestamp=t, value=1e308 if idx % 2 == 0 else -1e308)
+        for idx, t in enumerate(ts_ext)
+    ]
+    ext_sess = emberlab.Session(
+        session_id="sess-r6-decay-ext",
+        source_id="recording://fixture/r6-decay-ext",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        firmware="sim",
+    )
+    ext_ds = emberlab.RecordedDataset(
+        dataset_id="dataset-r6-decay-ext",
+        source_ref="memory://r6-decay-ext",
+        session=ext_sess,
+        channels={
+            "disp_enc": emberlab.Channel(
+                channel_id="disp_enc",
+                name="位移",
+                variable="sensor.slider_mm",
+                value_type="float64",
+                observed_since=2.2,
+                expected_interval=0.1,
+            ),
+            "u_ext": emberlab.Channel(
+                channel_id="u_ext",
+                name="外力",
+                variable="ctrl.force_n",
+                value_type="float64",
+                observed_since=2.2,
+                expected_interval=0.1,
+            ),
+        },
+        batches=(
+            emberlab.Batch(batch_seq=1, session_id=ext_sess.session_id, samples=tuple(ext_samples)),
+        ),
+    )
+    ext_cmap = emberlab.parse_channel_map(
+        {
+            "schema_version": 1,
+            "channels": {
+                "disp_enc": {
+                    "variable": "sensor.slider_mm",
+                    "name": "滑块位移",
+                    "quantity": "displacement",
+                    "unit": "mm",
+                    "scale": 1.0,
+                    "offset": 0.0,
+                    "confirmation_status": "confirmed",
+                    "role": "measured_output",
+                },
+                "u_ext": {
+                    "variable": "ctrl.force_n",
+                    "name": "外力",
+                    "quantity": "force",
+                    "unit": "N",
+                    "scale": 1.0,
+                    "offset": 0.0,
+                    "confirmation_status": "confirmed",
+                    "role": "plant_input",
+                },
+            },
+        },
+        source_ref="memory://r6-decay-ext.toml",
+    )
+    ext_run = emberlab.create_run(emberlab.RecordingSource(ext_ds), name="r6-decay-ext")
+    ext_io = ext_run.validate_io(
+        ext_run.freeze_window(),
+        input_channel="u_ext",
+        output_channel="disp_enc",
+        channel_map=ext_cmap,
+        loop_mode="open_loop",
+    )
+    decay_thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="mm",
+        source="preregistered://r6-decay/v1",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_ext = ext_run.validate_model(decay_est, ext_io, thresholds=decay_thresholds)
+    assert res_ext.status == "unvalidated"
+    assert res_ext.ready_for_tuning is False
+    assert "non_constant_input_in_free_decay" in res_ext.rejection_reasons
