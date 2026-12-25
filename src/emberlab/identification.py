@@ -679,13 +679,52 @@ def _build_bounds(
     return (np.asarray(lower, dtype=np.float64), np.asarray(upper, dtype=np.float64))
 
 
+def _zoh_jacobian(
+    ts: np.ndarray,
+    u_vals: np.ndarray,
+    theta: np.ndarray,
+    spec: _FitSpec,
+) -> np.ndarray:
+    """按精确敏感度递推计算 ZOH 残差对无量纲优化参数的解析雅可比矩阵。"""
+    gain, tau, y_base, y_init = _unpack_params(theta, spec)
+    n = int(ts.size)
+    n_params = int(theta.size)
+    jac = np.zeros((n, n_params), dtype=np.float64)
+
+    y_base_col = 2 if spec.fixed_y_base is None else None
+    y_init_col = (3 if y_base_col is not None else 2) if spec.fit_initial_state else None
+
+    if y_init_col is not None:
+        jac[0, y_init_col] = 1.0
+    elif y_base_col is not None:
+        jac[0, y_base_col] = 1.0
+
+    y_curr = y_init
+    for idx in range(n - 1):
+        dt = float(ts[idx + 1] - ts[idx])
+        d_ratio = dt / tau
+        decay = math.exp(-d_ratio)
+        du = float(u_vals[idx]) - spec.u_base
+        target = y_base + gain * du
+        one_minus = 1.0 - decay
+
+        jac[idx + 1, 0] = decay * jac[idx, 0] + one_minus * du
+        jac[idx + 1, 1] = decay * jac[idx, 1] + d_ratio * decay * (y_curr - target)
+        if y_base_col is not None:
+            jac[idx + 1, y_base_col] = decay * jac[idx, y_base_col] + one_minus
+        if y_init_col is not None:
+            jac[idx + 1, y_init_col] = decay * jac[idx, y_init_col]
+        y_curr = decay * y_curr + one_minus * target
+    return jac
+
+
 def _solve_nlls(
     ts: np.ndarray,
     u_vals: np.ndarray,
     y_vals: np.ndarray,
     spec: _FitSpec,
 ) -> tuple[object | None, float, float]:
-    """多初值运行非线性最小二乘并返回最优解及时间常数边界。"""
+    """多初值运行精确解析雅可比非线性最小二乘并返回最优解及时间常数边界。"""
     span = float(ts[-1] - ts[0])
     dt_min = float(np.min(np.diff(ts)))
     tau_min = max(1e-9, 0.01 * dt_min)
@@ -707,8 +746,13 @@ def _solve_nlls(
             time_constant=tau,
             steady_state_offset=offset,
             initial_output=y_init,
+            baseline_input=spec.u_base,
+            baseline_output=y_base,
         )
         return pred - y_vals
+
+    def jac_fn(theta: np.ndarray) -> np.ndarray:
+        return _zoh_jacobian(ts, u_vals, theta, spec)
 
     tau_candidates = [
         min(tau_max * 0.5, max(tau_min * 2.0, factor * span))
@@ -720,11 +764,12 @@ def _solve_nlls(
         opt = least_squares(
             residual_fn,
             x0=x0,
+            jac=jac_fn,
             bounds=bounds,
             method="trf",
-            ftol=1e-12,
-            xtol=1e-12,
-            gtol=1e-12,
+            ftol=None,
+            xtol=1e-13,
+            gtol=1e-13,
         )
         if not opt.success:
             continue

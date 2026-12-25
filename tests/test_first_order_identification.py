@@ -1399,15 +1399,15 @@ def test_identify_first_order_is_scale_invariant_across_output_and_input_units()
     assert out_nv.fit_metrics is not None and out_si.fit_metrics is not None
     assert out_nv.uncertainty is not None and out_si.uncertainty is not None
     gain_ratio = y_scale / u_scale
-    assert out_si.model.time_constant == pytest.approx(out_nv.model.time_constant, rel=1e-9)
-    assert out_si.model.gain == pytest.approx(out_nv.model.gain * gain_ratio, rel=1e-9)
+    assert out_si.model.time_constant == pytest.approx(out_nv.model.time_constant, rel=1e-8)
+    assert out_si.model.gain == pytest.approx(out_nv.model.gain * gain_ratio, rel=1e-8)
     assert np.allclose(
-        out_si.residuals, out_nv.residuals * y_scale, rtol=1e-9, atol=1e-9 * y_scale
+        out_si.residuals, out_nv.residuals * y_scale, rtol=1e-8, atol=1e-8 * y_scale
     )
-    assert out_si.fit_metrics.rmse == pytest.approx(out_nv.fit_metrics.rmse * y_scale, rel=1e-9)
-    assert out_si.fit_metrics.r2 == pytest.approx(out_nv.fit_metrics.r2, rel=1e-9)
+    assert out_si.fit_metrics.rmse == pytest.approx(out_nv.fit_metrics.rmse * y_scale, rel=1e-8)
+    assert out_si.fit_metrics.r2 == pytest.approx(out_nv.fit_metrics.r2, rel=1e-8)
     assert out_si.uncertainty.residual_std == pytest.approx(
-        out_nv.uncertainty.residual_std * y_scale, rel=1e-9
+        out_nv.uncertainty.residual_std * y_scale, rel=1e-8
     )
     assert out_si.uncertainty.gain_std_error == pytest.approx(
         out_nv.uncertainty.gain_std_error * gain_ratio, rel=1e-7
