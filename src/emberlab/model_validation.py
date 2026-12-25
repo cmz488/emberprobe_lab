@@ -42,7 +42,7 @@ DEFAULT_MIN_VALIDATION_SAMPLES = 4
 OVERLAP_TIME_EPS = 1e-12
 DUPLICATE_VALUE_REL_TOL = 1e-12
 MIN_DUPLICATE_CONTIGUOUS_RUN = 4
-MIN_DUPLICATE_DYNAMIC_STEPS = 2
+MIN_DUPLICATE_DYNAMIC_STEPS = 1
 MAX_ANCHORS_PER_KEY = 32
 MAX_DT_ULP_FRACTION = 0.01
 DT_LOG2_BINS_PER_OCTAVE = 32.0
@@ -898,10 +898,11 @@ def _block_is_dynamic_duplicate(
     v_hi: int,
     *,
     variation_scale: float,
+    min_run_length: int,
 ) -> bool:
-    """按去直流偏置变化量级判定连续一致片段是否达到最小长度且含足够动态变化。"""
+    """按去直流偏置变化量级判定连续一致片段是否达到最小长度且含至少一次真实动态跳变。"""
     block_len = v_hi - v_lo + 1
-    if block_len < MIN_DUPLICATE_CONTIGUOUS_RUN:
+    if block_len < min_run_length:
         return False
     seg = val_y[v_lo : v_hi + 1]
     dynamic_steps = sum(
@@ -958,6 +959,7 @@ def _scan_anchor_candidates(
     *,
     u_scale: float,
     variation_scale: float,
+    min_run_length: int,
 ) -> tuple[float, float] | None:
     """沿未扫描过的对角线核验动态锚点候选，命中连续动态复制时返回留出区间。"""
     for fit_idx in candidates:
@@ -980,7 +982,13 @@ def _scan_anchor_candidates(
             continue
         v_lo, v_hi = span
         checked_diagonals[diag] = max(checked_diagonals.get(diag, -1), v_hi)
-        if _block_is_dynamic_duplicate(val_y, v_lo, v_hi, variation_scale=variation_scale):
+        if _block_is_dynamic_duplicate(
+            val_y,
+            v_lo,
+            v_hi,
+            variation_scale=variation_scale,
+            min_run_length=min_run_length,
+        ):
             return (float(val_ts[v_lo]), float(val_ts[v_hi]))
     return None
 
@@ -1000,6 +1008,7 @@ def _probe_val_anchor(
     *,
     u_scale: float,
     variation_scale: float,
+    min_run_length: int,
 ) -> tuple[tuple[float, float] | None, bool]:
     """查询目标对数步长分桶及相邻 ±1 分桶，返回 (命中区间, 是否触及截断桶)。"""
     y0_str, dy_str, u0_str, u1_str, dt_bin = base_key
@@ -1021,6 +1030,7 @@ def _probe_val_anchor(
             checked_diagonals,
             u_scale=u_scale,
             variation_scale=variation_scale,
+            min_run_length=min_run_length,
         )
         if hit is not None:
             return (hit, False)
@@ -1036,9 +1046,12 @@ def _scan_shifted_duplicates_with_status(
     val_ts: np.ndarray,
     val_y: np.ndarray,
     val_u: np.ndarray | None,
+    *,
+    min_contiguous_run: int = MIN_DUPLICATE_CONTIGUOUS_RUN,
 ) -> tuple[DuplicateCheckStatus, tuple[float, float] | None]:
-    """线性时间检测连续动态复制，触及截断桶且无法排除泄漏时保守返回 inconclusive。"""
-    if fit_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN or val_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN:
+    """线性时间检测连续动态复制，最小匹配长度与预登记 min_sample_count 联动。"""
+    effective_min_run = max(2, min(MIN_DUPLICATE_CONTIGUOUS_RUN, min_contiguous_run))
+    if fit_ts.size < effective_min_run or val_ts.size < effective_min_run:
         return ("none", None)
     fit_finite = fit_y[np.isfinite(fit_y)]
     val_finite = val_y[np.isfinite(val_y)]
@@ -1079,6 +1092,7 @@ def _scan_shifted_duplicates_with_status(
             checked_diagonals,
             u_scale=u_scale,
             variation_scale=variation_scale,
+            min_run_length=effective_min_run,
         )
         if hit is not None:
             return ("duplicate", hit)
@@ -1142,6 +1156,8 @@ def _is_exact_full_replay(
 def _detect_duplicate_recording_samples(
     meta: _IdentificationMeta,
     validation_io: IOValidationResult,
+    *,
+    min_contiguous_run: int = MIN_DUPLICATE_CONTIGUOUS_RUN,
 ) -> tuple[DuplicateCheckStatus, tuple[float, float] | None]:
     """优先检出全量精确重放，再以含输入与步长分桶的动态指纹检出复制或保守判定未决。"""
     if meta.timestamps.size == 0 or validation_io.timestamps.size == 0:
@@ -1164,7 +1180,13 @@ def _detect_duplicate_recording_samples(
     if full_replay is not None:
         return ("duplicate", full_replay)
     return _scan_shifted_duplicates_with_status(
-        meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
+        meta.timestamps,
+        fit_y,
+        fit_u,
+        validation_io.timestamps,
+        val_y,
+        val_u,
+        min_contiguous_run=min_contiguous_run,
     )
 
 
@@ -1257,6 +1279,8 @@ def _evaluate_same_stream_overlap(
 def _check_overlap_and_leakage(
     meta: _IdentificationMeta,
     validation_io: IOValidationResult,
+    *,
+    min_contiguous_run: int = MIN_DUPLICATE_CONTIGUOUS_RUN,
 ) -> tuple[OverlapReport, list[str], list[str], list[str]]:
     """核查拟合段与留出段的独立性、来源/内容重放、区间重叠及同流预处理一致性。"""
     independent_runs = meta.run_id != validation_io.run_id
@@ -1366,7 +1390,9 @@ def _check_overlap_and_leakage(
             )
         )
     if not overlap_detected:
-        dup_status, dup_interval = _detect_duplicate_recording_samples(meta, validation_io)
+        dup_status, dup_interval = _detect_duplicate_recording_samples(
+            meta, validation_io, min_contiguous_run=min_contiguous_run
+        )
         if dup_status == "duplicate" and dup_interval is not None:
             same_stream = True
             overlap_detected = True
@@ -2175,7 +2201,11 @@ def validate_holdout_model(
         raise ValueError("仅当 initial_output_mode='explicit' 时允许传入 initial_output")
 
     meta = _extract_meta(identification)
-    overlap, ov_reasons, ov_diag, ov_rem = _check_overlap_and_leakage(meta, validation_io)
+    overlap, ov_reasons, ov_diag, ov_rem = _check_overlap_and_leakage(
+        meta,
+        validation_io,
+        min_contiguous_run=thresholds.min_sample_count,
+    )
 
     if not meta.identifiable or meta.status == "unidentifiable" or meta.model is None:
         reasons = list(meta.rejection_reasons) or ["model_unidentifiable"]

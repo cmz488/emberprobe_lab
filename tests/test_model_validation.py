@@ -3007,3 +3007,236 @@ def test_r14_periodic_bucket_overflow_replay_rejected_and_independent_periodic_a
         r in res_adv.rejection_reasons
         for r in ("duplicate_sample_data", "duplicate_check_inconclusive")
     )
+
+
+def test_r15_single_transition_and_short_slice_copies_rejected_with_independent_controls() -> None:
+    """R15（复审 P1）：单动态跳变与 2-3 点短片段精确复制须拒绝，独立短记录与平基线对照须放行。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if i < 10 else 60.0 for i in range(121)]
+    y_fit = _analytical_first_order_piecewise(
+        ts_fit, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="sess-r15-fit",
+        dataset_id="dataset-r15-fit",
+        source_ref="memory://r15-fit",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r15-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    th_default = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r15/v1",
+    )
+
+    # A) 5 点复制 fit[7:12]（仅 1 次动态跳变，默认 first_sample + min_sample_count=4）-> 拒绝
+    cut_a = slice(7, 12)
+    src_a, cmap_a = _make_thermal_source(
+        [round(i * 0.1, 6) for i in range(5)],
+        u_fit[cut_a],
+        y_fit[cut_a],
+        session_id="sess-r15-copy-a",
+        dataset_id="dataset-r15-copy-a",
+        source_ref="memory://r15-copy-a",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_a = emberlab.create_run(src_a, name="r15-copy-a")
+    io_a = run_a.validate_io(
+        run_a.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_a,
+        loop_mode="open_loop",
+    )
+    res_a = run_a.validate_model(identified, io_a, thresholds=th_default)
+    assert res_a.status == "unvalidated"
+    assert res_a.ready_for_tuning is False
+    assert res_a.overlap.leakage_detected is True
+    assert "duplicate_sample_data" in res_a.rejection_reasons
+
+    # B) 3 点复制 fit[11:14]（explicit + min_sample_count=3）-> 拒绝
+    cut_b = slice(11, 14)
+    src_b, cmap_b = _make_thermal_source(
+        [round(i * 0.1, 6) for i in range(3)],
+        u_fit[cut_b],
+        y_fit[cut_b],
+        session_id="sess-r15-copy-b",
+        dataset_id="dataset-r15-copy-b",
+        source_ref="memory://r15-copy-b",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_b = emberlab.create_run(src_b, name="r15-copy-b")
+    io_b = run_b.validate_io(
+        run_b.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_b,
+        loop_mode="open_loop",
+    )
+    th_b = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r15-b/v1",
+        min_sample_count=3,
+    )
+    res_b = run_b.validate_model(
+        identified,
+        io_b,
+        thresholds=th_b,
+        initial_output_mode="explicit",
+        initial_output=float(io_b.output.physical_values[0]),
+    )
+    assert res_b.status == "unvalidated"
+    assert res_b.ready_for_tuning is False
+    assert res_b.overlap.leakage_detected is True
+    assert "duplicate_sample_data" in res_b.rejection_reasons
+
+    # C) 4 点复制 fit[8:12]（单动态跳变 + explicit + min_sample_count=4）-> 拒绝
+    cut_c = slice(8, 12)
+    src_c, cmap_c = _make_thermal_source(
+        [round(i * 0.1, 6) for i in range(4)],
+        u_fit[cut_c],
+        y_fit[cut_c],
+        session_id="sess-r15-copy-c",
+        dataset_id="dataset-r15-copy-c",
+        source_ref="memory://r15-copy-c",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_c = emberlab.create_run(src_c, name="r15-copy-c")
+    io_c = run_c.validate_io(
+        run_c.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_c,
+        loop_mode="open_loop",
+    )
+    res_c = run_c.validate_model(
+        identified,
+        io_c,
+        thresholds=th_default,
+        initial_output_mode="explicit",
+        initial_output=float(io_c.output.physical_values[0]),
+    )
+    assert res_c.status == "unvalidated"
+    assert res_c.ready_for_tuning is False
+    assert res_c.overlap.leakage_detected is True
+    assert "duplicate_sample_data" in res_c.rejection_reasons
+
+    # D) 2 点复制 fit[10:12]（单动态跳变 + explicit + min_sample_count=2）-> 拒绝
+    cut_d = slice(10, 12)
+    src_d, cmap_d = _make_thermal_source(
+        [round(i * 0.1, 6) for i in range(2)],
+        u_fit[cut_d],
+        y_fit[cut_d],
+        session_id="sess-r15-copy-d",
+        dataset_id="dataset-r15-copy-d",
+        source_ref="memory://r15-copy-d",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_d = emberlab.create_run(src_d, name="r15-copy-d")
+    io_d = run_d.validate_io(
+        run_d.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_d,
+        loop_mode="open_loop",
+    )
+    th_d = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        unit="degC",
+        source="preregistered://r15-d/v1",
+        min_sample_count=2,
+    )
+    res_d = run_d.validate_model(
+        identified,
+        io_d,
+        thresholds=th_d,
+        initial_output_mode="explicit",
+        initial_output=float(io_d.output.physical_values[0]),
+    )
+    assert res_d.status == "unvalidated"
+    assert res_d.ready_for_tuning is False
+    assert res_d.overlap.leakage_detected is True
+    assert "duplicate_sample_data" in res_d.rejection_reasons
+
+    # E) 独立对照：同平基线前段 [10,10,10] 后接不同阶跃幅值 45%（5 点与 3 点独立短记录）-> 放行
+    ts_e5 = [round(i * 0.1, 6) for i in range(5)]
+    u_e5 = [10.0, 10.0, 10.0, 45.0, 45.0]
+    y_e5 = _analytical_first_order_piecewise(
+        ts_e5, u_e5, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    src_e5, cmap_e5 = _make_thermal_source(
+        ts_e5,
+        u_e5,
+        y_e5,
+        session_id="sess-r15-indep-5",
+        dataset_id="dataset-r15-indep-5",
+        source_ref="memory://r15-indep-5",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_e5 = emberlab.create_run(src_e5, name="r15-indep-5")
+    io_e5 = run_e5.validate_io(
+        run_e5.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_e5,
+        loop_mode="open_loop",
+    )
+    res_e5 = run_e5.validate_model(identified, io_e5, thresholds=th_default)
+    assert res_e5.status == "validated"
+    assert res_e5.ready_for_tuning is True
+    assert res_e5.overlap.overlap_detected is False
+
+    ts_e3 = [round(i * 0.1, 6) for i in range(3)]
+    u_e3 = [45.0, 45.0, 45.0]
+    y_e3 = _analytical_first_order_piecewise(
+        ts_e3, u_e3, y_init=26.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    src_e3, cmap_e3 = _make_thermal_source(
+        ts_e3,
+        u_e3,
+        y_e3,
+        session_id="sess-r15-indep-3",
+        dataset_id="dataset-r15-indep-3",
+        source_ref="memory://r15-indep-3",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    run_e3 = emberlab.create_run(src_e3, name="r15-indep-3")
+    io_e3 = run_e3.validate_io(
+        run_e3.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap_e3,
+        loop_mode="open_loop",
+    )
+    res_e3 = run_e3.validate_model(
+        identified,
+        io_e3,
+        thresholds=th_b,
+        initial_output_mode="explicit",
+        initial_output=26.0,
+    )
+    assert res_e3.status == "validated"
+    assert res_e3.ready_for_tuning is True
+    assert res_e3.overlap.overlap_detected is False
