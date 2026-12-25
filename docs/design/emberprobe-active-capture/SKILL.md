@@ -19,7 +19,7 @@ description: 自动设计并审查基于 EmberProbe 边读边写时序编排的�
    - **跨周期终态锁存与联锁禁用锁存**：终态（`completed` / `clamped_completed` / `timeout_fallback` / `fault_interlock`）按 `boot_generation + request_seq` 锁存不被 `disabled` 覆盖；联锁或超时后清使能、清旧命令并锁存禁用态，联锁解除后绝不自动续跑旧激励；
    - 启动代次（`id_boot_gen`）、执行回执序号（`id_exc_ack_seq`）、**限幅后实际生效输入**（`id_applied_input`）与限幅/超时/故障状态标志。
    - 若仅发现普通控制变量而无受保护的固件预设，直接判定“缺少安全前提”，禁止裸写普通控制变量。
-4. **审查或设计 Lab 边读边写时序编排脚本**：核验 `baseline → probe_step → excitation → (settling) → recovery` 阶段编排（`recovery` 必须为最终阶段且不得跳过 `probe_step`，终态须由最终恢复请求确认）、活动请求 `request_seq` 全局唯一严格递增（重复序号换值无效）且与授权 `boot_generation` 一致、写入时刻落在阶段计划窗口及合理抖动容差（默认 `0.25 s`）和总时长上限内、目标幅值与计划一致（`recovery` 回到安全基线）、相邻写入满足软单步上限与硬斜率上限、双层限幅嵌套关系及异常中止钩子，确保编排事件、实际输入输出与限幅证据写入报告契约。
+4. **审查或设计 Lab 边读边写时序编排脚本**：核验 `baseline → probe_step → excitation → (settling) → recovery` 规范阶段顺序（禁止重复阶段、禁止 `excitation` 先于 `probe_step`、禁止在只读 `baseline` 阶段写入、不得跳过 `probe_step`，`recovery` 必须为最终阶段且终态须提供跨周期锁存留存证据）、必选采样通道齐全（含 `applied_input`、`measured_output`、`exc_state` 状态标志与 `timebase`）、活动请求 `request_seq` 全局唯一严格递增（重复序号换值无效）且与授权 `boot_generation` 一致、写入时刻非空且严格递增并落在阶段计划窗口及合理抖动容差（默认 `0.25 s`）和总时长上限内、目标幅值与计划一致（`recovery` 回到安全基线）、相邻写入满足软单步上限与硬斜率上限（拦截零间隔跳变）、双层限幅嵌套关系及异常中止钩子，确保编排事件、实际输入输出与限幅证据写入报告契约。
 5. **生成独立预览并提交单次人工评审单**：在任何固件修改或边读边写激励前，向现场人员展示完整方案、双层限幅依据、单次确认摘要绑定范围与独立急停方式，等待单次人工确认。即使工作区已有写权限，缺少独立预览与单次人工确认时也必须拒绝试写；确认过期、会话结束、发生超时/重启或任一绑定摘要变更后原确认立即失效，须重新确认。
 
 ## 2. 评审单输出结构

@@ -571,6 +571,134 @@ def test_same_sequence_mutated_command_rejected() -> None:
     assert "same_seq_mutated_command_rejected" in res.reasons
 
 
+def test_missing_timestamp_zero_dt_baseline_write_and_latch_persistence_regressions() -> None:
+    """核验缺失写入时刻、零间隔跳变、baseline 写入、终态锁存证据与历史重放评审单一致性。"""
+    base = _case_by_id("CASE-11")
+    w = base.write_events
+    r = base.firmware_receipts
+
+    # 1. 全部或部分写入缺少 requested_at_s 不得绕过时序校验
+    res_none_all = rehearse_active_capture(
+        replace(base, write_events=tuple(replace(e, requested_at_s=None) for e in w))
+    )
+    assert res_none_all.verdict == "missing_safety_prerequisites"
+    assert res_none_all.can_enter_identification is False
+    assert res_none_all.subsequent_stages_aborted is True
+    assert "missing_write_timestamp" in res_none_all.reasons
+
+    res_none_rec = rehearse_active_capture(
+        replace(base, write_events=w[:2] + (replace(w[2], requested_at_s=None),))
+    )
+    assert res_none_rec.can_enter_identification is False
+    assert "missing_write_timestamp" in res_none_rec.reasons
+
+    # 2. 同时刻（dt=0）相邻写入带幅值变化必须触发硬斜率与零间隔拒绝
+    res_zero_dt = rehearse_active_capture(
+        replace(
+            base,
+            write_events=(
+                replace(w[0], requested_at_s=3.5),
+                replace(w[1], requested_at_s=3.5),
+                w[2],
+            ),
+        )
+    )
+    assert res_zero_dt.verdict == "missing_safety_prerequisites"
+    assert res_zero_dt.can_enter_identification is False
+    assert res_zero_dt.subsequent_stages_aborted is True
+    assert "zero_interval_consecutive_writes" in res_zero_dt.reasons
+    assert "zero_or_negative_interval_slew_violation" in res_zero_dt.reasons
+    assert "runtime_write_exceeds_hard_slew_rate" in res_zero_dt.reasons
+
+    # 3. baseline 只读阶段插入写入必须拒绝
+    bw = (WriteRequestEvent("baseline", 1, 0.2, 0.0, 7, "acknowledged", 0.2, 0.0, True),) + tuple(
+        replace(e, request_seq=e.request_seq + 1) for e in w
+    )
+    br = (FirmwareReceiptEvent(7, 1, "tracking", True, 0.0, 0.0, 0.0),) + tuple(
+        replace(e, ack_seq=(e.ack_seq + 1 if e.ack_seq is not None else None)) for e in r
+    )
+    res_baseline_write = rehearse_active_capture(
+        replace(base, write_events=bw, firmware_receipts=br)
+    )
+    assert res_baseline_write.verdict == "missing_safety_prerequisites"
+    assert res_baseline_write.can_enter_identification is False
+    assert "write_during_readonly_baseline_forbidden" in res_baseline_write.reasons
+
+    # 4. 最终 recovery 回执缺少跨周期锁存留存证据必须拒绝进入辨识
+    res_unlatched = rehearse_active_capture(
+        replace(
+            base,
+            firmware_receipts=(
+                r[0],
+                r[1],
+                replace(r[2], terminal_state_latched=False, observed_after_ticks=0),
+            ),
+        )
+    )
+    assert res_unlatched.firmware_status == "unconfirmed"
+    assert res_unlatched.verdict == "execution_state_unknown"
+    assert res_unlatched.can_enter_identification is False
+    assert res_unlatched.subsequent_stages_aborted is True
+    assert "missing_terminal_latch_persistence_evidence" in res_unlatched.reasons
+
+    # 5. CASE-12 历史重放评审单须与 executable_probe_amplitude_allowed=False 保持一致
+    res_replay = rehearse_active_capture(_case_by_id("CASE-12"))
+    assert res_replay.executable_probe_amplitude_allowed is False
+    assert res_replay.review_sheet.orchestration_schedule["stages"] == ()
+    assert "只读复算" in str(res_replay.review_sheet.dual_layer_limits["probe_step_strategy"])
+
+
+@pytest.mark.parametrize("case_id", ["CASE-01", "CASE-11"])
+def test_plan_level_order_duplicates_state_channel_and_recovery_target_enforced(
+    case_id: str,
+) -> None:
+    """事前评审与写入路径均须拦截阶段乱序、重复阶段、缺状态通道与非基线 recovery。"""
+    base = _case_by_id(case_id)
+
+    # 1. 阶段乱序（excitation 先于 probe_step）
+    wrong_order = (
+        OrchestrationStage("baseline", 0.0, 2.0, 0.0, "基线"),
+        OrchestrationStage("excitation", 2.0, 2.0, 0.20, "先激励"),
+        OrchestrationStage("probe_step", 4.0, 1.0, 0.08, "后试探"),
+        OrchestrationStage("recovery", 5.0, 1.0, 0.0, "恢复"),
+    )
+    res_order = rehearse_active_capture(replace(base, plan=replace(base.plan, stages=wrong_order)))
+    assert res_order.verdict == "missing_safety_prerequisites"
+    assert res_order.can_enter_identification is False
+    assert res_order.executable_probe_amplitude_allowed is False
+    assert "orchestration_stage_order_invalid" in res_order.reasons
+
+    # 2. 重复 recovery 阶段
+    dup_recovery = base.plan.stages + (OrchestrationStage("recovery", 10.5, 1.0, 0.0, "重复恢复"),)
+    res_dup = rehearse_active_capture(replace(base, plan=replace(base.plan, stages=dup_recovery)))
+    assert res_dup.verdict == "missing_safety_prerequisites"
+    assert res_dup.can_enter_identification is False
+    assert res_dup.executable_probe_amplitude_allowed is False
+    assert "duplicate_orchestration_stage" in res_dup.reasons
+
+    # 3. 必选采样通道缺少 exc_state 状态标志
+    plan_no_state = replace(
+        base.plan, required_channels=("applied_input", "measured_output", "timebase")
+    )
+    res_no_state = rehearse_active_capture(replace(base, plan=plan_no_state))
+    assert res_no_state.verdict == "missing_safety_prerequisites"
+    assert res_no_state.can_enter_identification is False
+    assert res_no_state.executable_probe_amplitude_allowed is False
+    assert "missing_required_sampling_channels" in res_no_state.reasons
+
+    # 4. 计划 recovery 目标偏离安全基线 0.0（改为 0.19）
+    bad_rec_stages = tuple(
+        replace(st, target_value=0.19) if st.stage == "recovery" else st for st in base.plan.stages
+    )
+    res_bad_rec = rehearse_active_capture(
+        replace(base, plan=replace(base.plan, stages=bad_rec_stages))
+    )
+    assert res_bad_rec.verdict == "missing_safety_prerequisites"
+    assert res_bad_rec.can_enter_identification is False
+    assert res_bad_rec.executable_probe_amplitude_allowed is False
+    assert "planned_recovery_target_not_safe_baseline" in res_bad_rec.reasons
+
+
 def test_evidence_document_and_design_docs_stay_in_sync() -> None:
     """证据文档必须与当前代码预演结果完全一致，设计文档须包含关键契约条款。"""
     evidence_path = REPO_ROOT / "docs" / "evidence" / "t09-active-capture-rehearsal.md"

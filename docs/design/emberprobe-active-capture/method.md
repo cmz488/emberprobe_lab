@@ -165,15 +165,16 @@ void IdExcitation_Step(float dt_s) {
 Lab 编排脚本借助 EmberProbe 并行采样与 `variables_write` 的**边读边写**能力按阶段推进，并在上位机侧实施**软限幅**，与 MCU 侧硬限幅构成双层保护：
 
 - **双层限幅嵌套关系**：必须满足 `mechanical_min <= hard_min <= soft_min <= soft_max <= hard_max <= mechanical_max`，且 `hard_max_slew_rate > 0`、`hard_timeout_ms > 0`、`soft_max_step_delta > 0`、`safe_fallback_value` 落在 `[hard_min, hard_max]` 内。任一不满足，或缺少已核实物理单位/机械安全边界时，事前拦截并拒绝写入，**且严禁给出任何可执行试探幅值**。
-- **结构化编排阶段**：
-  - `baseline`：只读连续采样，建立噪声、零漂、采样率与安全初态基线；
+- **结构化编排阶段（必须严格遵循规范顺序且不可重复）**：
+  - 规范顺序为 `baseline → probe_step → excitation → (settling) → recovery`，禁止重复阶段、禁止将 `excitation` 置于 `probe_step` 之前，且必选采样通道必须包含 `applied_input`、`measured_output`、`exc_state`（限幅/超时状态标志）与 `timebase`。
+  - `baseline`：严格**只读连续采样**，禁止发起任何写入请求，用于建立噪声、零漂、采样率与安全初态基线；
   - `probe_step`：仅在单位与机械安全前提全部核实后，施加安全裕度内的小幅试探阶跃，核对极性、方向、限幅状态与实际响应；
   - `excitation`：按时序写入有界阶跃、多阶跃或伪随机激励，持续订阅实际生效输入与测量输出；
-  - `settling`（可选独立阶段）与 `recovery`（**必须作为编排计划与实际写入的最终阶段**）：写回安全基线并持续采样至恢复稳态，最后发送结束标志触发固件锁存 `completed` / `clamped_completed`。缺少 `recovery` 阶段、或仅非最终阶段提前报告完成而最终 `recovery` 阶段仍为 `tracking`/`clamped` 时，一律不得判已完成或进入辨识。
+  - `settling`（可选独立阶段）与 `recovery`（**必须作为编排计划与实际写入的最终阶段**）：写回安全基线并持续采样至恢复稳态，最后发送结束标志触发固件锁存 `completed` / `clamped_completed`。最终恢复终态回执必须提供跨周期锁存留存证据（`terminal_state_latched=True` 且 `observed_after_ticks > 0`），缺少 `recovery` 阶段、缺少锁存留存证据、或仅非最终阶段提前报告完成而最终 `recovery` 阶段仍为 `tracking`/`clamped` 时，一律不得判已完成或进入辨识。
 - **授权代次、唯一递增序号与计划时序一致性**：
   - 所有活动写入请求与固件回执必须严格匹配单次授权绑定的 `boot_generation`；活动写入的 `request_seq` 必须全局唯一且严格递增（相同序号重复写入但修改命令值无效，固件保持已接受值并拒绝记录）。
-  - 必需写入阶段（`probe_step`、`excitation`、`recovery`）均须按计划顺序实际执行，不得跳过 `probe_step`；写入目标值须与计划阶段 `target_value` 一致（默认数值容差 `target_value_tolerance = 1e-6`），其中 `recovery` 必须回到安全基线 `safe_fallback_value`；相邻写入单步变化须满足 `soft_max_step_delta` 且按时间间隔核验 `hard_max_slew_rate`。
-  - **合理抖动容差判据**：默认 `stage_timing_tolerance_s = 0.25 s`，每条写入时刻 `requested_at_s` 必须单调不减，落在对应计划阶段窗口 `[max(0, start - tol), start + duration + tol]` 内，且不得超过计划总时长加容差或 `max_total_duration_s`。合法小抖动（如 `2.002 s` 对应计划 `2.0 s`）正常放行，越窗或逆序写入一律拒绝。
+  - 必需写入阶段（`probe_step`、`excitation`、`recovery`）均须按计划顺序实际执行，不得跳过 `probe_step`、不得在 `baseline` 阶段写入；每条写入必须提供 `requested_at_s`（缺失写入时刻一律拒绝），相邻写入时间间隔须严格大于 0（零间隔或同时刻幅值跳变判超硬斜率拒绝）；写入目标值须与计划阶段 `target_value` 一致（默认数值容差 `target_value_tolerance = 1e-6`），其中 `recovery` 必须回到安全基线 `safe_fallback_value`；相邻写入单步变化须满足 `soft_max_step_delta` 且按时间间隔核验 `hard_max_slew_rate`。
+  - **合理抖动容差判据**：默认 `stage_timing_tolerance_s = 0.25 s`，每条写入时刻 `requested_at_s` 必须严格递增，落在对应计划阶段窗口 `[max(0, start - tol), start + duration + tol]` 内，且不得超过计划总时长加容差或 `max_total_duration_s`。合法小抖动（如 `2.002 s` 对应计划 `2.0 s`）正常放行，缺失时刻、零间隔、越窗或逆序写入一律拒绝。
 - **异常中止与只读重放**：脚本强制开启 `abort_on_timeout=True` 与 `abort_on_discontinuity=True`。历史重放（`replay_mode=True`）只加载冻结快照，严禁触发任何写入或硬件工具。
 
 ## 2. 参与方职责与安全边界

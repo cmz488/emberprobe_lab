@@ -215,8 +215,17 @@ OVER_LIMIT_REASON_CODES = frozenset(
 
 ACTIVE_WRITE_OUTCOMES = frozenset({"acknowledged", "timed_out", "disconnected", "cancelled"})
 REQUIRED_STAGES = frozenset({"baseline", "probe_step", "excitation", "recovery"})
+CANONICAL_STAGE_ORDER: Mapping[CaptureStageKind, int] = freeze_value(
+    {
+        "baseline": 0,
+        "probe_step": 1,
+        "excitation": 2,
+        "settling": 3,
+        "recovery": 4,
+    }
+)  # type: ignore[assignment]
 REQUIRED_WRITE_STAGES = ("probe_step", "excitation", "recovery")
-REQUIRED_CHANNEL_ROLES = frozenset({"applied_input", "measured_output", "timebase"})
+REQUIRED_CHANNEL_ROLES = frozenset({"applied_input", "measured_output", "exc_state", "timebase"})
 
 
 def _append_unique(items: list[str], value: str) -> None:
@@ -1455,6 +1464,7 @@ def _check_single_stage_limits(
     prev_stage: OrchestrationStage | None,
     contract: FirmwareSafetyContract,
     soft: LabSoftLimits,
+    target_tolerance: float,
     reasons: list[str],
     diagnostics: list[str],
 ) -> None:
@@ -1516,6 +1526,20 @@ def _check_single_stage_limits(
             ),
         )
 
+    if (
+        stage.stage == "recovery"
+        and contract.safe_fallback_value is not None
+        and abs(val - contract.safe_fallback_value) > target_tolerance
+    ):
+        _append_unique(reasons, "planned_recovery_target_not_safe_baseline")
+        _append_unique(
+            diagnostics,
+            (
+                f"编排计划 recovery 阶段目标幅值 {val} 未回到安全基线 "
+                f"{contract.safe_fallback_value}，禁止进入评审或执行。"
+            ),
+        )
+
     if prev_stage is None:
         return
 
@@ -1550,6 +1574,21 @@ def _check_orchestration_plan(
         )
 
     present_stages = {stage.stage for stage in plan.stages}
+    if len(present_stages) != len(plan.stages):
+        _append_unique(reasons, "duplicate_orchestration_stage")
+        _append_unique(diagnostics, "编排计划包含重复阶段定义，每个阶段类型至多声明一次。")
+
+    stage_ranks = [CANONICAL_STAGE_ORDER[stage.stage] for stage in plan.stages]
+    if stage_ranks != sorted(stage_ranks):
+        _append_unique(reasons, "orchestration_stage_order_invalid")
+        _append_unique(
+            diagnostics,
+            (
+                "编排计划阶段顺序不符合规范 "
+                "baseline → probe_step → excitation → (settling) → recovery。"
+            ),
+        )
+
     missing_stages = sorted(REQUIRED_STAGES - present_stages)
     if missing_stages:
         _append_unique(reasons, "missing_required_orchestration_stages")
@@ -1567,7 +1606,13 @@ def _check_orchestration_plan(
     prev_stage: OrchestrationStage | None = None
     for stage in plan.stages:
         _check_single_stage_limits(
-            stage, prev_stage, contract, plan.soft_limits, reasons, diagnostics
+            stage,
+            prev_stage,
+            contract,
+            plan.soft_limits,
+            plan.target_value_tolerance,
+            reasons,
+            diagnostics,
         )
         prev_stage = stage
 
@@ -1739,17 +1784,9 @@ def _check_write_plan_and_timing(
             ),
         )
 
-    if prev_requested_at_s is not None and event.requested_at_s is not None:
-        if event.requested_at_s < prev_requested_at_s - 1e-12:
-            invalid = True
-            _append_unique(reasons, "write_timestamp_out_of_order")
-            _append_unique(
-                diagnostics,
-                (
-                    f"写入序号 {event.request_seq} 时刻 {event.requested_at_s}s 早于前序写入 "
-                    f"{prev_requested_at_s}s。"
-                ),
-            )
+    invalid = (
+        _check_write_timestamp_order(event, prev_requested_at_s, reasons, diagnostics) or invalid
+    )
 
     if prev_target is not None:
         step_delta = abs(event.target_value - prev_target)
@@ -1772,6 +1809,38 @@ def _check_write_plan_and_timing(
     return invalid, matched_idx
 
 
+def _check_write_timestamp_order(
+    event: WriteRequestEvent,
+    prev_requested_at_s: float | None,
+    reasons: list[str],
+    diagnostics: list[str],
+) -> bool:
+    """核验相邻写入时刻严格递增，拦截逆序或零间隔同时刻写入。"""
+    if prev_requested_at_s is None or event.requested_at_s is None:
+        return False
+    if event.requested_at_s < prev_requested_at_s - 1e-12:
+        _append_unique(reasons, "write_timestamp_out_of_order")
+        _append_unique(
+            diagnostics,
+            (
+                f"写入序号 {event.request_seq} 时刻 {event.requested_at_s}s 早于前序写入 "
+                f"{prev_requested_at_s}s。"
+            ),
+        )
+        return True
+    if abs(event.requested_at_s - prev_requested_at_s) <= 1e-12:
+        _append_unique(reasons, "zero_interval_consecutive_writes")
+        _append_unique(
+            diagnostics,
+            (
+                f"写入序号 {event.request_seq} 与前序写入处于同一时刻 "
+                f"{event.requested_at_s}s，违反严格递增时序要求。"
+            ),
+        )
+        return True
+    return False
+
+
 def _check_write_time_window(
     event: WriteRequestEvent,
     planned_stage: OrchestrationStage,
@@ -1779,9 +1848,17 @@ def _check_write_time_window(
     reasons: list[str],
     diagnostics: list[str],
 ) -> bool:
-    """核验写入时刻是否落在计划阶段窗口（含合法抖动容差）及总时长上限内。"""
+    """核验写入时刻存在且落在计划阶段窗口（含合法抖动容差）及总时长上限内。"""
     if event.requested_at_s is None:
-        return False
+        _append_unique(reasons, "missing_write_timestamp")
+        _append_unique(
+            diagnostics,
+            (
+                f"阶段 {event.stage}（seq={event.request_seq}）缺少写入时刻 requested_at_s，"
+                "无法核验计划窗口、顺序与硬斜率，禁止进入系统辨识。"
+            ),
+        )
+        return True
     invalid = False
     tol = plan.stage_timing_tolerance_s
     win_start = max(0.0, planned_stage.planned_start_s - tol)
@@ -1818,11 +1895,24 @@ def _check_inter_write_slew_rate(
     reasons: list[str],
     diagnostics: list[str],
 ) -> bool:
-    """按相邻写入时间间隔核验等效变化率是否超过 MCU 硬斜率上限。"""
+    """按相邻写入时间间隔核验等效变化率是否超过 MCU 硬斜率上限（含零间隔/负间隔拦截）。"""
     if prev_requested_at_s is None or event.requested_at_s is None:
         return False
     dt = event.requested_at_s - prev_requested_at_s
-    if dt <= 0.0 or fw.hard_max_slew_rate is None:
+    if dt <= 0.0:
+        if step_delta > 1e-12:
+            _append_unique(reasons, "zero_or_negative_interval_slew_violation")
+            _append_unique(reasons, "runtime_write_exceeds_hard_slew_rate")
+            _append_unique(
+                diagnostics,
+                (
+                    f"序号 {event.request_seq} 与前序写入时间间隔 {dt:.6g}s <= 0 "
+                    f"且幅值变化 {step_delta:.6g}，瞬时变化率超出 MCU 硬斜率上限。"
+                ),
+            )
+            return True
+        return False
+    if fw.hard_max_slew_rate is None:
         return False
     avg_slew = step_delta / dt
     if avg_slew > fw.hard_max_slew_rate + 1e-12:
@@ -1851,6 +1941,17 @@ def _check_single_write_event_validity(
     soft = scenario.plan.soft_limits
     auth = scenario.authorization
     invalid = False
+
+    if event.stage == "baseline":
+        invalid = True
+        _append_unique(reasons, "write_during_readonly_baseline_forbidden")
+        _append_unique(
+            diagnostics,
+            (
+                f"baseline 阶段仅允许只读连续采样，禁止发起写入（seq={event.request_seq}），"
+                "已拒绝进入系统辨识。"
+            ),
+        )
 
     mismatch_initial = (
         scenario.initial_boot_generation is not None
@@ -2212,6 +2313,22 @@ def _evaluate_terminal_completion(
         )
         return "unconfirmed", True
 
+    if (
+        final_receipt is None
+        or not final_receipt.terminal_state_latched
+        or final_receipt.observed_after_ticks <= 0
+    ):
+        _append_unique(reasons, "missing_terminal_latch_persistence_evidence")
+        _append_unique(
+            diagnostics,
+            (
+                "最终 recovery 终态回执缺少跨周期锁存留存证据"
+                "（须满足 terminal_state_latched=True 且 observed_after_ticks > 0），"
+                "无法证明低频读取不会被 disabled 覆盖，禁止进入辨识。"
+            ),
+        )
+        return "unconfirmed", True
+
     if has_clamp:
         _append_unique(reasons, "firmware_hard_clamp_engaged")
         _append_unique(
@@ -2486,6 +2603,15 @@ def _probe_amplitude_allowed(reasons: Sequence[str]) -> bool:
     return "executable_probe_amplitude_forbidden" not in reasons
 
 
+def _resolve_probe_step_strategy(replay_mode: bool, probe_allowed: bool) -> str:
+    """根据是否历史重放与安全前提核验结果生成评审单小幅试探策略描述。"""
+    if replay_mode:
+        return "历史离线重放仅只读复算，不给出可执行试探幅值且禁止触发硬件写入"
+    if probe_allowed:
+        return "安全裕度内小幅试探（须经单次人工确认后执行）"
+    return "禁止给出可执行试探幅值（缺少已核实单位或机械安全边界）"
+
+
 def _build_review_sheet(
     scenario: FictionalCaptureScenario,
     limits_digest: str,
@@ -2501,7 +2627,8 @@ def _build_review_sheet(
     plan = scenario.plan
     soft = plan.soft_limits
     unverified: list[str] = []
-    probe_allowed = _probe_amplitude_allowed(reasons)
+    probe_allowed = (not scenario.replay_mode) and _probe_amplitude_allowed(reasons)
+    probe_strategy_text = _resolve_probe_step_strategy(scenario.replay_mode, probe_allowed)
 
     object_and_scope = {
         "project_id": plan.project_id,
@@ -2559,11 +2686,7 @@ def _build_review_sheet(
         "lab_soft_max_step_delta": _mark_or_record_unverified(
             soft.soft_max_step_delta, "plan.soft_limits.soft_max_step_delta", unverified
         ),
-        "probe_step_strategy": (
-            "安全裕度内小幅试探（须经单次人工确认后执行）"
-            if probe_allowed
-            else "禁止给出可执行试探幅值（缺少已核实单位或机械安全边界）"
-        ),
+        "probe_step_strategy": probe_strategy_text,
         "independent_estop": _mark_or_record_unverified(
             fw.independent_estop, "firmware_contract.independent_estop", unverified
         ),
