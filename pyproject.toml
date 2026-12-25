@@ -7,11 +7,39 @@ authors = [
     { name = "cmz488", email = "3425486153@qq.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "httpx>=0.27.0",
+    "ipykernel>=6.29.0",
+    "jupyter-client>=8.6.0",
+    "matplotlib>=3.9.0",
+    "numpy>=2.0.0",
+    "pyarrow>=17.0.0",
+    "pydantic>=2.8.0",
+    "scipy>=1.14.0",
+]
 
 [project.scripts]
-emberprobe-lab = "emberprobe_lab:main"
+emberlab = "emberlab.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
 
 [build-system]
-requires = ["uv_build>=0.13.13,<0.14.0"]
-build-backend = "uv_build"
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/emberlab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
