@@ -229,6 +229,30 @@ def _build_validated_first_order_model(
     return (val_run, identified, validation)
 
 
+def _offline_compute_settling(
+    t_post: list[float],
+    y_post: list[float],
+    r_target: float,
+    step_amp: float,
+    eval_cfg: dict[str, object],
+) -> tuple[bool, float | None]:
+    """按离线 JSON 配置独立核算是否稳定入带与调节时间。"""
+    band_abs = eval_cfg["settling_band_absolute"]
+    band_frac = float(eval_cfg["settling_band_fraction"])
+    min_hold = int(eval_cfg["min_settling_hold_samples"])
+    if band_abs is None and step_amp == 0.0:
+        return (False, None)
+    half_band = float(band_abs) if band_abs is not None else band_frac * step_amp
+    in_band = [abs(val - r_target) <= half_band for val in y_post]
+    if not in_band[-1]:
+        return (False, None)
+    last_out = max((idx for idx, flag in enumerate(in_band) if not flag), default=-1)
+    settle_rel = last_out + 1
+    if len(y_post) - settle_rel < min_hold:
+        return (False, None)
+    return (True, t_post[settle_rel] - t_post[0])
+
+
 def _offline_recompute_metrics_from_dict(sim_dict: dict[str, object]) -> dict[str, object]:
     """仅依赖导出 JSON 字典中的轨迹与评价配置，独立纯 Python 复算五项闭环指标。"""
     ts = [float(v) for v in sim_dict["timestamps"]]  # type: ignore[union-attr]
@@ -255,38 +279,8 @@ def _offline_recompute_metrics_from_dict(sim_dict: dict[str, object]) -> dict[st
         overshoot_abs = 0.0
         overshoot_pct = None
 
-    band_abs = eval_cfg["settling_band_absolute"]
-    band_frac = float(eval_cfg["settling_band_fraction"])
-    min_hold = int(eval_cfg["min_settling_hold_samples"])
-    if band_abs is not None:
-        half_band = float(band_abs)
-    elif step_amp > 0.0:
-        half_band = band_frac * step_amp
-    else:
-        half_band = 0.0
-
+    settled, settling_time = _offline_compute_settling(t_post, y_post, r_target, step_amp, eval_cfg)
     n_post = len(y_post)
-    if step_amp == 0.0 and band_abs is None:
-        settled = False
-        settling_time: float | None = None
-    else:
-        in_band = [abs(val - r_target) <= half_band for val in y_post]
-        if not in_band[-1]:
-            settled = False
-            settling_time = None
-        else:
-            last_out = None
-            for idx, flag in enumerate(in_band):
-                if not flag:
-                    last_out = idx
-            settle_rel = 0 if last_out is None else last_out + 1
-            if n_post - settle_rel < min_hold:
-                settled = False
-                settling_time = None
-            else:
-                settled = True
-                settling_time = t_post[settle_rel] - t_post[0]
-
     ss_samples = eval_cfg["steady_state_window_samples"]
     if ss_samples is not None:
         ss_count = int(ss_samples)
@@ -1453,17 +1447,25 @@ def test_offline_recompute_overrides_unstable_baseline_weighted_sum_and_extra_co
     )
     json.dumps(res_unstable_base.to_dict(), allow_nan=False)
 
-    # 2) 离线复算切换更宽误差带（5%）与更严硬约束时，重算 metrics 字段与约束判定同步更新
+    # 2) 离线复算切换更宽误差带（5%）时，逐个候选验证重算 metrics 与调节时间同步更新
     loose_eval = emberlab.MetricEvaluationConfig(settling_band_fraction=0.05)
     recomp_loose = res_unstable_base.recompute_comparison(evaluation_config=loose_eval)
-    for orig, new in zip(res_unstable_base.candidates, recomp_loose.candidates, strict=False):
-        _ = (orig, new)
-    top_loose = recomp_loose.feasible_candidates[0]
-    assert top_loose.metrics is not None
-    assert top_loose.metrics.settling_band_fraction == pytest.approx(0.05)
-    assert top_loose.to_dict()["metrics"]["settling_band_fraction"] == pytest.approx(0.05)
+    orig_by_id = {c.candidate_id: c for c in res_unstable_base.candidates}
+    for cand_new in recomp_loose.candidates:
+        if cand_new.simulation.status != "completed":
+            continue
+        assert cand_new.metrics is not None
+        assert cand_new.metrics.settling_band_fraction == pytest.approx(0.05)
+        assert cand_new.to_dict()["metrics"]["settling_band_fraction"] == pytest.approx(0.05)
+        orig_metrics = orig_by_id[cand_new.candidate_id].metrics
+        if (
+            orig_metrics is not None
+            and orig_metrics.settling_time is not None
+            and cand_new.metrics.settling_time is not None
+        ):
+            assert cand_new.metrics.settling_time <= orig_metrics.settling_time + 1e-12
 
-    # 3) 直接调用 evaluate_pid_constraints 核验 max_overshoot_absolute / max_iae / max_peak_command
+    # 3) 直接调用 evaluate_pid_constraints 核验超限违约及 output/control/time 三项错单位拦截
     top_sim = res_unstable_base.recommended_candidate.simulation
     ok_strict, viols, reasons = emberlab.evaluate_pid_constraints(
         top_sim,
@@ -1477,7 +1479,23 @@ def test_offline_recompute_overrides_unstable_baseline_weighted_sum_and_extra_co
     assert "max_peak_command_control_exceeded" in reasons
     assert len(viols) >= 2
 
-    # 4) 极窄容差持平场景：相对容差内不构成显著改进 -> no_improvement
+    with pytest.raises(ValueError, match="output_unit"):
+        emberlab.evaluate_pid_constraints(
+            top_sim,
+            emberlab.PIDHardConstraints(output_unit="K", max_overshoot_absolute=1000.0),
+        )
+    with pytest.raises(ValueError, match="control_unit"):
+        emberlab.evaluate_pid_constraints(
+            top_sim,
+            emberlab.PIDHardConstraints(control_unit="A", max_peak_applied_control=1e9),
+        )
+    with pytest.raises(ValueError, match="time_unit"):
+        emberlab.evaluate_pid_constraints(
+            top_sim,
+            emberlab.PIDHardConstraints(time_unit="ms", max_settling_time=1e6),
+        )
+
+    # 4) 极窄容差持平场景：相对容差内不构成显著改进，且基线保持合并排名第 1
     good_ctrl = res_unstable_base.recommended_candidate.controller
     same_sim = val_run.simulate_pid_baseline(
         validation, controller=good_ctrl, scenario=scenario, initial_state=init_state
@@ -1506,5 +1524,68 @@ def test_offline_recompute_overrides_unstable_baseline_weighted_sum_and_extra_co
     )
     assert tie_summary.recommendation_status == "no_improvement"
     assert tie_summary.recommended_candidate_id is None
+    assert tie_summary.baseline.rank_with_baseline == 1
+    assert tie_summary.candidates[0].rank_with_baseline == 2
     assert tie_summary.candidates[0].beats_baseline is False
 
+    # 5) 首要目标在相对容差内与基线持平、由次优先级决定排序、beats_baseline 与推荐一致
+    short_scen = emberlab.PIDScenario(
+        setpoint_initial=0.0,
+        setpoint_target=10.0,
+        duration=2.0,
+        setpoint_unit="degC",
+        time_unit="s",
+    )
+    short_init = emberlab.PIDInitialState(initial_output=0.0)
+    base_stub = val_run.simulate_pid_baseline(
+        validation,
+        controller=emberlab.PIDControllerDefinition(
+            kp=1.0,
+            ki=0.0,
+            kd=0.0,
+            sample_time=1.0,
+            time_unit="s",
+            input_unit="%",
+            output_unit="degC",
+        ),
+        scenario=short_scen,
+        initial_state=short_init,
+    )
+
+    def _make_traj_sim(kp_val: float, y_mid: float, y_end: float) -> emberlab.PIDSimulationResult:
+        """构造同条件三点阶跃响应仿真桩，精确控制 IAE 与超调百分比。"""
+        y_arr = np.array([0.0, y_mid, y_end], dtype=np.float64)
+        y_arr.setflags(write=False)
+        ctrl_i = replace(base_stub.controller, kp=kp_val)
+        return replace(base_stub, controller=ctrl_i, predicted_output=y_arr)
+
+    # t=[0,1,2], r=[10,10,10], y=[0, y1, y2] -> IAE = 5 + |10-y1| + 0.5*|10-y2|
+    # 基线 IAE=10.5, 超调=5%；A IAE=10.5-5e-9(容差内持平), 超调=6%；B IAE=10.5-4e-9, 超调=4%
+    sim_base_tie = _make_traj_sim(1.0, 10.5, 0.0)
+    sim_cand_a = _make_traj_sim(1.1, 10.6, 0.2 + 1e-8)
+    sim_cand_b = _make_traj_sim(1.2, 10.4, -0.2 + 8e-9)
+
+    lex_tie_summary = emberlab.rank_pid_candidates(
+        baseline_simulation=sim_base_tie,
+        candidate_simulations=(("cand-A", sim_cand_a), ("cand-B", sim_cand_b)),
+        constraints=emberlab.PIDHardConstraints(require_settled=False),
+        objectives=emberlab.PIDObjectiveConfig(
+            mode="lexicographic",
+            priorities=("iae", "overshoot_percent"),
+            min_improvement_rel_tol=1e-9,
+        ),
+    )
+    assert lex_tie_summary.recommendation_status == "recommended"
+    assert lex_tie_summary.recommended_candidate_id == "cand-B"
+    assert lex_tie_summary.best_feasible_candidate_id == "cand-B"
+    assert lex_tie_summary.baseline.rank_with_baseline == 2
+
+    cand_b_eval, cand_a_eval = lex_tie_summary.candidates
+    assert cand_b_eval.candidate_id == "cand-B"
+    assert cand_b_eval.rank == 1
+    assert cand_b_eval.rank_with_baseline == 1
+    assert cand_b_eval.beats_baseline is True
+    assert cand_a_eval.candidate_id == "cand-A"
+    assert cand_a_eval.rank == 2
+    assert cand_a_eval.rank_with_baseline == 3
+    assert cand_a_eval.beats_baseline is False

@@ -759,6 +759,55 @@ def _extract_metric_value(
     return raw if (raw is not None and math.isfinite(raw)) else None
 
 
+def _check_optional_upper_limit(
+    *,
+    constraint: str,
+    metric: str,
+    limit: float | None,
+    observed: float | None,
+    unit: str,
+    unavailable_code: str,
+    unavailable_reason: str,
+    exceeded_code: str,
+    exceeded_label: str,
+    violations: list[ConstraintViolation],
+    reasons: list[str],
+) -> None:
+    """核验单个可缺失上界硬约束，缺失或超限时记录违约与淘汰原因。"""
+    if limit is None:
+        return
+    if observed is None:
+        _append_unique(reasons, unavailable_code)
+        violations.append(
+            ConstraintViolation(
+                constraint=constraint,
+                metric=metric,
+                operator="<=",
+                limit=limit,
+                observed=None,
+                unit=unit,
+                reason=unavailable_reason,
+            )
+        )
+        return
+    if observed > limit:
+        _append_unique(reasons, exceeded_code)
+        violations.append(
+            ConstraintViolation(
+                constraint=constraint,
+                metric=metric,
+                operator="<=",
+                limit=limit,
+                observed=observed,
+                unit=unit,
+                reason=(
+                    f"{exceeded_label} {observed:.6g} {unit} "
+                    f"超过硬约束上限 {limit:.6g} {unit}。"
+                ),
+            )
+        )
+
+
 def _evaluate_constraints_with_metrics(
     sim: PIDSimulationResult,
     metrics: PIDMetrics | None,
@@ -806,91 +855,48 @@ def _evaluate_constraints_with_metrics(
             )
         )
 
-    if constraints.max_overshoot_percent is not None:
-        limit = constraints.max_overshoot_percent
-        obs = metrics.overshoot_percent
-        if obs is None:
-            _append_unique(reasons, "overshoot_percent_unavailable")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_overshoot_percent",
-                    metric="overshoot_percent",
-                    operator="<=",
-                    limit=limit,
-                    observed=None,
-                    unit="%",
-                    reason="零阶跃场景下百分比超调不可定义，无法证明满足百分比超调硬约束。",
-                )
-            )
-        elif obs > limit:
-            _append_unique(reasons, "max_overshoot_percent_exceeded")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_overshoot_percent",
-                    metric="overshoot_percent",
-                    operator="<=",
-                    limit=limit,
-                    observed=obs,
-                    unit="%",
-                    reason=f"超调百分比 {obs:.6g}% 超过硬约束上限 {limit:.6g}%。",
-                )
-            )
-
-    if constraints.max_overshoot_absolute is not None:
-        limit = constraints.max_overshoot_absolute
-        obs = metrics.overshoot_absolute
-        if obs > limit:
-            _append_unique(reasons, "max_overshoot_absolute_exceeded")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_overshoot_absolute",
-                    metric="overshoot_absolute",
-                    operator="<=",
-                    limit=limit,
-                    observed=obs,
-                    unit=metrics.output_unit,
-                    reason=(
-                        f"绝对超调 {obs:.6g} {metrics.output_unit} "
-                        f"超过硬约束上限 {limit:.6g} {metrics.output_unit}。"
-                    ),
-                )
-            )
-
-    if constraints.max_settling_time is not None:
-        limit = constraints.max_settling_time
-        obs = metrics.settling_time
-        if obs is None:
-            _append_unique(reasons, "max_settling_time_unsettled")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_settling_time",
-                    metric="settling_time",
-                    operator="<=",
-                    limit=limit,
-                    observed=None,
-                    unit=metrics.time_unit,
-                    reason=(
-                        f"响应未稳定（settling_time=None，原因：{metrics.settling_status_reason}），"
-                        f"无法满足调节时间上限 {limit:.6g} {metrics.time_unit}。"
-                    ),
-                )
-            )
-        elif obs > limit:
-            _append_unique(reasons, "max_settling_time_exceeded")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_settling_time",
-                    metric="settling_time",
-                    operator="<=",
-                    limit=limit,
-                    observed=obs,
-                    unit=metrics.time_unit,
-                    reason=(
-                        f"调节时间 {obs:.6g} {metrics.time_unit} "
-                        f"超过硬约束上限 {limit:.6g} {metrics.time_unit}。"
-                    ),
-                )
-            )
+    _check_optional_upper_limit(
+        constraint="max_overshoot_percent",
+        metric="overshoot_percent",
+        limit=constraints.max_overshoot_percent,
+        observed=metrics.overshoot_percent,
+        unit="%",
+        unavailable_code="overshoot_percent_unavailable",
+        unavailable_reason="零阶跃场景下百分比超调不可定义，无法证明满足百分比超调硬约束。",
+        exceeded_code="max_overshoot_percent_exceeded",
+        exceeded_label="超调百分比",
+        violations=violations,
+        reasons=reasons,
+    )
+    _check_optional_upper_limit(
+        constraint="max_overshoot_absolute",
+        metric="overshoot_absolute",
+        limit=constraints.max_overshoot_absolute,
+        observed=metrics.overshoot_absolute,
+        unit=metrics.output_unit,
+        unavailable_code="overshoot_absolute_unavailable",
+        unavailable_reason="缺少绝对超调指标。",
+        exceeded_code="max_overshoot_absolute_exceeded",
+        exceeded_label="绝对超调",
+        violations=violations,
+        reasons=reasons,
+    )
+    _check_optional_upper_limit(
+        constraint="max_settling_time",
+        metric="settling_time",
+        limit=constraints.max_settling_time,
+        observed=metrics.settling_time,
+        unit=metrics.time_unit,
+        unavailable_code="max_settling_time_unsettled",
+        unavailable_reason=(
+            f"响应未稳定（settling_time=None，原因：{metrics.settling_status_reason}），"
+            f"无法满足调节时间上限 {constraints.max_settling_time} {metrics.time_unit}。"
+        ),
+        exceeded_code="max_settling_time_exceeded",
+        exceeded_label="调节时间",
+        violations=violations,
+        reasons=reasons,
+    )
 
     scalar_checks = (
         (
@@ -927,51 +933,57 @@ def _evaluate_constraints_with_metrics(
         ),
     )
     for c_name, m_name, limit, obs, unit, label in scalar_checks:
-        if limit is not None and obs > limit:
-            _append_unique(reasons, f"{c_name}_exceeded")
-            violations.append(
-                ConstraintViolation(
-                    constraint=c_name,
-                    metric=m_name,
-                    operator="<=",
-                    limit=limit,
-                    observed=obs,
-                    unit=unit,
-                    reason=f"{label} {obs:.6g} {unit} 超过硬约束上限 {limit:.6g} {unit}。",
-                )
-            )
+        _check_optional_upper_limit(
+            constraint=c_name,
+            metric=m_name,
+            limit=limit,
+            observed=obs,
+            unit=unit,
+            unavailable_code=f"{c_name}_unavailable",
+            unavailable_reason=f"缺少 {label} 指标。",
+            exceeded_code=f"{c_name}_exceeded",
+            exceeded_label=label,
+            violations=violations,
+            reasons=reasons,
+        )
 
-    if constraints.max_saturation_fraction is not None:
-        limit = constraints.max_saturation_fraction
-        obs_sat = sat_fraction
-        if obs_sat is None:
-            _append_unique(reasons, "saturation_summary_unavailable")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_saturation_fraction",
-                    metric="saturation_fraction",
-                    operator="<=",
-                    limit=limit,
-                    observed=None,
-                    unit="ratio",
-                    reason="缺少控制指令轨迹，无法核验饱和占比约束。",
-                )
-            )
-        elif obs_sat > limit:
-            _append_unique(reasons, "max_saturation_fraction_exceeded")
-            violations.append(
-                ConstraintViolation(
-                    constraint="max_saturation_fraction",
-                    metric="saturation_fraction",
-                    operator="<=",
-                    limit=limit,
-                    observed=obs_sat,
-                    unit="ratio",
-                    reason=f"控制量饱和占比 {obs_sat:.6g} 超过硬约束上限 {limit:.6g}。",
-                )
-            )
+    _check_optional_upper_limit(
+        constraint="max_saturation_fraction",
+        metric="saturation_fraction",
+        limit=constraints.max_saturation_fraction,
+        observed=sat_fraction,
+        unit="ratio",
+        unavailable_code="saturation_summary_unavailable",
+        unavailable_reason="缺少控制指令轨迹，无法核验饱和占比约束。",
+        exceeded_code="max_saturation_fraction_exceeded",
+        exceeded_label="控制量饱和占比",
+        violations=violations,
+        reasons=reasons,
+    )
 
     return (len(violations) == 0, tuple(violations), tuple(reasons))
+
+
+def _validate_constraint_units_against_controller(
+    constraints: PIDHardConstraints,
+    controller: PIDControllerDefinition,
+) -> None:
+    """核验硬约束显式声明的输出、控制与时间单位与仿真控制器单位一致。"""
+    if constraints.output_unit is not None and constraints.output_unit != controller.output_unit:
+        raise ValueError(
+            f"constraints.output_unit ({constraints.output_unit}) 与仿真输出单位 "
+            f"({controller.output_unit}) 不一致"
+        )
+    if constraints.control_unit is not None and constraints.control_unit != controller.input_unit:
+        raise ValueError(
+            f"constraints.control_unit ({constraints.control_unit}) 与仿真控制单位 "
+            f"({controller.input_unit}) 不一致"
+        )
+    if constraints.time_unit is not None and constraints.time_unit != controller.time_unit:
+        raise ValueError(
+            f"constraints.time_unit ({constraints.time_unit}) 与仿真时间单位 "
+            f"({controller.time_unit}) 不一致"
+        )
 
 
 def evaluate_pid_constraints(
@@ -985,6 +997,7 @@ def evaluate_pid_constraints(
         raise ValueError("simulation 必须为 PIDSimulationResult 实例")
     if not isinstance(constraints, PIDHardConstraints):
         raise ValueError("constraints 必须为 PIDHardConstraints 实例")
+    _validate_constraint_units_against_controller(constraints, simulation.controller)
     metrics = (
         simulation.recompute_metrics(config=evaluation_config)
         if simulation.status == "completed"
@@ -1042,6 +1055,29 @@ def _check_same_conditions(
         )
 
 
+def _resolve_single_objective_scale(
+    *,
+    prio: ObjectivePriority,
+    explicit_scales: Mapping[ObjectiveMetric, float] | None,
+    baseline_metrics: PIDMetrics | None,
+    baseline_sat_fraction: float | None,
+    fallback: float,
+) -> float:
+    """解析单个目标指标的确定性正归一化尺度。"""
+    metric = prio.metric
+    if explicit_scales is not None and metric in explicit_scales:
+        scale_val = _validate_finite_float(explicit_scales[metric], f"scale[{metric}]")
+        if scale_val <= 0.0:
+            raise ValueError(f"显式目标尺度 scale[{metric}] 必须为正数：{scale_val}")
+        return scale_val
+    if prio.scale is not None:
+        return prio.scale
+    base_val = _extract_metric_value(metric, baseline_metrics, baseline_sat_fraction)
+    if base_val is not None and base_val > 0.0:
+        return base_val
+    return fallback
+
+
 def _resolve_objective_scales(
     *,
     baseline_sim: PIDSimulationResult,
@@ -1052,7 +1088,6 @@ def _resolve_objective_scales(
     explicit_scales: Mapping[ObjectiveMetric, float] | None,
 ) -> dict[ObjectiveMetric, float]:
     """解析加权和模式下各目标的确定性归一化尺度（仅依赖显式值、基线或场景常量，独立于候选池）。"""
-    scales: dict[ObjectiveMetric, float] = {}
     sp_diff = (
         baseline_sim.scenario.setpoint_target - baseline_sim.initial_state_request.initial_output
     )
@@ -1091,23 +1126,16 @@ def _resolve_objective_scales(
         ),
     }
 
-    for prio in objectives.priorities:
-        metric = prio.metric
-        if explicit_scales is not None and metric in explicit_scales:
-            scale_val = _validate_finite_float(explicit_scales[metric], f"scale[{metric}]")
-            if scale_val <= 0.0:
-                raise ValueError(f"显式目标尺度 scale[{metric}] 必须为正数：{scale_val}")
-            scales[metric] = scale_val
-            continue
-        if prio.scale is not None:
-            scales[metric] = prio.scale
-            continue
-        base_val = _extract_metric_value(metric, baseline_metrics, baseline_sat_fraction)
-        if base_val is not None and base_val > 0.0:
-            scales[metric] = base_val
-        else:
-            scales[metric] = fallbacks[metric]
-    return scales
+    return {
+        prio.metric: _resolve_single_objective_scale(
+            prio=prio,
+            explicit_scales=explicit_scales,
+            baseline_metrics=baseline_metrics,
+            baseline_sat_fraction=baseline_sat_fraction,
+            fallback=fallbacks[prio.metric],
+        )
+        for prio in objectives.priorities
+    }
 
 
 def _compute_objective_score(
@@ -1127,6 +1155,67 @@ def _compute_objective_score(
     return total if math.isfinite(total) else None
 
 
+def _snap_to_baseline_tolerance(
+    value: float | None,
+    baseline_value: float | None,
+    rel_tol: float,
+) -> float | None:
+    """将落入基线相对容差带内的数值锚定至基线值，保证排序与基线判定共享严格弱序。"""
+    if value is None or baseline_value is None or rel_tol <= 0.0:
+        return value
+    tol = rel_tol * max(1.0, abs(baseline_value))
+    if abs(value - baseline_value) <= tol:
+        return baseline_value
+    return value
+
+
+def _effective_objective_tuple(
+    *,
+    objective_values: Mapping[ObjectiveMetric, float | None],
+    objective_score: float | None,
+    objectives: PIDObjectiveConfig,
+    base_feasible: bool,
+    base_obj_vals: Mapping[ObjectiveMetric, float | None] | None,
+    base_score: float | None,
+) -> tuple[tuple[int, float], ...]:
+    """构造基线容差锚定后的有效目标比较向量，确保排序与 beats_baseline 完全一致。"""
+    rel_tol = objectives.min_improvement_rel_tol if base_feasible else 0.0
+    if objectives.mode == "weighted_sum":
+        eff_score = _snap_to_baseline_tolerance(
+            objective_score,
+            base_score if base_feasible else None,
+            rel_tol,
+        )
+        return ((1, 0.0),) if eff_score is None else ((0, eff_score),)
+
+    terms: list[tuple[int, float]] = []
+    for prio in objectives.priorities:
+        raw_val = objective_values[prio.metric]
+        ref_val = (
+            base_obj_vals[prio.metric]
+            if (base_feasible and base_obj_vals is not None)
+            else None
+        )
+        eff_val = _snap_to_baseline_tolerance(raw_val, ref_val, rel_tol)
+        terms.append((1, 0.0) if eff_val is None else (0, eff_val))
+    return tuple(terms)
+
+
+def _raw_objective_tuple(
+    *,
+    objective_values: Mapping[ObjectiveMetric, float | None],
+    objective_score: float | None,
+    objectives: PIDObjectiveConfig,
+) -> tuple[tuple[int, float], ...]:
+    """构造未锚定原始目标向量，用于全部优先级均与基线容差持平时的确定性破平。"""
+    if objectives.mode == "weighted_sum":
+        return ((1, 0.0),) if objective_score is None else ((0, objective_score),)
+    return tuple(
+        (1, 0.0) if objective_values[p.metric] is None else (0, float(objective_values[p.metric]))
+        for p in objectives.priorities
+    )
+
+
 def _objective_sort_key(
     *,
     objective_values: Mapping[ObjectiveMetric, float | None],
@@ -1134,22 +1223,26 @@ def _objective_sort_key(
     objectives: PIDObjectiveConfig,
     controller: PIDControllerDefinition,
     is_baseline: bool,
+    base_feasible: bool = False,
+    base_obj_vals: Mapping[ObjectiveMetric, float | None] | None = None,
+    base_score: float | None = None,
 ) -> tuple[object, ...]:
-    """构造严格弱序且确定性破平的排序键（数值越小越优，平局时基线优先）。"""
-    tie_breaker = (0 if is_baseline else 1, controller.kp, controller.ki, controller.kd)
-    if objectives.mode == "weighted_sum":
-        if objective_score is None:
-            return (1, 0.0, tie_breaker)
-        return (0, objective_score, tie_breaker)
-
-    lex_terms: list[tuple[int, float]] = []
-    for prio in objectives.priorities:
-        val = objective_values[prio.metric]
-        if val is None:
-            lex_terms.append((1, 0.0))
-        else:
-            lex_terms.append((0, val))
-    return (tuple(lex_terms), tie_breaker)
+    """构造严格弱序且确定性破平的排序键（容差锚定主序，持平时基线优先再按原始值破平）。"""
+    eff_key = _effective_objective_tuple(
+        objective_values=objective_values,
+        objective_score=objective_score,
+        objectives=objectives,
+        base_feasible=base_feasible,
+        base_obj_vals=base_obj_vals,
+        base_score=base_score,
+    )
+    raw_key = _raw_objective_tuple(
+        objective_values=objective_values,
+        objective_score=objective_score,
+        objectives=objectives,
+    )
+    tie_breaker = (0 if is_baseline else 1, raw_key, controller.kp, controller.ki, controller.kd)
+    return (eff_key, tie_breaker)
 
 
 def _compare_candidate_against_baseline(
@@ -1163,7 +1256,7 @@ def _compare_candidate_against_baseline(
     base_score: float | None,
     objectives: PIDObjectiveConfig,
 ) -> tuple[bool, str]:
-    """判定单组候选相对基线是否构成明确改进，并返回可解释中文摘要。"""
+    """按与排序完全一致的容差锚定比较口径判定候选是否优于基线并生成中文摘要。"""
     if not cand_feasible:
         joined = ", ".join(cand_reasons) if cand_reasons else "unknown"
         return (False, f"违反硬约束已淘汰：{joined}")
@@ -1172,17 +1265,17 @@ def _compare_candidate_against_baseline(
 
     rel_tol = objectives.min_improvement_rel_tol
     if objectives.mode == "weighted_sum":
-        if cand_score is None:
+        eff_cand = _snap_to_baseline_tolerance(cand_score, base_score, rel_tol)
+        if eff_cand is None:
             return (False, "候选加权目标分值不可计算，无法证明优于基线。")
         if base_score is None:
             return (True, "候选获得有限加权目标分值而基线不可计算，优于基线。")
-        tol = rel_tol * max(1.0, abs(base_score), abs(cand_score))
-        if base_score - cand_score > tol:
+        if eff_cand < base_score:
             return (
                 True,
                 f"加权目标分值由基线 {base_score:.6g} 降至 {cand_score:.6g}，优于基线。",
             )
-        if cand_score - base_score > tol:
+        if eff_cand > base_score:
             return (
                 False,
                 f"加权目标分值 {cand_score:.6g} 高于基线 {base_score:.6g}，未优于基线。",
@@ -1193,20 +1286,20 @@ def _compare_candidate_against_baseline(
         metric = prio.metric
         c_val = cand_obj_vals[metric]
         b_val = base_obj_vals[metric]
-        if c_val is None and b_val is None:
+        eff_c = _snap_to_baseline_tolerance(c_val, b_val, rel_tol)
+        if eff_c is None and b_val is None:
             continue
-        if c_val is not None and b_val is None:
+        if eff_c is not None and b_val is None:
             return (True, f"在优先级目标 {metric} 上获得有效值 {c_val:.6g}，优于基线。")
-        if c_val is None and b_val is not None:
+        if eff_c is None and b_val is not None:
             return (False, f"在优先级目标 {metric} 上无有效值，劣于基线 {b_val:.6g}。")
-        assert c_val is not None and b_val is not None
-        tol = rel_tol * max(1.0, abs(b_val), abs(c_val))
-        if b_val - c_val > tol:
+        assert eff_c is not None and b_val is not None
+        if eff_c < b_val:
             return (
                 True,
                 f"在优先级目标 {metric} 上由基线 {b_val:.6g} 降至 {c_val:.6g}，优于基线。",
             )
-        if c_val - b_val > tol:
+        if eff_c > b_val:
             return (
                 False,
                 f"在优先级目标 {metric} 上为 {c_val:.6g}，高于基线 {b_val:.6g}，未优于基线。",
@@ -1341,22 +1434,7 @@ def _rank_pid_candidates_internal(
     if not isinstance(eval_cfg, MetricEvaluationConfig):
         raise ValueError("evaluation_config 必须为 MetricEvaluationConfig 实例")
 
-    ctrl = baseline_simulation.controller
-    if constraints.output_unit is not None and constraints.output_unit != ctrl.output_unit:
-        raise ValueError(
-            f"constraints.output_unit ({constraints.output_unit}) 与基线输出单位 "
-            f"({ctrl.output_unit}) 不一致"
-        )
-    if constraints.control_unit is not None and constraints.control_unit != ctrl.input_unit:
-        raise ValueError(
-            f"constraints.control_unit ({constraints.control_unit}) 与基线控制单位 "
-            f"({ctrl.input_unit}) 不一致"
-        )
-    if constraints.time_unit is not None and constraints.time_unit != ctrl.time_unit:
-        raise ValueError(
-            f"constraints.time_unit ({constraints.time_unit}) 与基线时间单位 "
-            f"({ctrl.time_unit}) 不一致"
-        )
+    _validate_constraint_units_against_controller(constraints, baseline_simulation.controller)
 
     base_metrics = (
         baseline_simulation.recompute_metrics(config=eval_cfg)
@@ -1462,6 +1540,9 @@ def _rank_pid_candidates_internal(
             objectives=objectives,
             controller=e["simulation"].controller,  # type: ignore[attr-defined]
             is_baseline=False,
+            base_feasible=base_feasible,
+            base_obj_vals=base_obj_vals,
+            base_score=base_score,
         )
     )
     eliminated_entries.sort(
@@ -1485,6 +1566,9 @@ def _rank_pid_candidates_internal(
                     objectives=objectives,
                     controller=baseline_simulation.controller,
                     is_baseline=True,
+                    base_feasible=True,
+                    base_obj_vals=base_obj_vals,
+                    base_score=base_score,
                 ),
                 "baseline",
             )
@@ -1498,6 +1582,9 @@ def _rank_pid_candidates_internal(
                     objectives=objectives,
                     controller=entry["simulation"].controller,  # type: ignore[attr-defined]
                     is_baseline=False,
+                    base_feasible=base_feasible,
+                    base_obj_vals=base_obj_vals,
+                    base_score=base_score,
                 ),
                 str(entry["candidate_id"]),
             )
@@ -1918,6 +2005,27 @@ def _validate_tuning_inputs(
         )
 
 
+def _run_random_bounded_loop(
+    *,
+    budget: int,
+    search_bounds: PIDSearchBounds,
+    rng: np.random.Generator,
+    seen_params: list[tuple[float, float, float]],
+    eval_fn: object,
+) -> None:
+    """按均匀随机策略在有界搜索空间内采样并评估不重复候选。"""
+    for _ in range(budget):
+        pt = _draw_distinct_point(
+            existing=seen_params,
+            bounds=search_bounds,
+            rng=rng,
+            proposal_fn=lambda: _sample_uniform_point(search_bounds, rng),
+        )
+        if pt is None:
+            break
+        eval_fn(pt, "random_bounded")  # type: ignore[operator]
+
+
 def _search_and_evaluate_candidates(
     *,
     run_id: str,
@@ -1946,6 +2054,7 @@ def _search_and_evaluate_candidates(
     evaluated_pairs: list[tuple[tuple[float, float, float], PIDSimulationResult]] = []
 
     def _eval_one(params: tuple[float, float, float], stage: CandidateGenerationStage) -> None:
+        """在固定模型与场景下仿真单组候选参数并登记记录。"""
         order = len(records) + 1
         cid = f"cand-{order:03d}"
         cand_ctrl = _build_candidate_controller(baseline_controller, *params)
@@ -1968,16 +2077,13 @@ def _search_and_evaluate_candidates(
         evaluated_pairs.append((params, sim))
 
     if search_config.strategy == "random_bounded":
-        for _ in range(search_config.budget):
-            pt = _draw_distinct_point(
-                existing=seen_params,
-                bounds=search_bounds,
-                rng=rng,
-                proposal_fn=lambda: _sample_uniform_point(search_bounds, rng),
-            )
-            if pt is None:
-                break
-            _eval_one(pt, "random_bounded")
+        _run_random_bounded_loop(
+            budget=search_config.budget,
+            search_bounds=search_bounds,
+            rng=rng,
+            seen_params=seen_params,
+            eval_fn=_eval_one,
+        )
         return records
 
     n_explore = (
