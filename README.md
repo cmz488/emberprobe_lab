@@ -8,7 +8,8 @@
 
 1. 安装 uv，使用仓库指定的 Python 3.12。
 2. 在仓库根目录运行 `uv sync --locked` 创建开发环境。
-3. 运行 `uv run --locked emberprobe-lab`，预期输出 `Hello from emberprobe-lab!`。此命令只验证安装和入口，无需硬件。
+3. 运行 `uv run --locked emberlab init <workspace>` 与 `uv run --locked emberlab doctor <workspace>` 验证工程初始化及离线诊断（无需硬件）。
+4. 运行 `uv run --locked ruff check .`、`uv run --locked pytest` 及 `uv run --locked python scripts/smoke_install_and_doctor.py` 完成本地检查与冒烟。
 
 ## 开发顺序
 

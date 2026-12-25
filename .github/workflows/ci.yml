@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --locked
+
+      - name: Lint with Ruff
+        run: uv run --locked ruff check .
+
+      - name: Run pytest suite
+        run: uv run --locked pytest
+
+      - name: Run install and doctor smoke test
+        run: uv run --locked python scripts/smoke_install_and_doctor.py --output artifacts/smoke-${{ matrix.os }}.json
+
+      - name: Upload smoke result artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t01-smoke-${{ matrix.os }}
+          path: artifacts/smoke-${{ matrix.os }}.json
