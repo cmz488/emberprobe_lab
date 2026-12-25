@@ -2116,3 +2116,341 @@ def test_r6_rejects_renamed_full_partial_and_shifted_replay_and_free_decay_input
     assert res_ext.status == "unvalidated"
     assert res_ext.ready_for_tuning is False
     assert "non_constant_input_in_free_decay" in res_ext.rejection_reasons
+
+
+def test_r7_rejects_same_source_ref_shifted_replay_while_keeping_valid_split() -> None:
+    """R7（二轮 P1）：保留原 source_ref 平移时间轴重放须拦截，正常不重叠切分仍放行。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts_fit]
+    y_fit = _analytical_first_order_piecewise(
+        ts_fit,
+        u_fit,
+        y_init=25.0,
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="sess-r7-fit",
+        dataset_id="dataset-r7-fit",
+        source_ref="memory://r7-shared-ref",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r7-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.1,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r7/v1",
+    )
+
+    # 同 source_ref + 异 source_ref 均做 +20s 平移重放 -> 二者皆须拦截
+    for idx, ref in enumerate((fit_io.source_ref, "memory://r7-new-ref")):
+        shifted_src, shifted_cmap = _make_thermal_source(
+            [round(t + 20.0, 6) for t in ts_fit],
+            u_fit,
+            y_fit,
+            session_id=f"sess-r7-shifted-{idx}",
+            dataset_id=f"dataset-r7-shifted-{idx}",
+            source_ref=ref,
+            dt=None,
+        )
+        run_s = emberlab.create_run(shifted_src, name=f"r7-shift-{idx}")
+        io_s = run_s.validate_io(
+            run_s.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=shifted_cmap,
+            loop_mode="open_loop",
+        )
+        res_s = run_s.validate_model(identified, io_s, thresholds=thresholds)
+        assert res_s.status == "unvalidated"
+        assert res_s.ready_for_tuning is False
+        assert res_s.overlap.overlap_detected is True
+        assert "duplicate_sample_data" in res_s.rejection_reasons
+
+
+def test_r8_rejects_flat_noise_and_tiny_step_while_keeping_transient_and_failed_controls() -> None:
+    """R8（二轮 P1）：平预测叠噪声与微小阶跃拒为 unvalidated，真瞬变通过且错模型仍判 failed。"""
+    fit_src, fit_cmap = _build_split_recording_run(
+        session_id="sess-r8-fit",
+        dataset_id="dataset-r8-fit",
+        duration=12.0,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r8-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.1,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r8/v1",
+    )
+    ts_20 = [round(i * 0.1, 6) for i in range(20)]
+
+    # 1) 恒定 u=10、平预测 25、实测在 [24.91, 25.09] 交替抖动（RMSE≈0.0876, R²≈0）-> unvalidated
+    noise_y = [25.0] + [24.91, 25.09] * 9 + [25.0]
+    noise_src, noise_cmap = _make_thermal_source(
+        ts_20,
+        [10.0] * 20,
+        noise_y,
+        session_id="sess-r8-noise",
+        dataset_id="dataset-r8-noise",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    noise_run = emberlab.create_run(noise_src, name="r8-noise")
+    noise_io = noise_run.validate_io(
+        noise_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=noise_cmap,
+        loop_mode="open_loop",
+    )
+    res_noise = noise_run.validate_model(identified, noise_io, thresholds=thresholds)
+    assert res_noise.status == "unvalidated"
+    assert res_noise.ready_for_tuning is False
+    assert "insufficient_validation_dynamics" in res_noise.rejection_reasons
+
+    # 2) 微小阶跃 u=[10]*18+[10.1,10.1]、实测恒 25（最大预测变化仅 0.0039 << 0.1）-> unvalidated
+    tiny_src, tiny_cmap = _make_thermal_source(
+        ts_20,
+        [10.0] * 18 + [10.1, 10.1],
+        [25.0] * 20,
+        session_id="sess-r8-tiny",
+        dataset_id="dataset-r8-tiny",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    tiny_run = emberlab.create_run(tiny_src, name="r8-tiny")
+    tiny_io = tiny_run.validate_io(
+        tiny_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=tiny_cmap,
+        loop_mode="open_loop",
+    )
+    res_tiny = tiny_run.validate_model(identified, tiny_io, thresholds=thresholds)
+    assert res_tiny.status == "unvalidated"
+    assert res_tiny.ready_for_tuning is False
+    assert "insufficient_validation_dynamics" in res_tiny.rejection_reasons
+
+    # 3) 对照：显著阶跃下传感器卡死在 25（模型预测强动态但实测不动）-> 明确判 failed
+    stuck_src, stuck_cmap = _make_thermal_source(
+        ts_20,
+        [10.0] * 4 + [60.0] * 16,
+        [25.0] * 20,
+        session_id="sess-r8-stuck",
+        dataset_id="dataset-r8-stuck",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    stuck_run = emberlab.create_run(stuck_src, name="r8-stuck")
+    stuck_io = stuck_run.validate_io(
+        stuck_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=stuck_cmap,
+        loop_mode="open_loop",
+    )
+    res_stuck = stuck_run.validate_model(identified, stuck_io, thresholds=thresholds)
+    assert res_stuck.status == "failed"
+    assert res_stuck.ready_for_tuning is False
+
+    # 4) 对照：恒输入真初态瞬变（55 -> 25）在错误稳态假设 model_steady_state 下 -> 明确判 failed
+    ts_trans = [round(i * 0.1, 6) for i in range(41)]
+    y_trans = _analytical_first_order_piecewise(
+        ts_trans,
+        [10.0] * 41,
+        y_init=55.0,
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    trans_src, trans_cmap = _make_thermal_source(
+        ts_trans,
+        [10.0] * 41,
+        y_trans,
+        session_id="sess-r8-trans-ss",
+        dataset_id="dataset-r8-trans-ss",
+        output_scale=1.0,
+        output_offset=0.0,
+    )
+    trans_run = emberlab.create_run(trans_src, name="r8-trans-ss")
+    trans_io = trans_run.validate_io(
+        trans_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=trans_cmap,
+        loop_mode="open_loop",
+    )
+    res_trans_fail = trans_run.validate_model(
+        identified, trans_io, thresholds=thresholds, initial_output_mode="model_steady_state"
+    )
+    assert res_trans_fail.status == "failed"
+    assert res_trans_fail.ready_for_tuning is False
+
+
+def test_r9_isolated_coincidental_matches_do_not_trigger_duplicate_false_positive() -> None:
+    """R9（二轮 P2）：独立不同阶跃或量化记录仅在零散点偶合不得误报 duplicate_sample_data。"""
+    ts = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts]
+    y_fit = _analytical_first_order_piecewise(
+        ts, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts,
+        u_fit,
+        y_fit,
+        session_id="sess-r9-fit",
+        dataset_id="dataset-r9-fit",
+        source_ref="memory://r9-fit",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r9-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.1,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r9/v1",
+    )
+
+    # 独立多阶跃，仅 i=0 与 i=6 两个不连续点与拟合样本重合，其余点均独立偏移
+    u_val = [10.0 if t < 0.5 else (60.0 if t < 0.7 else 30.0) for t in ts]
+    y_val_base = _analytical_first_order_piecewise(
+        ts, u_val, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    y_val = [v if idx in (0, 6) else v + 0.02 for idx, v in enumerate(y_val_base)]
+    val_src, val_cmap = _make_thermal_source(
+        ts,
+        u_val,
+        y_val,
+        session_id="sess-r9-val",
+        dataset_id="dataset-r9-val",
+        source_ref="memory://r9-other",
+    )
+    val_run = emberlab.create_run(val_src, name="r9-val")
+    val_io = val_run.validate_io(
+        val_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=val_cmap,
+        loop_mode="open_loop",
+    )
+    res = val_run.validate_model(identified, val_io, thresholds=thresholds)
+    assert res.status == "validated"
+    assert res.ready_for_tuning is True
+    assert res.overlap.overlap_detected is False
+    assert res.rejection_reasons == ()
+
+
+def test_r10_long_flat_plateau_shifted_validation_completes_in_linear_time() -> None:
+    """R10（二轮 P2）：长平台（500 点）独立留出校验避免立方级扫描，耗时应远低于 0.2 秒。"""
+    import time
+
+    n_plateau = 400
+    ts_fit = [round(i * 0.1, 6) for i in range(n_plateau + 60)]
+    u_fit = [10.0] * n_plateau + [60.0] * 60
+    y_fit = _analytical_first_order_piecewise(
+        ts_fit, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="sess-r10-fit",
+        dataset_id="dataset-r10-fit",
+        source_ref="memory://r10-fit",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r10-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+
+    ts_val = [round(300.0 + i * 0.1, 6) for i in range(n_plateau + 60)]
+    u_val = [10.0] * n_plateau + [45.0] * 60
+    y_val = _analytical_first_order_piecewise(
+        ts_val, u_val, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    val_src, val_cmap = _make_thermal_source(
+        ts_val,
+        u_val,
+        y_val,
+        session_id="sess-r10-val",
+        dataset_id="dataset-r10-val",
+        source_ref="memory://r10-val",
+    )
+    val_run = emberlab.create_run(val_src, name="r10-val")
+    val_io = val_run.validate_io(
+        val_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=val_cmap,
+        loop_mode="open_loop",
+    )
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.2,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r10/v1",
+    )
+
+    t0 = time.perf_counter()
+    res = val_run.validate_model(identified, val_io, thresholds=thresholds)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.2
+    assert res.status == "validated"
+    assert res.ready_for_tuning is True
+
+    # 2) 超大有限时间戳 [1e300 + i*1e297] 不触发 OverflowError 或 RuntimeWarning
+    huge_ts = [1e300 + i * 1e297 for i in range(6)]
+    huge_src, huge_cmap = _make_thermal_source(
+        huge_ts,
+        [10.0, 20.0, 20.0, 30.0, 30.0, 40.0],
+        [25.0, 26.0, 27.0, 28.0, 29.0, 30.0],
+        session_id="sess-r10-huge-ts",
+        dataset_id="dataset-r10-huge-ts",
+        source_ref="memory://r10-huge-ts",
+        dt=None,
+    )
+    huge_run = emberlab.create_run(huge_src, name="r10-huge-ts")
+    huge_io = huge_run.validate_io(
+        huge_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=huge_cmap,
+        loop_mode="open_loop",
+    )
+    res_huge = huge_run.validate_model(identified, huge_io, thresholds=thresholds)
+    assert res_huge.status == "failed"
+    assert res_huge.ready_for_tuning is False
