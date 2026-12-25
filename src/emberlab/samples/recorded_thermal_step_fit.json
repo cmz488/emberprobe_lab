@@ -1,0 +1,1991 @@
+{
+  "schema_version": 1,
+  "dataset_id": "sample-thermal-step-fit-v1",
+  "session": {
+    "session_id": "rec-thermal-fit-001",
+    "source_id": "recording://samples/recorded_thermal_step_fit",
+    "source_kind": "recording",
+    "version": "1",
+    "clock_source": "device_monotonic",
+    "time_unit": "s",
+    "firmware": "stm32f4-thermal-block-sim@0.1.0",
+    "status": "closed",
+    "boundaries": []
+  },
+  "channels": [
+    {
+      "channel_id": "heater_pwm_ccr",
+      "name": "加热器 PWM 比较寄存器计数",
+      "variable": "ctrl.heater_pwm_ccr",
+      "value_type": "int32",
+      "unit": null,
+      "quantity": "duty_cycle",
+      "observed_since": 0.0,
+      "expected_interval": 0.1
+    },
+    {
+      "channel_id": "block_temp_adc",
+      "name": "加热块温度 ADC 原始计数",
+      "variable": "sensor.block_temp_adc",
+      "value_type": "int32",
+      "unit": null,
+      "quantity": "temperature",
+      "observed_since": 0.0,
+      "expected_interval": 0.1
+    }
+  ],
+  "batches": [
+    {
+      "batch_seq": 1,
+      "session_id": "rec-thermal-fit-001",
+      "received_at": 5.91,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.0,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.0,
+          "value": 996,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.1,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.1,
+          "value": 999,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.2,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.2,
+          "value": 998,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.3,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.3,
+          "value": 1001,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.4,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.4,
+          "value": 1001,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.5,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.5,
+          "value": 1000,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.6,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.6,
+          "value": 1000,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.7,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.7,
+          "value": 1000,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.8,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.8,
+          "value": 996,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 0.9,
+          "value": 100,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 0.9,
+          "value": 1000,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.0,
+          "value": 999,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.1,
+          "value": 1035,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.2,
+          "value": 1070,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.3,
+          "value": 1101,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.4,
+          "value": 1135,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.5,
+          "value": 1163,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.6,
+          "value": 1192,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.7,
+          "value": 1217,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.8,
+          "value": 1243,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 1.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 1.9,
+          "value": 1271,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.0,
+          "value": 1292,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.1,
+          "value": 1314,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.2,
+          "value": 1336,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.3,
+          "value": 1357,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.4,
+          "value": 1376,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.5,
+          "value": 1393,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.6,
+          "value": 1415,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.7,
+          "value": 1430,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.8,
+          "value": 1444,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 2.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 2.9,
+          "value": 1461,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.0,
+          "value": 1478,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.1,
+          "value": 1490,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.2,
+          "value": 1507,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.3,
+          "value": 1520,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.4,
+          "value": 1532,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.5,
+          "value": 1544,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.6,
+          "value": 1553,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.7,
+          "value": 1568,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.8,
+          "value": 1574,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 3.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 3.9,
+          "value": 1587,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.0,
+          "value": 1592,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.1,
+          "value": 1602,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.2,
+          "value": 1612,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.3,
+          "value": 1620,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.4,
+          "value": 1628,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.5,
+          "value": 1633,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.6,
+          "value": 1644,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.7,
+          "value": 1649,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.8,
+          "value": 1656,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 4.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 4.9,
+          "value": 1662,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 4.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.0,
+          "value": 1667,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.1,
+          "value": 1674,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.2,
+          "value": 1681,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.3,
+          "value": 1687,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.4,
+          "value": 1690,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.5,
+          "value": 1695,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.6,
+          "value": 1702,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.7,
+          "value": 1706,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.8,
+          "value": 1708,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 5.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 5.9,
+          "value": 1714,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 5.905
+        }
+      ]
+    },
+    {
+      "batch_seq": 2,
+      "session_id": "rec-thermal-fit-001",
+      "received_at": 12.01,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.0,
+          "value": 1718,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.1,
+          "value": 1723,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.2,
+          "value": 1728,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.3,
+          "value": 1726,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.4,
+          "value": 1734,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.5,
+          "value": 1735,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.6,
+          "value": 1737,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.7,
+          "value": 1742,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.8,
+          "value": 1741,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 6.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 6.9,
+          "value": 1747,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 6.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.0,
+          "value": 1746,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.1,
+          "value": 1752,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.2,
+          "value": 1753,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.3,
+          "value": 1753,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.4,
+          "value": 1757,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.5,
+          "value": 1759,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.6,
+          "value": 1761,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.7,
+          "value": 1763,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.8,
+          "value": 1763,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 7.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 7.9,
+          "value": 1762,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 7.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.0,
+          "value": 1768,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.1,
+          "value": 1766,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.2,
+          "value": 1768,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.3,
+          "value": 1768,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.4,
+          "value": 1773,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.5,
+          "value": 1774,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.6,
+          "value": 1774,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.7,
+          "value": 1776,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.8,
+          "value": 1777,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 8.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 8.9,
+          "value": 1779,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 8.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.0,
+          "value": 1778,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.1,
+          "value": 1780,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.2,
+          "value": 1783,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.3,
+          "value": 1784,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.4,
+          "value": 1782,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.5,
+          "value": 1783,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.6,
+          "value": 1785,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.7,
+          "value": 1785,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.8,
+          "value": 1784,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 9.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 9.9,
+          "value": 1785,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 9.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.0,
+          "value": 1787,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.1,
+          "value": 1787,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.2,
+          "value": 1788,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.3,
+          "value": 1786,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.4,
+          "value": 1790,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.5,
+          "value": 1789,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.6,
+          "value": 1789,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.7,
+          "value": 1792,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.8,
+          "value": 1791,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 10.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 10.9,
+          "value": 1789,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 10.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.0,
+          "value": 1789,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.005
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.1,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.105
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.1,
+          "value": 1790,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.105
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.2,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.205
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.2,
+          "value": 1793,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.205
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.3,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.305
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.3,
+          "value": 1791,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.305
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.4,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.405
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.4,
+          "value": 1793,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.405
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.5,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.505
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.5,
+          "value": 1796,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.505
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.6,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.605
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.6,
+          "value": 1793,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.605
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.7,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.705
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.7,
+          "value": 1793,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.705
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.8,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.805
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.8,
+          "value": 1794,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.805
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 11.9,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.905
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 11.9,
+          "value": 1796,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 11.905
+        },
+        {
+          "channel_id": "heater_pwm_ccr",
+          "timestamp": 12.0,
+          "value": 600,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 12.005
+        },
+        {
+          "channel_id": "block_temp_adc",
+          "timestamp": 12.0,
+          "value": 1795,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 12.005
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1531 @@
+"""独立留出实测模型验证、区间重叠与泄漏核查、预登记阈值判定及整定门禁。"""
+
+from __future__ import annotations
+
+import math
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+
+import numpy as np
+
+from emberlab.damping import (
+    DEFAULT_MAX_RELATIVE_INPUT_VARIATION,
+    FREE_DECAY_TUNING_LIMITATION,
+    DampingEstimationResult,
+    DampingModel,
+    DampingUncertainty,
+)
+from emberlab.data import QualityFlag, Session
+from emberlab.identification import (
+    FirstOrderIdentificationResult,
+    FirstOrderModel,
+    FirstOrderUncertainty,
+    ModelStatus,
+)
+from emberlab.io_validation import (
+    AlignmentReport,
+    IOValidationResult,
+    MissingInterval,
+    ValidatedSignal,
+)
+from emberlab.window import merge_quality_flags
+
+MODEL_VALIDATION_METHOD = "holdout_model_validation"
+MODEL_VALIDATION_ALGORITHM_VERSION = "0.1.0"
+DEFAULT_MIN_VALIDATION_SAMPLES = 4
+OVERLAP_TIME_EPS = 1e-12
+VALID_INITIAL_OUTPUT_MODES = frozenset({"first_sample", "model_steady_state", "explicit"})
+FAILED_CHECK_BLOCK_REASON: dict[str, str] = {
+    "rmse": "rmse_exceeded",
+    "abs_bias": "bias_exceeded",
+    "max_abs_error": "max_abs_error_exceeded",
+    "r2": "r2_below_threshold",
+}
+
+InitialOutputMode = Literal["first_sample", "model_steady_state", "explicit"]
+ModelKind = Literal["first_order_io", "free_decay_damping"]
+OverlapScope = Literal[
+    "none",
+    "same_io_validation",
+    "same_window_snapshot",
+    "same_run",
+    "same_dataset",
+    "same_session",
+    "same_source_ref",
+]
+CheckOperator = Literal["<=", ">="]
+IdentifiableResult = FirstOrderIdentificationResult | DampingEstimationResult
+
+
+def _utc_now_iso() -> str:
+    """返回 ISO 8601 UTC 时间戳字符串。"""
+    return datetime.now(UTC).isoformat()
+
+
+def _readonly_float_array(data: object) -> np.ndarray:
+    """构造不可写 float64 NumPy 数组。"""
+    arr = np.asarray(data, dtype=np.float64)
+    arr.flags.writeable = False
+    return arr
+
+
+def _json_float_list(arr: np.ndarray) -> list[float | None]:
+    """将浮点数组转为严格 JSON 兼容列表，非有限值映射为 None。"""
+    result: list[float | None] = []
+    for item in arr.tolist():
+        val = float(item)
+        result.append(val if math.isfinite(val) else None)
+    return result
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    """保持顺序地追加不重复字符串。"""
+    if value not in items:
+        items.append(value)
+
+
+def _validate_finite_float(value: object, name: str) -> float:
+    """校验参数为有限非布尔浮点数。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为有限数值：{value}")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} 超出有限浮点范围：{value}") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} 必须为有限数值：{value}")
+    return numeric
+
+
+def _scaled_rms(values: np.ndarray) -> float:
+    """按最大绝对值预缩放计算均方根，覆盖直至 float64 上限且不溢出。"""
+    abs_max = float(np.max(np.abs(values)))
+    if abs_max == 0.0:
+        return 0.0
+    if not math.isfinite(abs_max):
+        return float("nan")
+    scaled = values / abs_max
+    return abs_max * float(np.sqrt(np.mean(scaled**2)))
+
+
+@dataclass(frozen=True)
+class ValidationThresholds:
+    """预登记留出验证阈值与来源，要求同时约束 RMSE 与系统偏差。"""
+
+    max_rmse: float
+    max_abs_bias: float
+    unit: str
+    source: str
+    max_abs_error: float | None = None
+    min_r2: float | None = None
+    min_sample_count: int = DEFAULT_MIN_VALIDATION_SAMPLES
+
+    def __post_init__(self) -> None:
+        """校验阈值数值范围、单位与来源字符串非空。"""
+        max_rmse = _validate_finite_float(self.max_rmse, "max_rmse")
+        if max_rmse <= 0.0:
+            raise ValueError(f"max_rmse 必须为正数：{max_rmse}")
+        max_abs_bias = _validate_finite_float(self.max_abs_bias, "max_abs_bias")
+        if max_abs_bias < 0.0:
+            raise ValueError(f"max_abs_bias 不能为负数：{max_abs_bias}")
+        if not isinstance(self.unit, str) or not self.unit.strip():
+            raise ValueError("thresholds.unit 必须为非空单位字符串")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("thresholds.source 必须为非空预登记来源说明")
+
+        max_abs_err: float | None = None
+        if self.max_abs_error is not None:
+            max_abs_err = _validate_finite_float(self.max_abs_error, "max_abs_error")
+            if max_abs_err <= 0.0:
+                raise ValueError(f"max_abs_error 必须为正数：{max_abs_err}")
+
+        min_r2: float | None = None
+        if self.min_r2 is not None:
+            min_r2 = _validate_finite_float(self.min_r2, "min_r2")
+            if min_r2 > 1.0:
+                raise ValueError(f"min_r2 不能大于 1.0：{min_r2}")
+
+        if isinstance(self.min_sample_count, bool) or not isinstance(self.min_sample_count, int):
+            raise ValueError(f"min_sample_count 必须为整数：{self.min_sample_count}")
+        if self.min_sample_count < 2:
+            raise ValueError(f"min_sample_count 至少为 2：{self.min_sample_count}")
+
+        object.__setattr__(self, "max_rmse", max_rmse)
+        object.__setattr__(self, "max_abs_bias", max_abs_bias)
+        object.__setattr__(self, "unit", self.unit.strip())
+        object.__setattr__(self, "source", self.source.strip())
+        object.__setattr__(self, "max_abs_error", max_abs_err)
+        object.__setattr__(self, "min_r2", min_r2)
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的预登记阈值字典。"""
+        return {
+            "max_rmse": self.max_rmse,
+            "max_abs_bias": self.max_abs_bias,
+            "unit": self.unit,
+            "source": self.source,
+            "max_abs_error": self.max_abs_error,
+            "min_r2": self.min_r2,
+            "min_sample_count": self.min_sample_count,
+        }
+
+
+@dataclass(frozen=True)
+class ThresholdCheck:
+    """单项预登记验证阈值的核算明细。"""
+
+    name: str
+    observed: float | None
+    threshold: float
+    operator: CheckOperator
+    unit: str | None
+    passed: bool
+    detail: str
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的阈值核查条目字典。"""
+        return {
+            "name": self.name,
+            "observed": self.observed,
+            "threshold": self.threshold,
+            "operator": self.operator,
+            "unit": self.unit,
+            "passed": self.passed,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class ValidationMetrics:
+    """独立留出区间上的误差指标与单位。"""
+
+    rmse: float
+    bias: float
+    abs_bias: float
+    max_abs_error: float
+    r2: float | None
+    unit: str
+    sample_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的留出验证指标字典。"""
+        return {
+            "rmse": self.rmse,
+            "bias": self.bias,
+            "abs_bias": self.abs_bias,
+            "max_abs_error": self.max_abs_error,
+            "r2": self.r2,
+            "unit": self.unit,
+            "sample_count": self.sample_count,
+        }
+
+
+@dataclass(frozen=True)
+class OverlapReport:
+    """拟合区间与留出验证区间的独立性、重叠及预处理泄漏核查报告。"""
+
+    independent_runs: bool
+    same_source_stream: bool
+    overlap_detected: bool
+    leakage_detected: bool
+    overlap_scope: OverlapScope
+    fit_time_range: tuple[float, float] | None
+    validation_time_range: tuple[float, float] | None
+    fit_effective_span: tuple[float, float] | None
+    validation_effective_span: tuple[float, float] | None
+    overlap_interval: tuple[float, float] | None
+    reasons: tuple[str, ...]
+    summary: str
+
+    def __post_init__(self) -> None:
+        """规整原因为不可变元组。"""
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的重叠与泄漏核查字典。"""
+        return {
+            "independent_runs": self.independent_runs,
+            "same_source_stream": self.same_source_stream,
+            "overlap_detected": self.overlap_detected,
+            "leakage_detected": self.leakage_detected,
+            "overlap_scope": self.overlap_scope,
+            "fit_time_range": (
+                list(self.fit_time_range) if self.fit_time_range is not None else None
+            ),
+            "validation_time_range": (
+                list(self.validation_time_range)
+                if self.validation_time_range is not None
+                else None
+            ),
+            "fit_effective_span": (
+                list(self.fit_effective_span) if self.fit_effective_span is not None else None
+            ),
+            "validation_effective_span": (
+                list(self.validation_effective_span)
+                if self.validation_effective_span is not None
+                else None
+            ),
+            "overlap_interval": (
+                list(self.overlap_interval) if self.overlap_interval is not None else None
+            ),
+            "reasons": list(self.reasons),
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class ModelValidationResult:
+    """独立留出验证结果，保留预测曲线、残差、阈值判定、四态标识与整定门禁。"""
+
+    validation_id: str
+    run_id: str
+    experiment_name: str
+    method: str
+    algorithm_version: str
+    model_kind: ModelKind
+    is_complete_plant_model: bool
+    identification_id: str
+    fit_run_id: str
+    fit_experiment_name: str
+    fit_io_validation_id: str
+    fit_window_snapshot_id: str
+    fit_dataset_id: str | None
+    fit_source_ref: str
+    fit_session: Session
+    fit_time_range: tuple[float, float] | None
+    fit_sample_count: int
+    validation_io_id: str
+    validation_window_snapshot_id: str
+    validation_dataset_id: str | None
+    validation_source_ref: str
+    validation_session: Session
+    validation_time_range: tuple[float, float] | None
+    validation_sample_count: int
+    input_channel_id: str | None
+    output_channel_id: str
+    input_unit: str | None
+    output_unit: str | None
+    time_unit: str
+    initial_output_mode: InitialOutputMode | None
+    resolved_initial_output: float | None
+    thresholds: ValidationThresholds
+    overlap: OverlapReport
+    status: ModelStatus
+    ready_for_tuning: bool
+    tuning_block_reasons: tuple[str, ...]
+    rejection_reasons: tuple[str, ...]
+    threshold_checks: tuple[ThresholdCheck, ...]
+    metrics: ValidationMetrics | None
+    model: FirstOrderModel | DampingModel | None
+    parameter_uncertainty: FirstOrderUncertainty | DampingUncertainty | None
+    timestamps: np.ndarray
+    measured_input: np.ndarray | None
+    measured_output: np.ndarray
+    predicted_output: np.ndarray | None
+    residuals: np.ndarray | None
+    validation_input_snapshot: ValidatedSignal | None
+    validation_output_snapshot: ValidatedSignal
+    alignment: AlignmentReport
+    missing_intervals: tuple[MissingInterval, ...]
+    quality_flags: tuple[QualityFlag, ...]
+    assumptions: tuple[str, ...]
+    diagnostics: tuple[str, ...]
+    limitations: tuple[str, ...]
+    remediation_suggestions: tuple[str, ...]
+    created_at: str
+
+    def __post_init__(self) -> None:
+        """规整所有序列字段为不可变元组。"""
+        object.__setattr__(self, "tuning_block_reasons", tuple(self.tuning_block_reasons))
+        object.__setattr__(self, "rejection_reasons", tuple(self.rejection_reasons))
+        object.__setattr__(self, "threshold_checks", tuple(self.threshold_checks))
+        object.__setattr__(self, "missing_intervals", tuple(self.missing_intervals))
+        object.__setattr__(self, "quality_flags", tuple(self.quality_flags))
+        object.__setattr__(self, "assumptions", tuple(self.assumptions))
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        object.__setattr__(self, "limitations", tuple(self.limitations))
+        object.__setattr__(self, "remediation_suggestions", tuple(self.remediation_suggestions))
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为深拷贝、严格 JSON 兼容的完整可复核字典。"""
+        return {
+            "validation_id": self.validation_id,
+            "run_id": self.run_id,
+            "experiment_name": self.experiment_name,
+            "method": self.method,
+            "algorithm_version": self.algorithm_version,
+            "model_kind": self.model_kind,
+            "is_complete_plant_model": self.is_complete_plant_model,
+            "identification_id": self.identification_id,
+            "fit_run_id": self.fit_run_id,
+            "fit_experiment_name": self.fit_experiment_name,
+            "fit_io_validation_id": self.fit_io_validation_id,
+            "fit_window_snapshot_id": self.fit_window_snapshot_id,
+            "fit_dataset_id": self.fit_dataset_id,
+            "fit_source_ref": self.fit_source_ref,
+            "fit_session": self.fit_session.to_dict(),
+            "fit_time_range": (
+                list(self.fit_time_range) if self.fit_time_range is not None else None
+            ),
+            "fit_sample_count": self.fit_sample_count,
+            "validation_io_id": self.validation_io_id,
+            "validation_window_snapshot_id": self.validation_window_snapshot_id,
+            "validation_dataset_id": self.validation_dataset_id,
+            "validation_source_ref": self.validation_source_ref,
+            "validation_session": self.validation_session.to_dict(),
+            "validation_time_range": (
+                list(self.validation_time_range)
+                if self.validation_time_range is not None
+                else None
+            ),
+            "validation_sample_count": self.validation_sample_count,
+            "input_channel_id": self.input_channel_id,
+            "output_channel_id": self.output_channel_id,
+            "input_unit": self.input_unit,
+            "output_unit": self.output_unit,
+            "time_unit": self.time_unit,
+            "initial_output_mode": self.initial_output_mode,
+            "resolved_initial_output": self.resolved_initial_output,
+            "thresholds": self.thresholds.to_dict(),
+            "overlap": self.overlap.to_dict(),
+            "status": self.status,
+            "ready_for_tuning": self.ready_for_tuning,
+            "tuning_block_reasons": list(self.tuning_block_reasons),
+            "rejection_reasons": list(self.rejection_reasons),
+            "threshold_checks": [item.to_dict() for item in self.threshold_checks],
+            "metrics": self.metrics.to_dict() if self.metrics is not None else None,
+            "model": self.model.to_dict() if self.model is not None else None,
+            "parameter_uncertainty": (
+                self.parameter_uncertainty.to_dict()
+                if self.parameter_uncertainty is not None
+                else None
+            ),
+            "timestamps": _json_float_list(self.timestamps),
+            "measured_input": (
+                _json_float_list(self.measured_input) if self.measured_input is not None else None
+            ),
+            "measured_output": _json_float_list(self.measured_output),
+            "predicted_output": (
+                _json_float_list(self.predicted_output)
+                if self.predicted_output is not None
+                else None
+            ),
+            "residuals": _json_float_list(self.residuals) if self.residuals is not None else None,
+            "validation_input_snapshot": (
+                self.validation_input_snapshot.to_dict()
+                if self.validation_input_snapshot is not None
+                else None
+            ),
+            "validation_output_snapshot": self.validation_output_snapshot.to_dict(),
+            "alignment": self.alignment.to_dict(),
+            "missing_intervals": [item.to_dict() for item in self.missing_intervals],
+            "quality_flags": list(self.quality_flags),
+            "assumptions": list(self.assumptions),
+            "diagnostics": list(self.diagnostics),
+            "limitations": list(self.limitations),
+            "remediation_suggestions": list(self.remediation_suggestions),
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class _IdentificationMeta:
+    """统一抽取一阶辨识与自由衰减阻尼结果的公共溯源与门禁属性。"""
+
+    model_kind: ModelKind
+    is_complete_plant_model: bool
+    identification_id: str
+    run_id: str
+    experiment_name: str
+    io_validation_id: str
+    window_snapshot_id: str
+    dataset_id: str | None
+    source_ref: str
+    session: Session
+    time_range: tuple[float, float] | None
+    window_time_range: tuple[float, float] | None
+    sample_count: int
+    status: ModelStatus
+    identifiable: bool
+    rejection_reasons: tuple[str, ...]
+    model: FirstOrderModel | DampingModel | None
+    uncertainty: FirstOrderUncertainty | DampingUncertainty | None
+    timestamps: np.ndarray
+    input_snapshot: ValidatedSignal | None
+    output_snapshot: ValidatedSignal
+    quality_flags: tuple[QualityFlag, ...]
+
+
+def _extract_meta(identification: IdentifiableResult) -> _IdentificationMeta:
+    """将上游辨识或阻尼结果规范化为统一只读元数据视图。"""
+    if isinstance(identification, FirstOrderIdentificationResult):
+        return _IdentificationMeta(
+            model_kind="first_order_io",
+            is_complete_plant_model=True,
+            identification_id=identification.identification_id,
+            run_id=identification.run_id,
+            experiment_name=identification.experiment_name,
+            io_validation_id=identification.io_validation_id,
+            window_snapshot_id=identification.window_snapshot_id,
+            dataset_id=identification.dataset_id,
+            source_ref=identification.source_ref,
+            session=identification.session,
+            time_range=identification.time_range,
+            window_time_range=identification.window_time_range,
+            sample_count=identification.sample_count,
+            status=identification.status,
+            identifiable=identification.identifiable,
+            rejection_reasons=identification.rejection_reasons,
+            model=identification.model,
+            uncertainty=identification.uncertainty,
+            timestamps=identification.timestamps,
+            input_snapshot=identification.input_snapshot,
+            output_snapshot=identification.output_snapshot,
+            quality_flags=identification.quality_flags,
+        )
+    if isinstance(identification, DampingEstimationResult):
+        return _IdentificationMeta(
+            model_kind="free_decay_damping",
+            is_complete_plant_model=False,
+            identification_id=identification.estimation_id,
+            run_id=identification.run_id,
+            experiment_name=identification.experiment_name,
+            io_validation_id=identification.io_validation_id,
+            window_snapshot_id=identification.window_snapshot_id,
+            dataset_id=identification.dataset_id,
+            source_ref=identification.source_ref,
+            session=identification.session,
+            time_range=identification.time_range,
+            window_time_range=identification.window_time_range,
+            sample_count=identification.sample_count,
+            status=identification.status,
+            identifiable=identification.identifiable,
+            rejection_reasons=identification.rejection_reasons,
+            model=identification.model,
+            uncertainty=identification.uncertainty,
+            timestamps=identification.timestamps,
+            input_snapshot=None,
+            output_snapshot=identification.output_snapshot,
+            quality_flags=identification.quality_flags,
+        )
+    raise ValueError(
+        "identification 必须为 FirstOrderIdentificationResult 或 DampingEstimationResult："
+        f"{type(identification).__name__}"
+    )
+
+
+def _span_from_arrays(
+    arrays: Sequence[np.ndarray | None],
+    extra_ranges: Sequence[tuple[float, float] | None] = (),
+) -> tuple[float, float] | None:
+    """汇总多个时间数组与时间范围的总包围区间 [min, max]。"""
+    lows: list[float] = []
+    highs: list[float] = []
+    for arr in arrays:
+        if arr is None or arr.size == 0:
+            continue
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            continue
+        lows.append(float(np.min(finite)))
+        highs.append(float(np.max(finite)))
+    for span in extra_ranges:
+        if span is None:
+            continue
+        lows.append(float(span[0]))
+        highs.append(float(span[1]))
+    if not lows:
+        return None
+    return (min(lows), max(highs))
+
+
+def _interval_overlap(
+    first: tuple[float, float] | None,
+    second: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """判断两闭区间是否重叠或端点相接，返回交集区间或 None。"""
+    if first is None or second is None:
+        return None
+    lo = max(first[0], second[0])
+    hi = min(first[1], second[1])
+    if lo <= hi + OVERLAP_TIME_EPS:
+        return (lo, max(lo, hi))
+    return None
+
+
+def _signals_share_channel(fit_sig: ValidatedSignal, val_sig: ValidatedSignal) -> bool:
+    """判断两信号是否对应同一底层通道标识或变量路径。"""
+    return (
+        fit_sig.channel_id == val_sig.channel_id
+        or fit_sig.declaration.variable == val_sig.declaration.variable
+    )
+
+
+def _scaling_changed(fit_sig: ValidatedSignal, val_sig: ValidatedSignal) -> bool:
+    """判断同流同通道的物理换算比例或偏移在拟合与留出之间是否发生变化。"""
+    scale_same = math.isclose(
+        fit_sig.declaration.scale,
+        val_sig.declaration.scale,
+        rel_tol=1e-12,
+        abs_tol=1e-15,
+    )
+    offset_same = math.isclose(
+        fit_sig.declaration.offset,
+        val_sig.declaration.offset,
+        rel_tol=1e-12,
+        abs_tol=1e-15,
+    )
+    return not (scale_same and offset_same)
+
+
+def _check_same_stream_preprocessing(
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+    reasons: list[str],
+    diagnostics: list[str],
+    remediations: list[str],
+) -> bool:
+    """核查同数据源下拟合与留出通道的物理换算系数是否保持一致。"""
+    changed = False
+    pairs: list[tuple[str, ValidatedSignal, ValidatedSignal]] = [
+        ("输出", meta.output_snapshot, validation_io.output),
+    ]
+    if meta.input_snapshot is not None and validation_io.actual_input is not None:
+        pairs.append(("输入", meta.input_snapshot, validation_io.actual_input))
+
+    for role_label, fit_sig, val_sig in pairs:
+        if not _signals_share_channel(fit_sig, val_sig):
+            continue
+        if not _scaling_changed(fit_sig, val_sig):
+            continue
+        changed = True
+        _append_unique(reasons, "preprocessing_inconsistency")
+        diagnostics.append(
+            f"同数据源{role_label}通道 {val_sig.channel_id} 的物理换算系数"
+            "与拟合阶段不一致，疑似使用留出信息调整预处理。"
+        )
+        _append_unique(
+            remediations,
+            "固定拟合阶段确定的 channels.toml 换算参数，不在留出段重新调整预处理。",
+        )
+    return changed
+
+
+def _check_overlap_and_leakage(
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+) -> tuple[OverlapReport, list[str], list[str], list[str]]:
+    """核查拟合段与留出段的独立性、区间重叠、对齐源时间戳越界及同流预处理一致性。"""
+    independent_runs = meta.run_id != validation_io.run_id
+    same_io = meta.io_validation_id == validation_io.validation_id
+    same_win = meta.window_snapshot_id == validation_io.window_snapshot_id
+    same_dataset = (
+        meta.dataset_id is not None
+        and validation_io.dataset_id is not None
+        and meta.dataset_id == validation_io.dataset_id
+    )
+    same_session = (
+        meta.session.session_id == validation_io.session.session_id
+        and meta.session.source_id == validation_io.session.source_id
+    )
+    same_source_ref = (
+        meta.source_ref == validation_io.source_ref
+        and meta.session.session_id == validation_io.session.session_id
+    )
+    same_stream = (
+        same_io or same_win or (not independent_runs) or same_dataset or same_session
+        or same_source_ref
+    )
+
+    fit_aligned_range = meta.time_range
+    val_ts = validation_io.timestamps
+    val_aligned_range = (
+        (float(val_ts[0]), float(val_ts[-1]))
+        if val_ts.size > 0
+        else validation_io.window_time_range
+    )
+    fit_span = _span_from_arrays(
+        (
+            meta.timestamps,
+            meta.input_snapshot.source_timestamps if meta.input_snapshot is not None else None,
+            meta.output_snapshot.source_timestamps,
+        ),
+        (fit_aligned_range, meta.window_time_range),
+    )
+    val_span = _span_from_arrays(
+        (
+            val_ts,
+            validation_io.actual_input.source_timestamps
+            if validation_io.actual_input is not None
+            else None,
+            validation_io.output.source_timestamps,
+        ),
+        (val_aligned_range, validation_io.window_time_range),
+    )
+
+    reasons: list[str] = []
+    diagnostics: list[str] = []
+    remediations: list[str] = []
+    overlap_detected = False
+    leakage_detected = False
+    overlap_interval: tuple[float, float] | None = None
+    overlap_scope: OverlapScope = "none"
+
+    if same_io:
+        overlap_detected = True
+        leakage_detected = True
+        overlap_scope = "same_io_validation"
+        overlap_interval = _interval_overlap(fit_span, val_span)
+        _append_unique(reasons, "same_io_validation")
+        diagnostics.append("留出验证直接复用了拟合阶段的 IOValidationResult，属于完全数据泄漏。")
+        remediations.append("选取独立运行或严格不重叠时间窗口重新执行 validate_io 后再验证。")
+    elif same_win:
+        overlap_detected = True
+        leakage_detected = True
+        overlap_scope = "same_window_snapshot"
+        overlap_interval = _interval_overlap(fit_span, val_span)
+        _append_unique(reasons, "same_window_snapshot")
+        diagnostics.append("留出验证复用了拟合阶段的冻结窗口快照，无法验证模型泛化能力。")
+        remediations.append("冻结独立于拟合区间的新窗口或使用另一次实测运行。")
+    elif same_stream:
+        stream_scope: OverlapScope = (
+            "same_dataset"
+            if (same_dataset and independent_runs)
+            else ("same_run" if not independent_runs else (
+                "same_session" if same_session else "same_source_ref"
+            ))
+        )
+        aligned_ov = _interval_overlap(fit_aligned_range, val_aligned_range)
+        window_ov = _interval_overlap(fit_span, validation_io.window_time_range)
+        effective_ov = _interval_overlap(fit_span, val_span)
+        if aligned_ov is not None:
+            overlap_detected = True
+            leakage_detected = True
+            overlap_scope = stream_scope
+            overlap_interval = aligned_ov
+            _append_unique(reasons, "interval_overlap")
+            diagnostics.append(
+                f"拟合与留出段来自同一数据源且对齐时间区间存在重叠或端点相接 "
+                f"[{aligned_ov[0]:.6g}, {aligned_ov[1]:.6g}]。"
+            )
+        elif window_ov is not None:
+            overlap_detected = True
+            leakage_detected = True
+            overlap_scope = stream_scope
+            overlap_interval = window_ov
+            _append_unique(reasons, "window_range_overlap")
+            diagnostics.append(
+                f"留出冻结窗口时间范围侵入拟合区间 [{window_ov[0]:.6g}, {window_ov[1]:.6g}]，"
+                "拒绝在可能泄漏边界样本的窗口上验证。"
+            )
+        elif effective_ov is not None:
+            overlap_detected = True
+            leakage_detected = True
+            overlap_scope = stream_scope
+            overlap_interval = effective_ov
+            _append_unique(reasons, "preprocessing_alignment_leakage")
+            diagnostics.append(
+                "留出段预处理对齐的源时间戳侵入拟合区间 "
+                f"[{effective_ov[0]:.6g}, {effective_ov[1]:.6g}]，存在跨界信息泄漏。"
+            )
+
+        if overlap_detected:
+            remediations.append(
+                "确保留出窗口与拟合区间之间保留明确时间间隔，或改用另一次独立实测运行。"
+            )
+        if _check_same_stream_preprocessing(
+            meta, validation_io, reasons, diagnostics, remediations
+        ):
+            leakage_detected = True
+            if overlap_scope == "none":
+                overlap_scope = stream_scope
+
+    if overlap_detected or leakage_detected:
+        summary = "检测到拟合与留出区间重叠或预处理信息泄漏，已拒绝验证。"
+    elif not same_stream:
+        summary = "独立运行留出记录，与拟合数据无共享流。"
+    else:
+        summary = "同一数据源的非重叠留出分段，预处理参数一致。"
+
+    report = OverlapReport(
+        independent_runs=independent_runs,
+        same_source_stream=same_stream,
+        overlap_detected=overlap_detected,
+        leakage_detected=leakage_detected,
+        overlap_scope=overlap_scope,
+        fit_time_range=fit_aligned_range,
+        validation_time_range=val_aligned_range,
+        fit_effective_span=fit_span,
+        validation_effective_span=val_span,
+        overlap_interval=overlap_interval,
+        reasons=tuple(reasons),
+        summary=summary,
+    )
+    return (report, reasons, diagnostics, remediations)
+
+
+def _missing_overlaps_zoh_span(item: MissingInterval, t_start: float, t_end: float) -> bool:
+    """判断缺失或未对齐区间是否落在零阶保持预测演进区间 [t_start, t_end) 内。"""
+    if item.start_time is None:
+        return True
+    end_time = item.end_time if item.end_time is not None else item.start_time
+    if end_time <= item.start_time:
+        return (t_start - OVERLAP_TIME_EPS) <= item.start_time < (t_end - OVERLAP_TIME_EPS)
+    return (
+        item.start_time < (t_end - OVERLAP_TIME_EPS)
+        and end_time > (t_start + OVERLAP_TIME_EPS)
+    )
+
+
+def _check_first_order_validation_io(
+    model: FirstOrderModel,
+    validation_io: IOValidationResult,
+    thresholds: ValidationThresholds,
+) -> tuple[list[str], list[str], list[str], list[QualityFlag]]:
+    """校验一阶模型留出段 I/O 就绪性、有效样本、单位一致性、时间轴单调性与缺失区间。"""
+    reasons: list[str] = []
+    diagnostics: list[str] = []
+    remediations: list[str] = []
+    extra_flags: list[QualityFlag] = []
+
+    if thresholds.unit != model.output_unit:
+        _append_unique(reasons, "threshold_unit_mismatch")
+        diagnostics.append(
+            f"预登记阈值单位 {thresholds.unit} 与模型输出单位 {model.output_unit} 不一致。"
+        )
+        remediations.append(f"将 ValidationThresholds.unit 修正为 {model.output_unit} 并核对数值。")
+        extra_flags.append("invalid")
+
+    if validation_io.actual_input is None:
+        _append_unique(reasons, "missing_actual_input")
+        diagnostics.append("留出 I/O 缺少对象实际输入通道（actual_input=None），无法前向仿真预测。")
+        remediations.append("补充实际输入通道并重新执行 validate_io。")
+        extra_flags.append("insufficient")
+
+    if not validation_io.plant_io_ready or validation_io.degraded:
+        _append_unique(reasons, "validation_io_not_ready")
+        for item in validation_io.degradation_reasons:
+            _append_unique(reasons, item)
+        diagnostics.append("留出段 I/O 校验处于降级状态（plant_io_ready=False），拒绝验证。")
+        remediations.append("排查留出段断点、缺测或未确认通道映射后重新采集有效留出记录。")
+        extra_flags.append("invalid")
+
+    if validation_io.session.time_unit != model.time_unit:
+        _append_unique(reasons, "time_unit_mismatch")
+        diagnostics.append(
+            f"留出段时钟单位 {validation_io.session.time_unit} "
+            f"与模型时间单位 {model.time_unit} 不一致。"
+        )
+        remediations.append("统一拟合与留出记录的时间轴单位后再验证。")
+        extra_flags.append("invalid")
+
+    if validation_io.output.unit != model.output_unit:
+        _append_unique(reasons, "unit_mismatch")
+        diagnostics.append(
+            f"留出段输出单位 {validation_io.output.unit} "
+            f"与模型输出单位 {model.output_unit} 不一致。"
+        )
+        remediations.append("在 channels.toml 中统一输出物理单位与换算系数。")
+        extra_flags.append("invalid")
+
+    if (
+        validation_io.actual_input is not None
+        and validation_io.actual_input.unit != model.input_unit
+    ):
+        _append_unique(reasons, "unit_mismatch")
+        diagnostics.append(
+            f"留出段输入单位 {validation_io.actual_input.unit} "
+            f"与模型输入单位 {model.input_unit} 不一致。"
+        )
+        remediations.append("在 channels.toml 中统一输入物理单位与换算系数。")
+        extra_flags.append("invalid")
+
+    ts = validation_io.timestamps
+    if ts.size < thresholds.min_sample_count:
+        _append_unique(reasons, "insufficient_validation_samples")
+        diagnostics.append(
+            f"留出段有效样本数为 {ts.size}，低于预登记最小样本数 {thresholds.min_sample_count}。"
+        )
+        remediations.append("延长独立留出观测区间以满足最小样本数要求。")
+        extra_flags.append("insufficient")
+
+    if validation_io.actual_input is None:
+        return (reasons, diagnostics, remediations, extra_flags)
+
+    u_sig = validation_io.actual_input
+    y_sig = validation_io.output
+    has_invalid = (
+        not np.all(u_sig.valid_mask)
+        or not np.all(y_sig.valid_mask)
+        or not np.all(np.isfinite(ts))
+        or not np.all(np.isfinite(u_sig.physical_values))
+        or not np.all(np.isfinite(y_sig.physical_values))
+    )
+    if has_invalid:
+        _append_unique(reasons, "non_finite_or_invalid_samples")
+        diagnostics.append("留出段输入或输出包含无效或非有限样本，拒绝验证。")
+        remediations.append("选取无缺失、无无效值的连续留出窗口。")
+        extra_flags.append("invalid")
+
+    if ts.size >= 2 and np.any(np.diff(ts) <= 0.0):
+        _append_unique(reasons, "non_monotonic_timestamps")
+        diagnostics.append("留出段时间轴非严格单调递增，无法确定性前向仿真。")
+        extra_flags.append("invalid")
+
+    if ts.size >= 2 and np.all(np.isfinite(ts)):
+        blocking = [
+            item
+            for item in validation_io.missing_intervals
+            if u_sig.channel_id in item.channel_ids
+            and _missing_overlaps_zoh_span(item, float(ts[0]), float(ts[-1]))
+        ]
+        if blocking:
+            _append_unique(reasons, "missing_validation_input_intervals")
+            diagnostics.append(
+                f"留出段实际输入通道 {u_sig.channel_id} 存在 {len(blocking)} 处缺失/未对齐区间，"
+                "拒绝跨缺失区间前向预测。"
+            )
+            remediations.append("选取实际输入完整连续的留出区间重新验证。")
+            extra_flags.append("missing")
+
+    return (reasons, diagnostics, remediations, extra_flags)
+
+
+def _check_free_decay_constant_input(
+    validation_io: IOValidationResult,
+    reasons: list[str],
+    diagnostics: list[str],
+    extra_flags: list[QualityFlag],
+) -> None:
+    """校验自由衰减留出段中可选的实际输入保持恒定。"""
+    if validation_io.actual_input is None or validation_io.timestamps.size < 2:
+        return
+    u_vals = validation_io.actual_input.physical_values
+    if not np.all(np.isfinite(u_vals)):
+        return
+    u_span = float(np.max(u_vals) - np.min(u_vals))
+    tol = DEFAULT_MAX_RELATIVE_INPUT_VARIATION * float(np.max(np.abs(u_vals)))
+    if u_span <= tol:
+        return
+    _append_unique(reasons, "non_constant_input_in_free_decay")
+    diagnostics.append("留出段存在变化的实际输入，属于受迫响应而非自由衰减。")
+    extra_flags.append("invalid")
+
+
+def _check_free_decay_validation_io(
+    model: DampingModel,
+    validation_io: IOValidationResult,
+    thresholds: ValidationThresholds,
+) -> tuple[list[str], list[str], list[str], list[QualityFlag]]:
+    """校验自由衰减留出段前提：允许无主动输入，拦截闭环、受迫输入、单位不匹配与降级。"""
+    reasons: list[str] = []
+    diagnostics: list[str] = []
+    remediations: list[str] = []
+    extra_flags: list[QualityFlag] = []
+
+    if thresholds.unit != model.output_unit:
+        _append_unique(reasons, "threshold_unit_mismatch")
+        diagnostics.append(
+            f"预登记阈值单位 {thresholds.unit} 与衰减模型输出单位 {model.output_unit} 不一致。"
+        )
+        remediations.append(f"将 ValidationThresholds.unit 修正为 {model.output_unit}。")
+        extra_flags.append("invalid")
+
+    if validation_io.loop_mode == "closed_loop":
+        _append_unique(reasons, "closed_loop_not_free_decay")
+        diagnostics.append("闭环留出记录不属于无激励自由衰减，拒绝用于自由衰减验证。")
+        remediations.append("选取开环无主动激励的后续衰减段进行验证。")
+        extra_flags.append("invalid")
+
+    blocking_io = [
+        item for item in validation_io.degradation_reasons if item != "missing_actual_input"
+    ]
+    if blocking_io:
+        _append_unique(reasons, "validation_io_not_ready")
+        for item in blocking_io:
+            _append_unique(reasons, item)
+        diagnostics.append(f"自由衰减留出段存在阻断性质量降级（{', '.join(blocking_io)}）。")
+        remediations.append("排查断点或通道声明后再验证。")
+        extra_flags.append("invalid")
+
+    if validation_io.session.time_unit != model.time_unit:
+        _append_unique(reasons, "time_unit_mismatch")
+        diagnostics.append(
+            f"留出段时钟单位 {validation_io.session.time_unit} "
+            f"与模型时间单位 {model.time_unit} 不一致。"
+        )
+        extra_flags.append("invalid")
+
+    if validation_io.output.unit != model.output_unit:
+        _append_unique(reasons, "unit_mismatch")
+        diagnostics.append(
+            f"留出段输出单位 {validation_io.output.unit} "
+            f"与模型输出单位 {model.output_unit} 不一致。"
+        )
+        extra_flags.append("invalid")
+
+    ts = validation_io.timestamps
+    y_sig = validation_io.output
+    if ts.size < thresholds.min_sample_count:
+        _append_unique(reasons, "insufficient_validation_samples")
+        diagnostics.append(
+            f"留出衰减段样本数为 {ts.size}，低于最小样本数 {thresholds.min_sample_count}。"
+        )
+        extra_flags.append("insufficient")
+
+    has_invalid = (
+        not np.all(y_sig.valid_mask)
+        or not np.all(np.isfinite(ts))
+        or not np.all(np.isfinite(y_sig.physical_values))
+    )
+    if has_invalid:
+        _append_unique(reasons, "non_finite_or_invalid_samples")
+        diagnostics.append("留出衰减段输出包含无效或非有限样本，拒绝验证。")
+        extra_flags.append("invalid")
+
+    if ts.size >= 2 and np.any(np.diff(ts) <= 0.0):
+        _append_unique(reasons, "non_monotonic_timestamps")
+        diagnostics.append("留出衰减段时间轴非严格单调递增。")
+        extra_flags.append("invalid")
+
+    _check_free_decay_constant_input(validation_io, reasons, diagnostics, extra_flags)
+    return (reasons, diagnostics, remediations, extra_flags)
+
+
+def _resolve_initial_output(
+    model: FirstOrderModel,
+    u_vals: np.ndarray,
+    y_vals: np.ndarray,
+    *,
+    mode: InitialOutputMode,
+    explicit_initial_output: float | None,
+) -> float:
+    """按指定因果初态模式计算留出前向预测初值，不触碰留出后续样本。"""
+    if mode == "first_sample":
+        return float(y_vals[0])
+    if mode == "model_steady_state":
+        return float(model.baseline_output + model.gain * (float(u_vals[0]) - model.baseline_input))
+    if explicit_initial_output is None:
+        raise ValueError("initial_output_mode='explicit' 时必须提供有限的 initial_output")
+    return explicit_initial_output
+
+
+def _compute_validation_metrics(
+    y_meas: np.ndarray,
+    y_pred: np.ndarray,
+    unit: str,
+) -> ValidationMetrics | None:
+    """按统一符号约定 residuals = y_meas - y_pred 核算留出区间的 RMSE、偏差与 R²。"""
+    residuals = y_meas - y_pred
+    if not np.all(np.isfinite(residuals)):
+        return None
+    max_abs = float(np.max(np.abs(residuals)))
+    rmse = _scaled_rms(residuals)
+    bias = 0.0 if max_abs == 0.0 else max_abs * float(np.mean(residuals / max_abs))
+    abs_bias = abs(bias)
+
+    y_abs_max = float(np.max(np.abs(y_meas)))
+    y_std_pop = 0.0
+    if y_abs_max > 0.0:
+        y_scaled = y_meas / y_abs_max
+        y_std_pop = y_abs_max * _scaled_rms(y_scaled - float(np.mean(y_scaled)))
+
+    r2: float | None = None
+    if y_std_pop > 0.0:
+        ratio = rmse / y_std_pop
+        if not math.isfinite(ratio) or not math.isfinite(ratio * ratio):
+            return None
+        r2 = 1.0 - ratio * ratio
+
+    scalars = (rmse, bias, abs_bias, max_abs)
+    if not all(math.isfinite(v) for v in scalars) or (r2 is not None and not math.isfinite(r2)):
+        return None
+    return ValidationMetrics(
+        rmse=rmse,
+        bias=bias,
+        abs_bias=abs_bias,
+        max_abs_error=max_abs,
+        r2=r2,
+        unit=unit,
+        sample_count=int(y_meas.size),
+    )
+
+
+def _evaluate_thresholds(
+    metrics: ValidationMetrics,
+    thresholds: ValidationThresholds,
+) -> tuple[ThresholdCheck, ...]:
+    """逐项核对 RMSE、偏差与可选极值/R² 预登记阈值。"""
+    checks: list[ThresholdCheck] = [
+        ThresholdCheck(
+            name="rmse",
+            observed=metrics.rmse,
+            threshold=thresholds.max_rmse,
+            operator="<=",
+            unit=thresholds.unit,
+            passed=metrics.rmse <= thresholds.max_rmse,
+            detail=(
+                f"RMSE={metrics.rmse:.6g} {thresholds.unit} "
+                f"{'<=' if metrics.rmse <= thresholds.max_rmse else '>'} "
+                f"阈值 {thresholds.max_rmse:.6g} {thresholds.unit}"
+            ),
+        ),
+        ThresholdCheck(
+            name="abs_bias",
+            observed=metrics.abs_bias,
+            threshold=thresholds.max_abs_bias,
+            operator="<=",
+            unit=thresholds.unit,
+            passed=metrics.abs_bias <= thresholds.max_abs_bias,
+            detail=(
+                f"|偏差|={metrics.abs_bias:.6g} {thresholds.unit}（bias={metrics.bias:.6g}）"
+                f"{'<=' if metrics.abs_bias <= thresholds.max_abs_bias else '>'} "
+                f"阈值 {thresholds.max_abs_bias:.6g} {thresholds.unit}"
+            ),
+        ),
+    ]
+    if thresholds.max_abs_error is not None:
+        ok = metrics.max_abs_error <= thresholds.max_abs_error
+        checks.append(
+            ThresholdCheck(
+                name="max_abs_error",
+                observed=metrics.max_abs_error,
+                threshold=thresholds.max_abs_error,
+                operator="<=",
+                unit=thresholds.unit,
+                passed=ok,
+                detail=(
+                    f"最大绝对误差={metrics.max_abs_error:.6g} {thresholds.unit} "
+                    f"{'<=' if ok else '>'} 阈值 {thresholds.max_abs_error:.6g} {thresholds.unit}"
+                ),
+            )
+        )
+    if thresholds.min_r2 is not None:
+        ok = metrics.r2 is not None and metrics.r2 >= thresholds.min_r2
+        obs_text = f"{metrics.r2:.6g}" if metrics.r2 is not None else "不可计算"
+        checks.append(
+            ThresholdCheck(
+                name="r2",
+                observed=metrics.r2,
+                threshold=thresholds.min_r2,
+                operator=">=",
+                unit=None,
+                passed=ok,
+                detail=f"R²={obs_text} {'>=' if ok else '<'} 阈值 {thresholds.min_r2:.6g}",
+            )
+        )
+    return tuple(checks)
+
+
+def _make_rejected_result(
+    *,
+    run_id: str,
+    experiment_name: str,
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+    thresholds: ValidationThresholds,
+    overlap: OverlapReport,
+    status: ModelStatus,
+    initial_output_mode: InitialOutputMode | None,
+    reasons: Sequence[str],
+    diagnostics: Sequence[str],
+    remediations: Sequence[str],
+    extra_flags: Sequence[QualityFlag],
+) -> ModelValidationResult:
+    """构造未通过前置核查或不可辨识时的拒绝验证结果，保留完整溯源与补测建议。"""
+    ts = _readonly_float_array(validation_io.timestamps)
+    u_vals = (
+        _readonly_float_array(validation_io.actual_input.physical_values)
+        if validation_io.actual_input is not None
+        else None
+    )
+    y_vals = _readonly_float_array(validation_io.output.physical_values)
+    val_range = (float(ts[0]), float(ts[-1])) if ts.size > 0 else validation_io.window_time_range
+    quality_flags = merge_quality_flags(
+        merge_quality_flags(meta.quality_flags, validation_io.quality_flags),
+        extra_flags,
+    )
+
+    tuning_blocks: list[str] = ["not_validated" if status == "unvalidated" else status]
+    if not meta.is_complete_plant_model:
+        _append_unique(tuning_blocks, "not_complete_plant_model")
+    for item in reasons:
+        _append_unique(tuning_blocks, item)
+
+    limitations: list[str] = []
+    if not meta.is_complete_plant_model:
+        limitations.append(FREE_DECAY_TUNING_LIMITATION)
+    if status == "unidentifiable":
+        limitations.append(
+            "上游模型处于不可辨识状态（status='unidentifiable'），禁止进入 PID 参数整定。"
+        )
+    else:
+        limitations.append(
+            "当前验证未满足独立留出或数据质量前提，模型仍为未验证状态，禁止进入 PID 参数整定。"
+        )
+
+    return ModelValidationResult(
+        validation_id=f"mval-{uuid.uuid4().hex[:12]}",
+        run_id=run_id,
+        experiment_name=experiment_name,
+        method=MODEL_VALIDATION_METHOD,
+        algorithm_version=MODEL_VALIDATION_ALGORITHM_VERSION,
+        model_kind=meta.model_kind,
+        is_complete_plant_model=meta.is_complete_plant_model,
+        identification_id=meta.identification_id,
+        fit_run_id=meta.run_id,
+        fit_experiment_name=meta.experiment_name,
+        fit_io_validation_id=meta.io_validation_id,
+        fit_window_snapshot_id=meta.window_snapshot_id,
+        fit_dataset_id=meta.dataset_id,
+        fit_source_ref=meta.source_ref,
+        fit_session=meta.session,
+        fit_time_range=meta.time_range,
+        fit_sample_count=meta.sample_count,
+        validation_io_id=validation_io.validation_id,
+        validation_window_snapshot_id=validation_io.window_snapshot_id,
+        validation_dataset_id=validation_io.dataset_id,
+        validation_source_ref=validation_io.source_ref,
+        validation_session=validation_io.session,
+        validation_time_range=val_range,
+        validation_sample_count=int(ts.size),
+        input_channel_id=(
+            validation_io.actual_input.channel_id
+            if validation_io.actual_input is not None
+            else None
+        ),
+        output_channel_id=validation_io.output.channel_id,
+        input_unit=(
+            validation_io.actual_input.unit if validation_io.actual_input is not None else None
+        ),
+        output_unit=validation_io.output.unit,
+        time_unit=validation_io.session.time_unit,
+        initial_output_mode=initial_output_mode,
+        resolved_initial_output=None,
+        thresholds=thresholds,
+        overlap=overlap,
+        status=status,
+        ready_for_tuning=False,
+        tuning_block_reasons=tuple(tuning_blocks),
+        rejection_reasons=tuple(reasons),
+        threshold_checks=(),
+        metrics=None,
+        model=meta.model,
+        parameter_uncertainty=meta.uncertainty,
+        timestamps=ts,
+        measured_input=u_vals,
+        measured_output=y_vals,
+        predicted_output=None,
+        residuals=None,
+        validation_input_snapshot=validation_io.actual_input,
+        validation_output_snapshot=validation_io.output,
+        alignment=validation_io.alignment,
+        missing_intervals=validation_io.missing_intervals,
+        quality_flags=quality_flags,
+        assumptions=(
+            "独立留出验证要求拟合与验证区间无重叠、预处理不使用留出信息且通道单位一致。",
+            f"预登记阈值来源：{thresholds.source}。",
+        ),
+        diagnostics=tuple(diagnostics),
+        limitations=tuple(limitations),
+        remediation_suggestions=tuple(remediations),
+        created_at=_utc_now_iso(),
+    )
+
+
+def _predict_validation_curve(
+    model: FirstOrderModel | DampingModel,
+    ts: np.ndarray,
+    u_vals: np.ndarray | None,
+    y_vals: np.ndarray,
+    *,
+    initial_output_mode: InitialOutputMode,
+    explicit_y0: float | None,
+) -> tuple[np.ndarray | None, float | None, str | None]:
+    """执行只读前向预测并校验有限数值，返回 (预测曲线, 初态值, 溢出错误描述)。"""
+    if isinstance(model, FirstOrderModel):
+        assert u_vals is not None
+        resolved_y0 = _resolve_initial_output(
+            model,
+            u_vals,
+            y_vals,
+            mode=initial_output_mode,
+            explicit_initial_output=explicit_y0,
+        )
+        if not math.isfinite(resolved_y0):
+            return (None, None, "留出预测初始状态超出 float64 有限范围。")
+        y_pred = model.predict(ts, u_vals, initial_output=resolved_y0)
+        if not np.all(np.isfinite(y_pred)):
+            return (None, None, "一阶模型前向预测出现非有限值。")
+        return (y_pred, resolved_y0, None)
+
+    try:
+        y_pred = model.predict(ts)
+    except ValueError as exc:
+        return (None, None, f"自由衰减前向预测超出有限浮点范围：{exc}")
+    if not np.all(np.isfinite(y_pred)):
+        return (None, None, "自由衰减前向预测出现非有限值。")
+    return (y_pred, None, None)
+
+
+def _build_evaluated_result(
+    *,
+    run_id: str,
+    experiment_name: str,
+    meta: _IdentificationMeta,
+    validation_io: IOValidationResult,
+    thresholds: ValidationThresholds,
+    overlap: OverlapReport,
+    initial_output_mode: InitialOutputMode | None,
+    resolved_initial_output: float | None,
+    ts: np.ndarray,
+    u_vals: np.ndarray | None,
+    y_vals: np.ndarray,
+    y_pred: np.ndarray,
+    metrics: ValidationMetrics,
+) -> ModelValidationResult:
+    """核算留出阈值判定、四态状态与整定门禁，返回最终 ModelValidationResult。"""
+    residuals = _readonly_float_array(y_vals - y_pred)
+    checks = _evaluate_thresholds(metrics, thresholds)
+    failed_checks = [chk for chk in checks if not chk.passed]
+    all_passed = not failed_checks
+    status: ModelStatus = "validated" if all_passed else "failed"
+
+    tuning_blocks: list[str] = []
+    limitations: list[str] = []
+    remediations: list[str] = []
+    if not all_passed:
+        _append_unique(tuning_blocks, "validation_failed")
+        limitations.append(
+            "留出验证误差或偏差超出预登记阈值（status='failed'），禁止进入 PID 参数整定。"
+        )
+        remediations.append(
+            "核查拟合与留出工况一致性、传感器零偏或换算系数，或改用更高阶/分区模型后重新辨识。"
+        )
+    for chk in failed_checks:
+        _append_unique(tuning_blocks, FAILED_CHECK_BLOCK_REASON.get(chk.name, chk.name))
+    if not meta.is_complete_plant_model:
+        _append_unique(tuning_blocks, "not_complete_plant_model")
+        limitations.append(FREE_DECAY_TUNING_LIMITATION)
+        remediations.append("若需进行 PID 参数整定，须采集带实际输入的受迫响应并辨识完整对象模型。")
+
+    ready_for_tuning = all_passed and meta.is_complete_plant_model
+    val_range = (float(ts[0]), float(ts[-1])) if ts.size > 0 else validation_io.window_time_range
+    quality_flags = merge_quality_flags(meta.quality_flags, validation_io.quality_flags)
+
+    return ModelValidationResult(
+        validation_id=f"mval-{uuid.uuid4().hex[:12]}",
+        run_id=run_id,
+        experiment_name=experiment_name,
+        method=MODEL_VALIDATION_METHOD,
+        algorithm_version=MODEL_VALIDATION_ALGORITHM_VERSION,
+        model_kind=meta.model_kind,
+        is_complete_plant_model=meta.is_complete_plant_model,
+        identification_id=meta.identification_id,
+        fit_run_id=meta.run_id,
+        fit_experiment_name=meta.experiment_name,
+        fit_io_validation_id=meta.io_validation_id,
+        fit_window_snapshot_id=meta.window_snapshot_id,
+        fit_dataset_id=meta.dataset_id,
+        fit_source_ref=meta.source_ref,
+        fit_session=meta.session,
+        fit_time_range=meta.time_range,
+        fit_sample_count=meta.sample_count,
+        validation_io_id=validation_io.validation_id,
+        validation_window_snapshot_id=validation_io.window_snapshot_id,
+        validation_dataset_id=validation_io.dataset_id,
+        validation_source_ref=validation_io.source_ref,
+        validation_session=validation_io.session,
+        validation_time_range=val_range,
+        validation_sample_count=int(ts.size),
+        input_channel_id=(
+            validation_io.actual_input.channel_id
+            if validation_io.actual_input is not None
+            else None
+        ),
+        output_channel_id=validation_io.output.channel_id,
+        input_unit=(
+            validation_io.actual_input.unit if validation_io.actual_input is not None else None
+        ),
+        output_unit=validation_io.output.unit,
+        time_unit=validation_io.session.time_unit,
+        initial_output_mode=initial_output_mode,
+        resolved_initial_output=resolved_initial_output,
+        thresholds=thresholds,
+        overlap=overlap,
+        status=status,
+        ready_for_tuning=ready_for_tuning,
+        tuning_block_reasons=tuple(tuning_blocks),
+        rejection_reasons=(),
+        threshold_checks=checks,
+        metrics=metrics,
+        model=meta.model,
+        parameter_uncertainty=meta.uncertainty,
+        timestamps=ts,
+        measured_input=u_vals,
+        measured_output=y_vals,
+        predicted_output=y_pred,
+        residuals=residuals,
+        validation_input_snapshot=validation_io.actual_input,
+        validation_output_snapshot=validation_io.output,
+        alignment=validation_io.alignment,
+        missing_intervals=validation_io.missing_intervals,
+        quality_flags=quality_flags,
+        assumptions=(
+            "验证阶段保持拟合得到的模型参数与物理换算不变，仅按留出输入或衰减时间轴前向仿真预测。",
+            f"预登记阈值来源：{thresholds.source}。",
+        ),
+        diagnostics=tuple(item.detail for item in checks),
+        limitations=tuple(limitations),
+        remediation_suggestions=tuple(remediations),
+        created_at=_utc_now_iso(),
+    )
+
+
+def validate_holdout_model(
+    *,
+    run_id: str,
+    experiment_name: str,
+    identification: IdentifiableResult,
+    validation_io: IOValidationResult,
+    thresholds: ValidationThresholds,
+    initial_output_mode: InitialOutputMode = "first_sample",
+    initial_output: float | None = None,
+) -> ModelValidationResult:
+    """用独立留出实测 I/O 记录前向验证已辨识模型，并输出是否允许进入整定的判定。"""
+    if not isinstance(thresholds, ValidationThresholds):
+        raise ValueError("thresholds 必须为 ValidationThresholds 实例")
+    if initial_output_mode not in VALID_INITIAL_OUTPUT_MODES:
+        raise ValueError(f"不支持的 initial_output_mode：{initial_output_mode}")
+    explicit_y0 = (
+        _validate_finite_float(initial_output, "initial_output")
+        if initial_output is not None
+        else None
+    )
+    if initial_output_mode != "explicit" and explicit_y0 is not None:
+        raise ValueError("仅当 initial_output_mode='explicit' 时允许传入 initial_output")
+
+    meta = _extract_meta(identification)
+    overlap, ov_reasons, ov_diag, ov_rem = _check_overlap_and_leakage(meta, validation_io)
+
+    if not meta.identifiable or meta.status == "unidentifiable" or meta.model is None:
+        reasons = list(meta.rejection_reasons) or ["model_unidentifiable"]
+        diag = [
+            f"上游辨识结果 {meta.identification_id} 状态为 '{meta.status}'"
+            f"（identifiable={meta.identifiable}），不存在可供留出验证的有效模型。"
+        ]
+        rems = [
+            "施加充分激励并确保实际输入与输出通道质量达标后重新辨识模型。"
+            if meta.is_complete_plant_model
+            else (
+                "在开环无激励条件下重新采集足够周期的自由衰减记录；"
+                "若需整定 PID 须辨识完整对象模型。"
+            )
+        ]
+        return _make_rejected_result(
+            run_id=run_id,
+            experiment_name=experiment_name,
+            meta=meta,
+            validation_io=validation_io,
+            thresholds=thresholds,
+            overlap=overlap,
+            status="unidentifiable",
+            initial_output_mode=initial_output_mode if meta.is_complete_plant_model else None,
+            reasons=reasons,
+            diagnostics=diag,
+            remediations=rems,
+            extra_flags=("insufficient",),
+        )
+
+    if isinstance(meta.model, FirstOrderModel):
+        io_reasons, io_diag, io_rem, io_flags = _check_first_order_validation_io(
+            meta.model, validation_io, thresholds
+        )
+        effective_mode: InitialOutputMode | None = initial_output_mode
+    else:
+        io_reasons, io_diag, io_rem, io_flags = _check_free_decay_validation_io(
+            meta.model, validation_io, thresholds
+        )
+        effective_mode = None
+
+    all_reasons: list[str] = []
+    for item in (*ov_reasons, *io_reasons):
+        _append_unique(all_reasons, item)
+    all_diag = [*ov_diag, *io_diag]
+    all_rem: list[str] = []
+    for item in (*ov_rem, *io_rem):
+        _append_unique(all_rem, item)
+    extra_flags: list[QualityFlag] = list(io_flags)
+    if ov_reasons:
+        extra_flags.append("invalid")
+
+    if all_reasons:
+        return _make_rejected_result(
+            run_id=run_id,
+            experiment_name=experiment_name,
+            meta=meta,
+            validation_io=validation_io,
+            thresholds=thresholds,
+            overlap=overlap,
+            status="unvalidated",
+            initial_output_mode=effective_mode,
+            reasons=all_reasons,
+            diagnostics=all_diag,
+            remediations=all_rem,
+            extra_flags=extra_flags,
+        )
+
+    ts = _readonly_float_array(validation_io.timestamps)
+    y_vals = _readonly_float_array(validation_io.output.physical_values)
+    u_vals = (
+        _readonly_float_array(validation_io.actual_input.physical_values)
+        if isinstance(meta.model, FirstOrderModel) and validation_io.actual_input is not None
+        else None
+    )
+    y_pred, resolved_y0, pred_err = _predict_validation_curve(
+        meta.model,
+        ts,
+        u_vals,
+        y_vals,
+        initial_output_mode=initial_output_mode,
+        explicit_y0=explicit_y0,
+    )
+    metrics = (
+        _compute_validation_metrics(y_vals, y_pred, thresholds.unit)
+        if y_pred is not None
+        else None
+    )
+    if y_pred is None or metrics is None:
+        return _make_rejected_result(
+            run_id=run_id,
+            experiment_name=experiment_name,
+            meta=meta,
+            validation_io=validation_io,
+            thresholds=thresholds,
+            overlap=overlap,
+            status="unvalidated",
+            initial_output_mode=effective_mode,
+            reasons=("prediction_numeric_overflow",),
+            diagnostics=(pred_err or "留出误差指标计算超出 float64 有限范围。",),
+            remediations=("核查留出时间区间与通道量级后再执行验证。",),
+            extra_flags=("invalid",),
+        )
+
+    return _build_evaluated_result(
+        run_id=run_id,
+        experiment_name=experiment_name,
+        meta=meta,
+        validation_io=validation_io,
+        thresholds=thresholds,
+        overlap=overlap,
+        initial_output_mode=effective_mode,
+        resolved_initial_output=resolved_y0,
+        ts=ts,
+        u_vals=u_vals,
+        y_vals=y_vals,
+        y_pred=y_pred,
+        metrics=metrics,
+    )

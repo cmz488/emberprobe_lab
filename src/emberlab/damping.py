@@ -587,6 +587,7 @@ class DampingEstimationResult:
     diagnostics: tuple[str, ...]
     limitations: tuple[str, ...]
     created_at: str
+    window_time_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         """深度冻结工况映射与序列字段。"""
@@ -624,6 +625,9 @@ class DampingEstimationResult:
             "loop_mode": self.loop_mode,
             "operating_condition": thaw_value(self.operating_condition),
             "time_range": list(self.time_range) if self.time_range is not None else None,
+            "window_time_range": (
+                list(self.window_time_range) if self.window_time_range is not None else None
+            ),
             "sample_count": self.sample_count,
             "output_channel_id": self.output_channel_id,
             "output_unit": self.output_unit,
@@ -1984,6 +1988,7 @@ def _make_damping_rejection(
         diagnostics=tuple(diagnostics),
         limitations=tuple(merged_limitations),
         created_at=_utc_now_iso(),
+        window_time_range=io_validation.window_time_range,
     )
 
 
@@ -2146,4 +2151,5 @@ def estimate_free_decay_damping(
         diagnostics=tuple(all_diagnostics),
         limitations=tuple(limitations),
         created_at=_utc_now_iso(),
+        window_time_range=io_validation.window_time_range,
     )

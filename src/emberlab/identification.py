@@ -313,6 +313,7 @@ class FirstOrderIdentificationResult:
     diagnostics: tuple[str, ...]
     limitations: tuple[str, ...]
     created_at: str
+    window_time_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         """深度冻结工况字典与序列字段。"""
@@ -345,6 +346,9 @@ class FirstOrderIdentificationResult:
             "loop_mode": self.loop_mode,
             "operating_condition": thaw_value(self.operating_condition),
             "time_range": list(self.time_range) if self.time_range is not None else None,
+            "window_time_range": (
+                list(self.window_time_range) if self.window_time_range is not None else None
+            ),
             "sample_count": self.sample_count,
             "input_channel_id": self.input_channel_id,
             "output_channel_id": self.output_channel_id,
@@ -482,6 +486,7 @@ def _make_rejection_result(
         diagnostics=tuple(diagnostics),
         limitations=tuple(limitations),
         created_at=_utc_now_iso(),
+        window_time_range=io_validation.window_time_range,
     )
 
 
@@ -1377,4 +1382,5 @@ def identify_first_order_model(
         diagnostics=tuple(diagnostics),
         limitations=tuple(limitations),
         created_at=_utc_now_iso(),
+        window_time_range=io_validation.window_time_range,
     )

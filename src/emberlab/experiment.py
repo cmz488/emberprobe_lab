@@ -27,6 +27,13 @@ from emberlab.io_validation import (
     LoopMode,
     validate_window_io,
 )
+from emberlab.model_validation import (
+    IdentifiableResult,
+    InitialOutputMode,
+    ModelValidationResult,
+    ValidationThresholds,
+    validate_holdout_model,
+)
 from emberlab.window import (
     ChannelSeries,
     DataStream,
@@ -417,6 +424,7 @@ class Run:
         self._io_validations_by_id: dict[str, IOValidationResult] = {}
         self._first_order_identifications: list[FirstOrderIdentificationResult] = []
         self._damping_estimations: list[DampingEstimationResult] = []
+        self._model_validations: list[ModelValidationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -473,6 +481,11 @@ class Run:
     def damping_estimations(self) -> tuple[DampingEstimationResult, ...]:
         """返回本次运行产出的自由衰减阻尼估计结果历史。"""
         return tuple(self._damping_estimations)
+
+    @property
+    def model_validations(self) -> tuple[ModelValidationResult, ...]:
+        """返回本次运行产出的独立留出模型验证结果历史。"""
+        return tuple(self._model_validations)
 
     @property
     def created_at(self) -> str:
@@ -721,6 +734,34 @@ class Run:
             max_input_variation=max_input_variation,
         )
         self._damping_estimations.append(result)
+        return result
+
+    def validate_model(
+        self,
+        identification: IdentifiableResult,
+        validation_io: IOValidationResult,
+        *,
+        thresholds: ValidationThresholds,
+        initial_output_mode: InitialOutputMode = "first_sample",
+        initial_output: float | None = None,
+    ) -> ModelValidationResult:
+        """基于本运行产出的留出 IOValidationResult 验证模型并记录完整溯源历史。"""
+        owned = self._io_validations_by_id.get(validation_io.validation_id)
+        if owned is None or owned is not validation_io:
+            raise ValueError(
+                f"I/O 校验结果 {validation_io.validation_id} 不属于当前运行 {self._run_id}"
+            )
+
+        result = validate_holdout_model(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            identification=identification,
+            validation_io=validation_io,
+            thresholds=thresholds,
+            initial_output_mode=initial_output_mode,
+            initial_output=initial_output,
+        )
+        self._model_validations.append(result)
         return result
 
 

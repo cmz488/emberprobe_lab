@@ -34,6 +34,8 @@ from emberlab.data import (
     load_recording,
     sample_mechanical_decay_recording_path,
     sample_recording_path,
+    sample_thermal_step_fit_recording_path,
+    sample_thermal_step_holdout_recording_path,
 )
 from emberlab.doctor import (
     BridgeProbe,
@@ -70,6 +72,18 @@ from emberlab.io_validation import (
     MissingInterval,
     ValidatedSignal,
 )
+from emberlab.model_validation import (
+    CheckOperator,
+    IdentifiableResult,
+    InitialOutputMode,
+    ModelKind,
+    ModelValidationResult,
+    OverlapReport,
+    OverlapScope,
+    ThresholdCheck,
+    ValidationMetrics,
+    ValidationThresholds,
+)
 from emberlab.project import InitResult, init_project
 from emberlab.window import ChannelSeries, DataStream, Window
 
@@ -87,6 +101,7 @@ __all__ = [
     "ChannelMap",
     "ChannelSeries",
     "ChannelStatistics",
+    "CheckOperator",
     "CheckResult",
     "ConfirmationStatus",
     "CoordinateKind",
@@ -105,13 +120,19 @@ __all__ = [
     "FitMetrics",
     "IOStatus",
     "IOValidationResult",
+    "IdentifiableResult",
     "InitResult",
+    "InitialOutputMode",
     "IntervalSensitivityEntry",
     "IntervalSensitivityReport",
     "IntervalSensitivityStatus",
     "LoopMode",
     "MissingInterval",
+    "ModelKind",
     "ModelStatus",
+    "ModelValidationResult",
+    "OverlapReport",
+    "OverlapScope",
     "PhysicalConstraints",
     "PhysicalDampingEstimate",
     "QualityFlag",
@@ -125,7 +146,10 @@ __all__ = [
     "SessionBoundary",
     "SignalRole",
     "Source",
+    "ThresholdCheck",
     "ValidatedSignal",
+    "ValidationMetrics",
+    "ValidationThresholds",
     "Window",
     "create_run",
     "diagnose",
@@ -135,4 +159,6 @@ __all__ = [
     "parse_channel_map",
     "sample_mechanical_decay_recording_path",
     "sample_recording_path",
+    "sample_thermal_step_fit_recording_path",
+    "sample_thermal_step_holdout_recording_path",
 ]
