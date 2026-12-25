@@ -243,6 +243,51 @@ def test_diagnose_reports_ambiguous_windows_and_allows_explicit_instance(tmp_pat
     assert selected_check.details["source"] == "instance"
 
 
+def test_diagnose_rejects_explicit_instance_for_other_workspace_with_zero_requests(
+    tmp_path: Path,
+) -> None:
+    """显式 EMBERPROBE_BRIDGE_INSTANCE 指向其他工作区时应拒绝探活且零请求。"""
+    workspace_a = tmp_path / "workspace_a"
+    workspace_b = tmp_path / "workspace_b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    emberlab.init_project(workspace_a)
+
+    registry_dir = tmp_path / "registry"
+    secret_token = "e" * 48
+    inst_b = "e" * 32
+
+    with _BridgeStubServer(
+        expected_token=secret_token,
+        response_payload={"ok": True, "result": {}},
+    ) as server_b:
+        _write_registry_entry(
+            registry_dir,
+            instance_id=inst_b,
+            workspace_folders=[workspace_b],
+            port=server_b.port,
+            token=secret_token,
+            host_app="VS Code",
+        )
+        probe = EmberProbeBridgeProbe(
+            env={
+                "EMBERPROBE_BRIDGE_REGISTRY": str(registry_dir),
+                "EMBERPROBE_BRIDGE_INSTANCE": inst_b,
+            }
+        )
+        report = emberlab.diagnose(workspace_a, bridge=probe)
+
+    assert server_b.received_requests == []
+    assert report.offline_ready is True
+    assert report.online_ready is False
+    bridge_check = {item.name: item for item in report.checks}["workspace_bridge"]
+    assert bridge_check.status == "warn"
+    assert bridge_check.details["code"] == "BRIDGE_WORKSPACE_MISMATCH"
+    assert bridge_check.details["instance"] == inst_b
+    assert bridge_check.remediation
+    assert secret_token not in json.dumps(report.to_dict(), ensure_ascii=False)
+
+
 def test_diagnose_handles_registry_workspace_mismatch_and_protocol_mismatch(tmp_path: Path) -> None:
     """注册表仅含其他工作区应报不可用；协议不兼容应报 BRIDGE_PROTOCOL_MISMATCH。"""
     workspace = tmp_path / "proj_a"

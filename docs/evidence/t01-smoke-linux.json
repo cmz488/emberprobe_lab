@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-25T16:01:29.385501+00:00",
+  "timestamp_utc": "2026-12-25T16:08:42.420206+00:00",
   "os": "Linux",
   "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
   "machine": "x86_64",
@@ -72,7 +72,7 @@
           "missing": [],
           "remediation": [],
           "details": {
-            "project_dir": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-4igs9gaj/emberlab"
+            "project_dir": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-lnybsdez/emberlab"
           }
         },
         {
@@ -88,7 +88,7 @@
           ],
           "details": {
             "code": "BRIDGE_UNAVAILABLE",
-            "searchedFrom": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-4igs9gaj",
+            "searchedFrom": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-lnybsdez",
             "registryEntries": 0
           }
         }

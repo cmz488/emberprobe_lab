@@ -334,7 +334,7 @@ def _locate_explicit_instance(
     workspace: Path,
     pid_alive: Callable[[object], bool],
 ) -> BridgeDescriptor | CheckResult:
-    """按显式指定的 EMBERPROBE_BRIDGE_INSTANCE 解析目标注册表实例。"""
+    """按显式指定的 EMBERPROBE_BRIDGE_INSTANCE 解析目标注册表实例并校验工作区归属。"""
     match = next((item for item in entries if item[1].get("instanceId") == instance_id), None)
     if match is None or not pid_alive(match[1].get("pid")):
         return _unavailable_result(
@@ -346,6 +346,38 @@ def _locate_explicit_instance(
             },
         )
     entry_path, data = match
+    length, matched_root = _longest_matched_folder(
+        data.get("workspaceFolders"),
+        _canonical_path(workspace),
+    )
+    if length < 0:
+        folders = data.get("workspaceFolders")
+        declared_folders = (
+            [folder for folder in folders if isinstance(folder, str)]
+            if isinstance(folders, list)
+            else []
+        )
+        return CheckResult(
+            name="workspace_bridge",
+            status="warn",
+            summary=(
+                f"指定的 EmberProbe 实例 {instance_id} 未打开当前工作区，"
+                "已拒绝跨工程探活。"
+            ),
+            missing=("matching-bridge-workspace",),
+            remediation=(
+                "将 EMBERPROBE_BRIDGE_INSTANCE 改为已打开当前工作区的实例，"
+                "或取消该环境变量以按工作区自动匹配。",
+                "如仅需离线复现实验，可不依赖在线 Bridge 继续使用。",
+            ),
+            details={
+                "code": "BRIDGE_WORKSPACE_MISMATCH",
+                "instance": instance_id,
+                "searchedFrom": str(workspace),
+                "primaryWorkspace": str(data.get("primaryWorkspace") or ""),
+                "workspaceFolders": declared_folders,
+            },
+        )
     if not _has_valid_endpoint(data):
         return _unavailable_result(
             "指定的 EmberProbe 窗口尚未开启 Agent Bridge 访问。",
@@ -357,7 +389,12 @@ def _locate_explicit_instance(
                 "reason": str(data.get("agentAccess") or "disabled"),
             },
         )
-    return _descriptor_from_registry_entry(entry_path, data, source="instance", matched_root="")
+    return _descriptor_from_registry_entry(
+        entry_path,
+        data,
+        source="instance",
+        matched_root=matched_root,
+    )
 
 
 def _locate_from_registry(
