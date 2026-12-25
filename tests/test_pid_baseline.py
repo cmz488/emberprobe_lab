@@ -601,6 +601,13 @@ def test_analytical_p_and_pi_baseline_matches_independent_reference_and_metrics(
     )
     assert pi_res.metrics.overshoot_percent is not None
     assert pi_res.metrics.overshoot_percent > 1.0
+    assert pi_res.metrics.overshoot_absolute > 0.0
+    assert pi_res.metrics.overshoot_percent_unit == "%"
+    assert pi_res.metrics.overshoot_absolute_unit == "degC"
+    pi_metrics_dict = pi_res.metrics.to_dict()
+    assert pi_metrics_dict["overshoot_percent_unit"] == "%"
+    assert pi_metrics_dict["overshoot_absolute_unit"] == "degC"
+    assert "overshoot_unit" not in pi_metrics_dict
     assert pi_res.metrics.overshoot_percent == pytest.approx(
         ref_metrics["overshoot_percent"], abs=1e-10
     )
@@ -1918,3 +1925,242 @@ def test_determinism_immutability_grid_alignment_and_builtin_thermal_pipeline() 
     assert ms_res.metrics.peak_applied_control == pytest.approx(
         s_res.metrics.peak_applied_control, abs=1e-6
     )
+
+
+def test_t06_gate_evidence_binding_and_valid_split_modes() -> None:
+    """回归：拦截 T06 模型/轨迹/动态/指标/阈值/质量篡改，放行合法同源分段与三初态模式。"""
+    val_run, _id, validated = _build_validated_first_order_model(tag="ev-bind")
+    assert isinstance(validated.model, emberlab.FirstOrderModel)
+    assert validated.metrics is not None
+    assert validated.dynamic_evidence is not None
+    assert validated.predicted_output is not None
+    assert validated.residuals is not None
+
+    ctrl = emberlab.PIDControllerDefinition(
+        kp=2.0,
+        ki=0.5,
+        kd=0.0,
+        sample_time=0.1,
+        time_unit="s",
+        input_unit="%",
+        output_unit="degC",
+    )
+    scenario = emberlab.PIDScenario(
+        setpoint_initial=25.0,
+        setpoint_target=40.0,
+        duration=2.0,
+        setpoint_unit="degC",
+        time_unit="s",
+    )
+    init_state = emberlab.PIDInitialState(initial_output=25.0)
+
+    # 1) 篡改模型、偏移、轨迹、指标、阈值、动态证据、threshold_checks 与 quality_flags 均阻断
+    m = validated.model
+    consistent_gain_x2 = replace(
+        m,
+        gain=m.gain * 2.0,
+        steady_state_offset=m.baseline_output - (m.gain * 2.0) * m.baseline_input,
+    )
+    extra_check = emberlab.ThresholdCheck(
+        name="extra_check",
+        observed=0.0,
+        threshold=1.0,
+        operator="<=",
+        unit="degC",
+        passed=True,
+        detail="extra",
+    )
+    tampered_cases: list[tuple[str, emberlab.ModelValidationResult, str]] = [
+        (
+            "model_gain_x2",
+            replace(validated, model=replace(m, gain=m.gain * 2.0)),
+            "model_evidence_mismatch",
+        ),
+        (
+            "model_gain_x2_consistent_offset",
+            replace(validated, model=consistent_gain_x2),
+            "model_evidence_mismatch",
+        ),
+        (
+            "model_tau_x2",
+            replace(validated, model=replace(m, time_constant=m.time_constant * 2.0)),
+            "model_evidence_mismatch",
+        ),
+        (
+            "model_baseline_in_plus1",
+            replace(validated, model=replace(m, baseline_input=m.baseline_input + 1.0)),
+            "model_steady_state_offset_inconsistent",
+        ),
+        (
+            "model_ss_offset_plus1",
+            replace(validated, model=replace(m, steady_state_offset=m.steady_state_offset + 1.0)),
+            "model_steady_state_offset_inconsistent",
+        ),
+        (
+            "model_initial_output_nan",
+            replace(validated, model=replace(m, initial_output=float("nan"))),
+            "invalid_plant_model_parameters",
+        ),
+        (
+            "metrics_rmse_x2",
+            replace(
+                validated,
+                metrics=replace(validated.metrics, rmse=validated.metrics.rmse * 2.0),
+            ),
+            "validation_metrics_inconsistent",
+        ),
+        (
+            "thresholds_rmse_tiny",
+            replace(validated, thresholds=replace(validated.thresholds, max_rmse=1e-12)),
+            "validation_checks_incomplete_or_inconsistent",
+        ),
+        (
+            "predicted_plus1",
+            replace(validated, predicted_output=validated.predicted_output + 1.0),
+            "model_evidence_mismatch",
+        ),
+        (
+            "residuals_plus1",
+            replace(validated, residuals=validated.residuals + 1.0),
+            "validation_evidence_inconsistent",
+        ),
+        (
+            "dynamic_evidence_none",
+            replace(validated, dynamic_evidence=None),
+            "missing_dynamic_evidence",
+        ),
+        (
+            "dynamic_evidence_bad_unit",
+            replace(
+                validated,
+                dynamic_evidence=replace(validated.dynamic_evidence, unit="K"),
+            ),
+            "dynamic_evidence_inconsistent",
+        ),
+        (
+            "dynamic_evidence_bad_std",
+            replace(
+                validated,
+                dynamic_evidence=replace(
+                    validated.dynamic_evidence,
+                    predicted_std=validated.dynamic_evidence.predicted_std * 2.0,
+                ),
+            ),
+            "dynamic_evidence_inconsistent",
+        ),
+        (
+            "threshold_checks_first_only",
+            replace(validated, threshold_checks=validated.threshold_checks[:1]),
+            "validation_checks_incomplete_or_inconsistent",
+        ),
+        (
+            "threshold_checks_duplicate",
+            replace(
+                validated,
+                threshold_checks=validated.threshold_checks + (validated.threshold_checks[0],),
+            ),
+            "validation_checks_incomplete_or_inconsistent",
+        ),
+        (
+            "threshold_checks_extra",
+            replace(
+                validated,
+                threshold_checks=validated.threshold_checks + (extra_check,),
+            ),
+            "validation_checks_incomplete_or_inconsistent",
+        ),
+        (
+            "quality_flags_invalid",
+            replace(validated, quality_flags=("invalid",)),
+            "validation_quality_flags_blocked",
+        ),
+    ]
+    for label, tampered, expected_reason in tampered_cases:
+        res = val_run.simulate_pid_baseline(
+            tampered, controller=ctrl, scenario=scenario, initial_state=init_state
+        )
+        assert res.status == "blocked", f"{label} 应被阻断，实际状态 {res.status}"
+        assert res.metrics is None
+        assert expected_reason in res.rejection_reasons, (
+            f"{label} 预期原因 {expected_reason}，实际 {res.rejection_reasons}"
+        )
+
+    # 2) 同 Run 非重叠分段（independent_runs=False）与三种 initial_output_mode 均正常通过不误拒
+    ts_all = [round(i * 0.1, 6) for i in range(361)]
+    u_all = [
+        10.0 if t < 1.0 else (50.0 if t < 12.5 else (15.0 if t < 25.0 else 45.0)) for t in ts_all
+    ]
+    y_all = _analytical_first_order_piecewise(
+        ts_all, u_all, y_init=20.0, u_base=10.0, y_base=20.0, gain=0.6, tau=1.5
+    )
+    split_src, split_cmap = _make_first_order_source(
+        ts_all, u_all, y_all, session_id="sess-split-ok", dataset_id="ds-split-ok"
+    )
+    split_run = emberlab.create_run(split_src, name="split-ok")
+    fit_io = split_run.validate_io(
+        split_run.freeze_window(start_time=0.0, end_time=12.0),
+        input_channel="u_ch",
+        output_channel="y_ch",
+        channel_map=split_cmap,
+        loop_mode="open_loop",
+    )
+    split_id = split_run.identify_first_order(fit_io)
+    val_io = split_run.validate_io(
+        split_run.freeze_window(start_time=24.0, end_time=36.0),
+        input_channel="u_ch",
+        output_channel="y_ch",
+        channel_map=split_cmap,
+        loop_mode="open_loop",
+    )
+    split_thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.5,
+        max_abs_bias=0.2,
+        max_abs_error=1.0,
+        min_r2=0.98,
+        min_dynamic_std=1.0,
+        unit="degC",
+        source="preregistered://split-modes-check",
+    )
+    for mode, explicit_y0 in (
+        ("first_sample", None),
+        ("model_steady_state", None),
+        ("explicit", float(val_io.output.physical_values[0])),
+    ):
+        mode_val = split_run.validate_model(
+            split_id,
+            val_io,
+            thresholds=split_thresholds,
+            initial_output_mode=mode,  # type: ignore[arg-type]
+            initial_output=explicit_y0,
+        )
+        assert mode_val.status == "validated"
+        assert mode_val.ready_for_tuning is True
+        assert mode_val.overlap.independent_runs is False
+
+        sim_res = split_run.simulate_pid_baseline(
+            mode_val,
+            controller=emberlab.PIDControllerDefinition(
+                kp=3.5,
+                ki=2.5,
+                kd=0.0,
+                sample_time=0.1,
+                time_unit="s",
+                input_unit="%",
+                output_unit="degC",
+            ),
+            scenario=emberlab.PIDScenario(
+                setpoint_initial=20.0,
+                setpoint_target=40.0,
+                duration=12.0,
+                setpoint_unit="degC",
+                time_unit="s",
+            ),
+            initial_state=emberlab.PIDInitialState(initial_output=20.0, control_bias=10.0),
+        )
+        assert sim_res.status == "completed", f"mode={mode} 不应误拒：{sim_res.rejection_reasons}"
+        assert sim_res.metrics is not None
+        assert sim_res.metrics.overshoot_absolute > 0.0
+        assert sim_res.metrics.overshoot_percent is not None
+        assert sim_res.metrics.overshoot_percent > 0.0
+        assert sim_res.metrics.overshoot_percent_unit == "%"
+        assert sim_res.metrics.overshoot_absolute_unit == "degC"

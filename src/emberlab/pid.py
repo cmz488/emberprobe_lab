@@ -20,9 +20,13 @@ from emberlab.identification import (
     ModelStatus,
 )
 from emberlab.model_validation import (
+    DynamicThresholdSource,
     IdentifiableResult,
     ModelKind,
     ModelValidationResult,
+    ThresholdCheck,
+    ValidationMetrics,
+    ValidationThresholds,
 )
 from emberlab.window import merge_quality_flags
 
@@ -32,6 +36,11 @@ MAX_SIMULATION_STEPS = 200_000
 SIMULATION_OVERFLOW_LIMIT = 1e150
 HALF_FLOAT64_MAX = 0.5 * sys.float_info.max
 GRID_REL_TOL = 1e-9
+EVIDENCE_REL_TOL = 1e-9
+BLOCKING_VALIDATION_QUALITY_FLAGS = frozenset(
+    {"invalid", "discontinuous", "insufficient", "stale"}
+)
+VALID_INITIAL_OUTPUT_MODES = frozenset({"first_sample", "model_steady_state", "explicit"})
 
 EvidenceLevel = Literal["control_simulation"]
 PIDForm = Literal["parallel"]
@@ -698,8 +707,9 @@ class PIDMetrics:
     """可独立复算的闭环五项核心评价指标表（超调、调节时间、稳态误差、IAE、控制量峰值）。"""
 
     overshoot_percent: float | None
+    overshoot_percent_unit: str
     overshoot_absolute: float
-    overshoot_unit: str
+    overshoot_absolute_unit: str
     overshoot_reference_amplitude: float
     settled: bool
     settling_time: float | None
@@ -732,8 +742,9 @@ class PIDMetrics:
         """转换为可 JSON 序列化的指标表字典。"""
         return {
             "overshoot_percent": self.overshoot_percent,
+            "overshoot_percent_unit": self.overshoot_percent_unit,
             "overshoot_absolute": self.overshoot_absolute,
-            "overshoot_unit": self.overshoot_unit,
+            "overshoot_absolute_unit": self.overshoot_absolute_unit,
             "overshoot_reference_amplitude": self.overshoot_reference_amplitude,
             "settled": self.settled,
             "settling_time": self.settling_time,
@@ -1079,8 +1090,9 @@ def evaluate_pid_response(
 
     return PIDMetrics(
         overshoot_percent=overshoot_pct,
+        overshoot_percent_unit="%",
         overshoot_absolute=overshoot_abs,
-        overshoot_unit="%",
+        overshoot_absolute_unit=out_unit,
         overshoot_reference_amplitude=step_amp,
         settled=settled,
         settling_time=settling_time,
@@ -1230,17 +1242,14 @@ def _check_t06_validation_gate(
         _append_unique(reasons, "validation_overlap_or_leakage")
         diagnostics.append("验证结果存在拟合/留出区间重叠或预处理泄漏标记，已阻断进入 PID 仿真。")
 
-    if (
-        source_obj.metrics is None
-        or not source_obj.threshold_checks
-        or not all(chk.passed for chk in source_obj.threshold_checks)
+    if not source_obj.quality_flags or any(
+        flag in BLOCKING_VALIDATION_QUALITY_FLAGS for flag in source_obj.quality_flags
     ):
-        _append_unique(reasons, "validation_checks_incomplete_or_failed")
-        diagnostics.append("验证结果缺少完整的预登记阈值通过记录，已阻断进入 PID 仿真。")
-
-    if source_obj.dynamic_evidence is not None and not source_obj.dynamic_evidence.passed:
-        _append_unique(reasons, "insufficient_validation_dynamics")
-        diagnostics.append("留出验证动态证据未达门槛，已阻断进入 PID 仿真。")
+        _append_unique(reasons, "validation_quality_flags_blocked")
+        diagnostics.append(
+            f"验证结果包含阻断性质量标记或缺少质量标记（quality_flags={source_obj.quality_flags}），"
+            "已阻断进入 PID 仿真。"
+        )
 
     model = source_obj.model if isinstance(source_obj.model, FirstOrderModel) else None
     if model is None:
@@ -1253,8 +1262,100 @@ def _check_t06_validation_gate(
         diagnostics.append("显式传入的模型参数与 T06 验证结果中固化的模型不一致，已拒绝仿真。")
         _append_unique(remediations, "请直接使用与 ModelValidationResult 绑定的同一验证模型。")
 
-    _check_plant_model_integrity(source_obj, model, reasons, diagnostics)
+    model_ok = _check_plant_model_integrity(source_obj, model, reasons, diagnostics)
+    if (
+        model_ok
+        and source_obj.is_complete_plant_model
+        and source_obj.model_kind == "first_order_io"
+    ):
+        _verify_validation_evidence(source_obj, model, reasons, diagnostics)
     return (model, reasons, diagnostics, remediations)
+
+
+def _close_scalar(actual: float, expected: float, abs_tol: float = 0.0) -> bool:
+    """按相对容差与可选绝对容差比较两有限标量，默认纯相对比较避免小量级篡改漏检。"""
+    if not (math.isfinite(actual) and math.isfinite(expected)):
+        return False
+    return math.isclose(
+        actual,
+        expected,
+        rel_tol=EVIDENCE_REL_TOL,
+        abs_tol=abs_tol,
+    )
+
+
+def _scaled_rms(values: np.ndarray) -> float:
+    """按最大绝对值预缩放计算均方根，覆盖直至 float64 上限且不溢出。"""
+    if values.size == 0:
+        return 0.0
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        abs_max = float(np.max(np.abs(values)))
+        if abs_max == 0.0:
+            return 0.0
+        if not math.isfinite(abs_max):
+            return float("nan")
+        scaled = values / abs_max
+        return abs_max * float(np.sqrt(np.mean(scaled**2)))
+
+
+def _safe_population_std(values: np.ndarray) -> float | None:
+    """按最大绝对值预缩放计算总体标准差，非有限值返回 None。"""
+    if values.size == 0:
+        return 0.0
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        abs_max = float(np.max(np.abs(values)))
+        if abs_max == 0.0:
+            return 0.0
+        if not math.isfinite(abs_max):
+            return None
+        scaled = values / abs_max
+        std_val = abs_max * _scaled_rms(scaled - float(np.mean(scaled)))
+    return std_val if math.isfinite(std_val) else None
+
+
+def _recompute_validation_metrics(
+    y_meas: np.ndarray,
+    y_pred: np.ndarray,
+    unit: str,
+    *,
+    exclude_first_sample: bool,
+) -> ValidationMetrics | None:
+    """按 T06 统一口径从轨迹独立重算留出误差指标，用于门禁一致性校验。"""
+    score_y_meas = y_meas[1:] if exclude_first_sample else y_meas
+    score_y_pred = y_pred[1:] if exclude_first_sample else y_pred
+    if score_y_meas.size == 0:
+        return None
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        residuals = score_y_meas - score_y_pred
+        if not np.all(np.isfinite(residuals)):
+            return None
+        max_abs = float(np.max(np.abs(residuals)))
+        rmse = _scaled_rms(residuals)
+        bias = 0.0 if max_abs == 0.0 else max_abs * float(np.mean(residuals / max_abs))
+        abs_bias = abs(bias)
+        y_std_pop = _safe_population_std(score_y_meas)
+        if y_std_pop is None:
+            return None
+        if y_std_pop <= 0.0:
+            r2: float | None = None
+        else:
+            ratio = rmse / y_std_pop
+            r2 = 1.0 - ratio * ratio
+            if not (math.isfinite(ratio) and math.isfinite(r2)):
+                return None
+
+    if not all(math.isfinite(v) for v in (rmse, bias, abs_bias, max_abs)):
+        return None
+    return ValidationMetrics(
+        rmse=rmse,
+        bias=bias,
+        abs_bias=abs_bias,
+        max_abs_error=max_abs,
+        r2=r2,
+        unit=unit,
+        sample_count=int(score_y_meas.size),
+        excluded_initial_sample=exclude_first_sample,
+    )
 
 
 def _check_plant_model_integrity(
@@ -1262,8 +1363,8 @@ def _check_plant_model_integrity(
     model: FirstOrderModel,
     reasons: list[str],
     diagnostics: list[str],
-) -> None:
-    """核验对象模型参数有限性、零增益拦截及与验证元数据单位一致性。"""
+) -> bool:
+    """核验对象模型全部字段有限性、稳态偏移恒等式、零增益及单位元数据一致性。"""
     units_consistent = (
         model.input_unit == validation.input_unit
         and model.output_unit == validation.output_unit
@@ -1282,15 +1383,351 @@ def _check_plant_model_integrity(
         and math.isfinite(model.baseline_input)
         and math.isfinite(model.baseline_output)
         and math.isfinite(model.steady_state_offset)
+        and math.isfinite(model.initial_output)
     )
     if not params_finite:
         _append_unique(reasons, "invalid_plant_model_parameters")
         diagnostics.append("对象模型参数包含非有限值或非正时间常数。")
-        return
+        return False
 
     if model.gain == 0.0:
         _append_unique(reasons, "zero_plant_gain")
         diagnostics.append("对象稳态增益为 0，控制输入无法影响输出，无法进行闭环 PID 仿真。")
+        return False
+
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        gain_u_base = model.gain * model.baseline_input
+        expected_offset = model.baseline_output - gain_u_base
+    scale = max(
+        abs(model.baseline_output),
+        abs(gain_u_base) if math.isfinite(gain_u_base) else 0.0,
+        abs(model.steady_state_offset),
+    )
+    if not math.isfinite(expected_offset) or not _close_scalar(
+        model.steady_state_offset, expected_offset, EVIDENCE_REL_TOL * scale
+    ):
+        _append_unique(reasons, "model_steady_state_offset_inconsistent")
+        diagnostics.append(
+            "FirstOrderModel 稳态偏移 steady_state_offset 与 "
+            "baseline_output - gain * baseline_input 不一致，模型疑似被篡改。"
+        )
+    return True
+
+
+def _verify_validation_arrays_and_prediction(
+    validation: ModelValidationResult,
+    model: FirstOrderModel,
+    reasons: list[str],
+    diagnostics: list[str],
+) -> tuple[np.ndarray, np.ndarray, bool] | None:
+    """用模型与留出轨迹重算前向预测及残差，确保模型参数与留出证据严格绑定。"""
+    ts = validation.timestamps
+    u_vals = validation.measured_input
+    y_vals = validation.measured_output
+    stored_pred = validation.predicted_output
+    stored_res = validation.residuals
+    if u_vals is None or stored_pred is None or stored_res is None:
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("验证结果缺少留出输入、预测曲线或残差轨迹，无法核验模型绑定。")
+        return None
+
+    arrs = (ts, u_vals, y_vals, stored_pred, stored_res)
+    if any(arr.ndim != 1 or arr.size < 2 or not np.all(np.isfinite(arr)) for arr in arrs):
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("验证轨迹维度异常、长度不足或包含非有限值。")
+        return None
+    n = int(ts.size)
+    if any(arr.size != n for arr in arrs) or validation.validation_sample_count != n:
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("验证轨迹长度不一致或与 validation_sample_count 不符。")
+        return None
+    if np.any(np.diff(ts) <= 0.0):
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("验证时间轴非严格单调递增。")
+        return None
+
+    in_snap = validation.validation_input_snapshot
+    out_snap = validation.validation_output_snapshot
+    if (
+        in_snap is None
+        or in_snap.unit != model.input_unit
+        or out_snap.unit != model.output_unit
+        or in_snap.physical_values.shape != u_vals.shape
+        or out_snap.physical_values.shape != y_vals.shape
+        or not np.allclose(in_snap.physical_values, u_vals, rtol=EVIDENCE_REL_TOL, atol=0.0)
+        or not np.allclose(out_snap.physical_values, y_vals, rtol=EVIDENCE_REL_TOL, atol=0.0)
+    ):
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("留出输入/输出快照与轨迹数组或单位不一致。")
+        return None
+
+    mode = validation.initial_output_mode
+    resolved_y0 = validation.resolved_initial_output
+    if (
+        mode not in VALID_INITIAL_OUTPUT_MODES
+        or resolved_y0 is None
+        or not math.isfinite(resolved_y0)
+    ):
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("验证结果缺少有效的 initial_output_mode 或 resolved_initial_output。")
+        return None
+
+    if mode == "first_sample":
+        if not _close_scalar(resolved_y0, float(y_vals[0])):
+            _append_unique(reasons, "model_evidence_mismatch")
+            diagnostics.append("first_sample 模式下 resolved_initial_output 与留出首样本不符。")
+            return None
+    elif mode == "model_steady_state":
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            exp_y0 = model.baseline_output + model.gain * (float(u_vals[0]) - model.baseline_input)
+        y0_scale = max(abs(model.baseline_output), abs(exp_y0) if math.isfinite(exp_y0) else 0.0)
+        if not math.isfinite(exp_y0) or not _close_scalar(
+            resolved_y0, exp_y0, EVIDENCE_REL_TOL * y0_scale
+        ):
+            _append_unique(reasons, "model_evidence_mismatch")
+            diagnostics.append(
+                "model_steady_state 模式下 resolved_initial_output 与模型稳态初值不符。"
+            )
+            return None
+
+    try:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            recomp_pred = model.predict(ts, u_vals, initial_output=resolved_y0)
+    except ValueError:
+        _append_unique(reasons, "model_evidence_mismatch")
+        diagnostics.append("使用当前模型重算留出预测失败。")
+        return None
+
+    if not np.all(np.isfinite(recomp_pred)):
+        _append_unique(reasons, "model_evidence_mismatch")
+        diagnostics.append("使用当前模型重算留出预测出现非有限值。")
+        return None
+
+    pred_scale = max(
+        float(np.max(np.abs(recomp_pred))),
+        float(np.max(np.abs(stored_pred))),
+    )
+    if not np.allclose(
+        stored_pred,
+        recomp_pred,
+        rtol=EVIDENCE_REL_TOL,
+        atol=EVIDENCE_REL_TOL * pred_scale,
+    ):
+        _append_unique(reasons, "model_evidence_mismatch")
+        diagnostics.append("模型前向重算轨迹与 ModelValidationResult.predicted_output 不一致。")
+
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        recomp_res = y_vals - recomp_pred
+    res_scale = max(
+        float(np.max(np.abs(recomp_res))) if np.all(np.isfinite(recomp_res)) else 0.0,
+        float(np.max(np.abs(stored_res))),
+    )
+    if not np.all(np.isfinite(recomp_res)) or not np.allclose(
+        stored_res,
+        recomp_res,
+        rtol=EVIDENCE_REL_TOL,
+        atol=EVIDENCE_REL_TOL * res_scale,
+    ):
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append("存储的留出残差与 y_meas - y_pred 重算结果不一致。")
+
+    return (y_vals, recomp_pred, mode == "first_sample")
+
+
+def _verify_dynamic_evidence(
+    validation: ModelValidationResult,
+    y_vals: np.ndarray,
+    recomp_pred: np.ndarray,
+    exclude_first: bool,
+    reasons: list[str],
+    diagnostics: list[str],
+) -> None:
+    """要求 validated 结果携带非空且与重算总体标准差及预登记阈值一致的 dynamic_evidence。"""
+    dyn = validation.dynamic_evidence
+    if dyn is None:
+        _append_unique(reasons, "missing_dynamic_evidence")
+        diagnostics.append("验证结果缺少 dynamic_evidence，无法确认留出区间具备有效动态证据。")
+        return
+
+    thresholds = validation.thresholds
+    score_y_meas = y_vals[1:] if exclude_first else y_vals
+    score_y_pred = recomp_pred[1:] if exclude_first else recomp_pred
+    pred_std = _safe_population_std(score_y_pred)
+    meas_std = _safe_population_std(score_y_meas)
+    if pred_std is None or meas_std is None:
+        _append_unique(reasons, "dynamic_evidence_inconsistent")
+        diagnostics.append("重算留出动态总体标准差出现非有限值。")
+        return
+
+    if thresholds.min_dynamic_std is not None:
+        exp_floor = thresholds.min_dynamic_std
+        exp_source: DynamicThresholdSource = "explicit_min_dynamic_std"
+    else:
+        exp_floor = thresholds.max_rmse
+        exp_source = "default_max_rmse"
+
+    recomp_passed = pred_std > exp_floor and meas_std > exp_floor
+    consistent = (
+        dyn.unit == thresholds.unit
+        and dyn.unit == validation.output_unit
+        and dyn.threshold_source == exp_source
+        and _close_scalar(dyn.threshold, exp_floor)
+        and _close_scalar(dyn.predicted_std, pred_std)
+        and _close_scalar(dyn.measured_std, meas_std)
+        and dyn.passed == recomp_passed
+    )
+    if not consistent:
+        _append_unique(reasons, "dynamic_evidence_inconsistent")
+        diagnostics.append("dynamic_evidence 的单位、阈值来源、标准差或判定结果与留出重算不一致。")
+    if not dyn.passed or not recomp_passed:
+        _append_unique(reasons, "insufficient_validation_dynamics")
+        diagnostics.append("留出验证动态证据未达门槛，已阻断进入 PID 仿真。")
+
+
+def _expected_threshold_specs(
+    metrics: ValidationMetrics,
+    thresholds: ValidationThresholds,
+) -> dict[str, tuple[str, float, float | None, str | None, bool]]:
+    """按预登记阈值构造完整必需检查项规格映射。"""
+    specs: dict[str, tuple[str, float, float | None, str | None, bool]] = {
+        "rmse": (
+            "<=",
+            thresholds.max_rmse,
+            metrics.rmse,
+            thresholds.unit,
+            metrics.rmse <= thresholds.max_rmse,
+        ),
+        "abs_bias": (
+            "<=",
+            thresholds.max_abs_bias,
+            metrics.abs_bias,
+            thresholds.unit,
+            metrics.abs_bias <= thresholds.max_abs_bias,
+        ),
+    }
+    if thresholds.max_abs_error is not None:
+        specs["max_abs_error"] = (
+            "<=",
+            thresholds.max_abs_error,
+            metrics.max_abs_error,
+            thresholds.unit,
+            metrics.max_abs_error <= thresholds.max_abs_error,
+        )
+    if thresholds.min_r2 is not None:
+        specs["r2"] = (
+            ">=",
+            thresholds.min_r2,
+            metrics.r2,
+            None,
+            metrics.r2 is not None and metrics.r2 >= thresholds.min_r2,
+        )
+    return specs
+
+
+def _check_matches_spec(
+    chk: ThresholdCheck,
+    spec: tuple[str, float, float | None, str | None, bool],
+) -> bool:
+    """核对单项 ThresholdCheck 的操作符、单位、阈值、观测值与通过标记。"""
+    exp_op, exp_thr, exp_obs, exp_unit, exp_passed = spec
+    if chk.operator != exp_op or chk.unit != exp_unit or chk.passed is not exp_passed:
+        return False
+    if not _close_scalar(chk.threshold, exp_thr):
+        return False
+    if exp_obs is None:
+        return chk.observed is None
+    if chk.observed is None:
+        return False
+    return _close_scalar(chk.observed, exp_obs)
+
+
+def _verify_metrics_and_threshold_checks(
+    validation: ModelValidationResult,
+    y_vals: np.ndarray,
+    recomp_pred: np.ndarray,
+    exclude_first: bool,
+    reasons: list[str],
+    diagnostics: list[str],
+) -> None:
+    """从留出轨迹独立重算 ValidationMetrics 与完整必需 ThresholdCheck 集合并逐项核对。"""
+    thresholds = validation.thresholds
+    if thresholds.unit != validation.output_unit:
+        _append_unique(reasons, "validation_evidence_inconsistent")
+        diagnostics.append(
+            f"预登记阈值单位 ({thresholds.unit}) 与验证输出单位 ({validation.output_unit}) 不一致。"
+        )
+        return
+
+    recomp_metrics = _recompute_validation_metrics(
+        y_vals,
+        recomp_pred,
+        thresholds.unit,
+        exclude_first_sample=exclude_first,
+    )
+    stored_metrics = validation.metrics
+    if stored_metrics is None or recomp_metrics is None:
+        _append_unique(reasons, "validation_metrics_inconsistent")
+        diagnostics.append("验证结果缺少可核对的留出误差指标或重算溢出。")
+        return
+
+    r2_ok = (stored_metrics.r2 is None and recomp_metrics.r2 is None) or (
+        stored_metrics.r2 is not None
+        and recomp_metrics.r2 is not None
+        and _close_scalar(stored_metrics.r2, recomp_metrics.r2)
+    )
+    metrics_ok = (
+        stored_metrics.unit == thresholds.unit
+        and stored_metrics.sample_count == recomp_metrics.sample_count
+        and stored_metrics.sample_count >= thresholds.min_sample_count
+        and stored_metrics.excluded_initial_sample == recomp_metrics.excluded_initial_sample
+        and _close_scalar(stored_metrics.rmse, recomp_metrics.rmse)
+        and _close_scalar(stored_metrics.bias, recomp_metrics.bias)
+        and _close_scalar(stored_metrics.abs_bias, recomp_metrics.abs_bias)
+        and _close_scalar(stored_metrics.max_abs_error, recomp_metrics.max_abs_error)
+        and r2_ok
+    )
+    if not metrics_ok:
+        _append_unique(reasons, "validation_metrics_inconsistent")
+        diagnostics.append("存储的 ValidationMetrics 与留出轨迹重算指标或阈值单位不一致。")
+
+    expected_specs = _expected_threshold_specs(recomp_metrics, thresholds)
+    seen: set[str] = set()
+    checks_ok = True
+    for chk in validation.threshold_checks:
+        if chk.name in seen or chk.name not in expected_specs:
+            checks_ok = False
+            break
+        seen.add(chk.name)
+        if not _check_matches_spec(chk, expected_specs[chk.name]) or not chk.passed:
+            checks_ok = False
+            break
+    if seen != set(expected_specs.keys()):
+        checks_ok = False
+    if not all(spec[4] for spec in expected_specs.values()):
+        checks_ok = False
+
+    if not checks_ok:
+        _append_unique(reasons, "validation_checks_incomplete_or_inconsistent")
+        diagnostics.append(
+            "threshold_checks 存在缺项、重复、多余项，或与重算指标及预登记阈值判定不一致。"
+        )
+
+
+def _verify_validation_evidence(
+    validation: ModelValidationResult,
+    model: FirstOrderModel,
+    reasons: list[str],
+    diagnostics: list[str],
+) -> None:
+    """端到端重算核验 T06 验证轨迹、动态证据、误差指标与完整阈值检查表。"""
+    verified = _verify_validation_arrays_and_prediction(validation, model, reasons, diagnostics)
+    if verified is None:
+        return
+    y_vals, recomp_pred, exclude_first = verified
+    _verify_dynamic_evidence(validation, y_vals, recomp_pred, exclude_first, reasons, diagnostics)
+    _verify_metrics_and_threshold_checks(
+        validation, y_vals, recomp_pred, exclude_first, reasons, diagnostics
+    )
 
 
 def _check_units_and_direction(
