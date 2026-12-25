@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "dataset_id": "sample-thermal-recording-v1",
+  "session": {
+    "session_id": "rec-thermal-001",
+    "source_id": "recording://samples/recorded_temperature_run",
+    "source_kind": "recording",
+    "version": "1",
+    "clock_source": "device_monotonic",
+    "time_unit": "s",
+    "firmware": "stm32f4-thermal-demo@0.1.0",
+    "status": "closed",
+    "boundaries": []
+  },
+  "channels": [
+    {
+      "channel_id": "temperature",
+      "name": "加热块温度",
+      "variable": "sensor.temperature_c",
+      "value_type": "float64",
+      "unit": "degC",
+      "quantity": "temperature",
+      "observed_since": 0.0,
+      "expected_interval": 0.1
+    },
+    {
+      "channel_id": "voltage",
+      "name": "供电母线电压",
+      "variable": "power.vbus_v",
+      "value_type": "float64",
+      "unit": "V",
+      "quantity": "voltage",
+      "observed_since": 0.0,
+      "expected_interval": 0.1
+    }
+  ],
+  "batches": [
+    {
+      "batch_seq": 1,
+      "session_id": "rec-thermal-001",
+      "received_at": 0.21,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.0,
+          "value": 20.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.01
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.0,
+          "value": 3.3,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.01
+        },
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.1,
+          "value": 22.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.11
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.1,
+          "value": 3.28,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.11
+        },
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.2,
+          "value": 24.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.21
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.2,
+          "value": null,
+          "valid": false,
+          "missing": true,
+          "host_received_at": 0.21
+        }
+      ]
+    },
+    {
+      "batch_seq": 2,
+      "session_id": "rec-thermal-001",
+      "received_at": 0.51,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.3,
+          "value": 26.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.31
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.3,
+          "value": -1.0,
+          "valid": false,
+          "missing": false,
+          "host_received_at": 0.31
+        },
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.4,
+          "value": 28.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.41
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.4,
+          "value": 3.32,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.41
+        },
+        {
+          "channel_id": "temperature",
+          "timestamp": 0.5,
+          "value": 30.0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.51
+        },
+        {
+          "channel_id": "voltage",
+          "timestamp": 0.5,
+          "value": 3.3,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.51
+        }
+      ]
+    }
+  ]
+}
