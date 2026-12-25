@@ -718,6 +718,18 @@ def _zoh_jacobian(
     return jac
 
 
+def _is_better_opt(candidate: object, current: object | None) -> bool:
+    """比较两组多初值收敛解：代价在浮点误差内持平时优先选取梯度最优性更小者。"""
+    if current is None:
+        return True
+    cand_cost = float(candidate.cost)  # type: ignore[attr-defined]
+    curr_cost = float(current.cost)  # type: ignore[attr-defined]
+    cost_tol = 1e-12 * max(1.0, cand_cost, curr_cost)
+    if abs(cand_cost - curr_cost) <= cost_tol:
+        return float(candidate.optimality) < float(current.optimality)  # type: ignore[attr-defined]
+    return cand_cost < curr_cost
+
+
 def _solve_nlls(
     ts: np.ndarray,
     u_vals: np.ndarray,
@@ -771,9 +783,7 @@ def _solve_nlls(
             xtol=1e-13,
             gtol=1e-13,
         )
-        if not opt.success:
-            continue
-        if best_opt is None or opt.cost < best_opt.cost:
+        if opt.success and _is_better_opt(opt, best_opt):
             best_opt = opt
     return (best_opt, tau_min, tau_max)
 
