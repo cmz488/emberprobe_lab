@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "contract_id": "emberprobe-bridge-stream-contract-v1",
+  "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+  "interface_status": "proposed",
+  "description": "拟议独立订阅握手（同时包含图表可见通道与隐藏通道）、常规增量续读、历史查询与独立释放样例",
+  "subscribe": {
+    "interface_status": "proposed",
+    "request": {
+      "method": "lab.subscribe",
+      "params": {
+        "consumer_id": "emberlab-proj-motor-01",
+        "channels": [
+          "motor.speed_rpm",
+          "motor.phase_current_a",
+          "sensor.unobserved_temp"
+        ],
+        "start_position": "latest",
+        "independent_of_chart_ui": true
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "interface_status": "proposed",
+        "subscription_id": "sub-lab-0001",
+        "consumer_id": "emberlab-proj-motor-01",
+        "history_revision": 0,
+        "initial_cursor": "cur:sess-live-001:rev0:seq9",
+        "independent_of_chart_ui": true,
+        "session": {
+          "session_id": "sess-live-001",
+          "source_id": "emberprobe://workspace/motor-bench",
+          "source_kind": "bridge_live",
+          "version": "1",
+          "clock_source": "host_monotonic_aligned",
+          "time_source_role": "host_received",
+          "time_unit": "ms",
+          "status": "active",
+          "firmware": "stm32f4-motor-bench@48c61bce-dev",
+          "boundaries": []
+        },
+        "channels": [
+          {
+            "channel_id": "motor_speed",
+            "name": "电机转速",
+            "variable": "motor.speed_rpm",
+            "value_type": "float32",
+            "unit": null,
+            "quantity": null,
+            "observed_since": 1735171200000.0,
+            "expected_interval": 5.0,
+            "chart_visible": true,
+            "available": true
+          },
+          {
+            "channel_id": "motor_current",
+            "name": "电机相电流",
+            "variable": "motor.phase_current_a",
+            "value_type": "float32",
+            "unit": null,
+            "quantity": null,
+            "observed_since": 1735171200000.0,
+            "expected_interval": 5.0,
+            "chart_visible": false,
+            "available": true
+          }
+        ],
+        "rejected_channels": [
+          {
+            "variable": "sensor.unobserved_temp",
+            "code": "VARIABLE_NOT_FOUND",
+            "reason": "当前 ELF 中未解析到该变量"
+          }
+        ]
+      }
+    }
+  },
+  "pull": {
+    "interface_status": "proposed",
+    "request": {
+      "method": "lab.pull",
+      "params": {
+        "subscription_id": "sub-lab-0001",
+        "cursor": "cur:sess-live-001:rev0:seq9",
+        "max_batches": 8,
+        "max_samples": 1024,
+        "timeout_ms": 1500
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "interface_status": "proposed",
+        "session_id": "sess-live-001",
+        "subscription_id": "sub-lab-0001",
+        "history_revision": 0,
+        "cursor": "cur:sess-live-001:rev0:seq9",
+        "next_cursor": "cur:sess-live-001:rev0:seq10",
+        "poll_status": "batches",
+        "timed_out": false,
+        "has_more": false,
+        "clock_source": "host_monotonic_aligned",
+        "time_source_role": "host_received",
+        "time_unit": "ms",
+        "atomic_sync_guaranteed": false,
+        "missing_sample_count": null,
+        "batches": [
+          {
+            "batch_seq": 10,
+            "session_id": "sess-live-001",
+            "subscription_id": "sub-lab-0001",
+            "cursor": "cur:sess-live-001:rev0:seq10",
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "host_received",
+            "time_unit": "ms",
+            "received_at": 1735171200010.5,
+            "discontinuous": false,
+            "boundary_reason": null,
+            "atomic_sync_guaranteed": false,
+            "samples": [
+              {
+                "channel_id": "motor_speed",
+                "timestamp": 1735171200005.0,
+                "value": 1200.5,
+                "valid": true,
+                "missing": false,
+                "probe_read_at": 1735171200004.8,
+                "host_received_at": 1735171200005.0
+              },
+              {
+                "channel_id": "motor_current",
+                "timestamp": 1735171200005.0,
+                "value": 1.42,
+                "valid": true,
+                "missing": false,
+                "probe_read_at": 1735171200004.9,
+                "host_received_at": 1735171200005.0
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "history_query": {
+    "interface_status": "proposed",
+    "request": {
+      "method": "lab.history.query",
+      "params": {
+        "subscription_id": "sub-lab-0001",
+        "channels": [
+          "motor_speed",
+          "motor_current"
+        ],
+        "start_time": 1735171200000.0,
+        "end_time": 1735171200010.0,
+        "max_batches": 4
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "interface_status": "proposed",
+        "session_id": "sess-live-001",
+        "subscription_id": "sub-lab-0001",
+        "history_revision": 0,
+        "clock_source": "host_monotonic_aligned",
+        "time_source_role": "host_received",
+        "time_unit": "ms",
+        "earliest_available_time": 1735171200000.0,
+        "latest_available_time": 1735171200005.0,
+        "truncated": false,
+        "batches": []
+      }
+    }
+  },
+  "unsubscribe": {
+    "interface_status": "proposed",
+    "request": {
+      "method": "lab.unsubscribe",
+      "params": {
+        "subscription_id": "sub-lab-0001",
+        "consumer_id": "emberlab-proj-motor-01"
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "interface_status": "proposed",
+        "subscription_id": "sub-lab-0001",
+        "released": true,
+        "other_consumers_affected": false,
+        "sampling_stopped": false
+      }
+    }
+  }
+}

@@ -156,7 +156,7 @@ class Channel:
 
 @dataclass(frozen=True)
 class Sample:
-    """单条通道采样记录，保留原始值类型并区分设备采样时间与宿主接收时间。"""
+    """单条通道采样记录，保留原始值类型并区分设备采样、探针读取与宿主接收时间。"""
 
     channel_id: str
     timestamp: float
@@ -164,6 +164,7 @@ class Sample:
     valid: bool = True
     missing: bool = False
     host_received_at: float | None = None
+    probe_read_at: float | None = None
 
     def __post_init__(self) -> None:
         """校验时间戳、原始值类型及有效性组合约束。"""
@@ -173,6 +174,11 @@ class Sample:
             None
             if self.host_received_at is None
             else _validate_finite_number(self.host_received_at, "宿主接收时间")
+        )
+        probe_ts = (
+            None
+            if self.probe_read_at is None
+            else _validate_finite_number(self.probe_read_at, "探针读取时间")
         )
         if not isinstance(self.valid, bool) or not isinstance(self.missing, bool):
             raise ValueError("样本 valid 与 missing 必须为布尔值")
@@ -184,11 +190,12 @@ class Sample:
         object.__setattr__(self, "timestamp", ts)
         object.__setattr__(self, "value", val)
         object.__setattr__(self, "host_received_at", host_ts)
+        object.__setattr__(self, "probe_read_at", probe_ts)
 
 
 @dataclass(frozen=True)
 class Batch:
-    """一次交付的样本集合，保留序号、会话归属与断点标记。"""
+    """一次交付的样本集合，保留序号、会话与订阅归属、游标、时钟来源及断点标记。"""
 
     batch_seq: int
     session_id: str
@@ -196,14 +203,25 @@ class Batch:
     received_at: float | None = None
     discontinuous: bool = False
     boundary_reason: str | None = None
+    subscription_id: str | None = None
+    cursor: str | None = None
+    clock_source: str | None = None
+    time_unit: str | None = None
 
     def __post_init__(self) -> None:
-        """校验批次序号与接收时间，并冻结样本元组。"""
+        """校验批次序号、接收时间与可选契约元数据，并冻结样本元组。"""
         if isinstance(self.batch_seq, bool) or not isinstance(self.batch_seq, int):
             raise ValueError(f"批次序号必须为整数：{self.batch_seq}")
         if self.received_at is not None:
             recv = _validate_finite_number(self.received_at, "批次接收时间")
             object.__setattr__(self, "received_at", recv)
+        for field_name in ("subscription_id", "cursor", "clock_source", "time_unit"):
+            raw = getattr(self, field_name)
+            if raw is None:
+                continue
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"批次字段 {field_name} 必须为非空字符串或 None")
+            object.__setattr__(self, field_name, raw.strip())
         object.__setattr__(self, "samples", tuple(self.samples))
 
 
@@ -213,9 +231,12 @@ def batch_payload_signature(batch: Batch) -> str:
     header = json.dumps(
         [
             batch.session_id,
+            batch.subscription_id,
             batch.batch_seq,
             batch.discontinuous,
             batch.boundary_reason,
+            batch.clock_source,
+            batch.time_unit,
             len(batch.samples),
         ],
         ensure_ascii=False,
@@ -232,6 +253,7 @@ def batch_payload_signature(batch: Batch) -> str:
                 repr(sample.value),
                 sample.valid,
                 sample.missing,
+                None if sample.probe_read_at is None else repr(sample.probe_read_at),
             ],
             ensure_ascii=False,
             separators=(",", ":"),
@@ -488,6 +510,7 @@ def _parse_sample(raw: object, ctx: str, channels: Mapping[str, Channel]) -> Sam
         valid=_require_bool(raw, "valid", ctx),
         missing=_require_bool(raw, "missing", ctx),
         host_received_at=_optional_float(raw, "host_received_at", ctx),
+        probe_read_at=_optional_float(raw, "probe_read_at", ctx),
     )
 
 
@@ -500,7 +523,7 @@ def _parse_batches(
     if not isinstance(raw, list):
         raise ValueError("录制数据缺少数组字段：batches")
     batches: list[Batch] = []
-    seen_sigs: dict[int, str] = {}
+    seen_sigs: dict[tuple[str | None, int], str] = {}
     for idx, entry in enumerate(raw):
         ctx = f"batches[{idx}]"
         if not isinstance(entry, dict):
@@ -524,11 +547,16 @@ def _parse_batches(
             received_at=_optional_float(entry, "received_at", ctx),
             discontinuous=_require_bool(entry, "discontinuous", ctx, default=False),
             boundary_reason=_optional_str(entry, "boundary_reason", ctx),
+            subscription_id=_optional_str(entry, "subscription_id", ctx),
+            cursor=_optional_str(entry, "cursor", ctx),
+            clock_source=_optional_str(entry, "clock_source", ctx),
+            time_unit=_optional_str(entry, "time_unit", ctx),
         )
+        dedup_key = (batch.subscription_id, batch.batch_seq)
         sig = batch_payload_signature(batch)
-        if batch.batch_seq in seen_sigs and seen_sigs[batch.batch_seq] != sig:
+        if dedup_key in seen_sigs and seen_sigs[dedup_key] != sig:
             raise ValueError(f"{ctx} 的重复批次序号 {batch.batch_seq} 与先前内容冲突")
-        seen_sigs[batch.batch_seq] = sig
+        seen_sigs[dedup_key] = sig
         batches.append(batch)
     return tuple(batches)
 

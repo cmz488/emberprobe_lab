@@ -1,0 +1,433 @@
+{
+  "schema_version": 1,
+  "contract_id": "emberprobe-bridge-stream-contract-v1",
+  "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+  "interface_status": "mixed",
+  "description": "区分长轮询超时、传输超时、游标过期、历史清空、会话变更、容量超限与旧版缺失实时能力（含基线 48c61bce 实测形状）的共享样例",
+  "cases": [
+    {
+      "case_id": "long_poll_timeout",
+      "interface_status": "proposed",
+      "description": "长轮询超时无新样本：响应成功但返回空批、游标不变、不得伪造缺失样本数",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "max_batches": 8,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "next_cursor": "cur:sess-rt-01:rev0:seq12",
+          "poll_status": "timeout",
+          "timed_out": true,
+          "waited_ms": 1500,
+          "has_more": false,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": []
+        }
+      },
+      "expected": {
+        "ok": true,
+        "outcome_kind": "timeout",
+        "error_code": null,
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": true,
+        "requires_resubscribe": false,
+        "requires_user_reconfirm": false,
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "transport_timeout",
+      "interface_status": "baseline_48c61bce",
+      "description": "客户端传输超时（对应上游 agent/client.js 的 BRIDGE_TIMEOUT）：缺少服务端回执，游标保持原值且不伪造缺失数",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "max_batches": 8,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "BRIDGE_TIMEOUT",
+          "category": "extension",
+          "stage": "request",
+          "message": "Agent Bridge request timed out",
+          "retryable": false,
+          "details": {
+            "method": "lab.pull",
+            "timeoutMs": 2000,
+            "elapsedMs": 2005,
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "cursor": "cur:sess-rt-01:rev0:seq12",
+            "clock_source": "device_monotonic",
+            "time_source_role": "device_sampling",
+            "time_unit": "s",
+            "missing_sample_count": null
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "timeout",
+        "error_code": "BRIDGE_TIMEOUT",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": true,
+        "requires_resubscribe": false,
+        "requires_user_reconfirm": false,
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "cursor_expired",
+      "interface_status": "proposed",
+      "description": "请求游标已超出环形缓冲或归档保留范围，必须与超时及历史清空明确区分，缺失数未知时保持 null",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "max_batches": 8,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "CURSOR_EXPIRED",
+          "category": "sampling_stream",
+          "stage": "pull",
+          "message": "Requested cursor is older than the retained stream window",
+          "retryable": false,
+          "details": {
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "history_revision": 0,
+            "requested_cursor": "cur:sess-rt-01:rev0:seq12",
+            "earliest_available_cursor": "cur:sess-rt-01:rev0:seq48",
+            "latest_available_cursor": "cur:sess-rt-01:rev0:seq64",
+            "clock_source": "device_monotonic",
+            "time_source_role": "device_sampling",
+            "time_unit": "s",
+            "missing_sample_count": null,
+            "reason": "ring_buffer_evicted"
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "cursor_expired",
+        "error_code": "CURSOR_EXPIRED",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": false,
+        "requires_resubscribe": true,
+        "requires_user_reconfirm": false,
+        "boundary_kind": "cursor_expired",
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "history_cleared",
+      "interface_status": "proposed",
+      "description": "上游历史被清空（对应 chart.history.clear / historyRevision 递增），原游标作废并产生 history_cleared 边界",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "max_batches": 8,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "HISTORY_CLEARED",
+          "category": "sampling_stream",
+          "stage": "pull",
+          "message": "Sampling history was cleared and previous cursors are no longer valid",
+          "retryable": false,
+          "details": {
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "requested_cursor": "cur:sess-rt-01:rev0:seq12",
+            "previous_history_revision": 0,
+            "current_history_revision": 1,
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "host_received",
+            "time_unit": "ms",
+            "cleared_at_host_ms": 1735171260000.0,
+            "missing_sample_count": null
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "history_cleared",
+        "error_code": "HISTORY_CLEARED",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": false,
+        "requires_resubscribe": true,
+        "requires_user_reconfirm": true,
+        "boundary_kind": "history_cleared",
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "session_changed",
+      "interface_status": "proposed",
+      "description": "设备断连重连或固件变更导致会话切换，禁止静默拼接新旧数据",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq12",
+          "max_batches": 8,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "SESSION_CHANGED",
+          "category": "sampling_stream",
+          "stage": "pull",
+          "message": "Active sampling session changed; confirm before resuming on the new session",
+          "retryable": false,
+          "details": {
+            "session_id": "sess-rt-01",
+            "current_session_id": "sess-rt-02",
+            "subscription_id": "sub-rt-001",
+            "requested_cursor": "cur:sess-rt-01:rev0:seq12",
+            "clock_source": "device_monotonic",
+            "time_source_role": "device_sampling",
+            "time_unit": "s",
+            "reason": "target_reconnected_or_elf_changed",
+            "missing_sample_count": null
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "session_changed",
+        "error_code": "SESSION_CHANGED",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": false,
+        "requires_resubscribe": true,
+        "requires_user_reconfirm": true,
+        "boundary_kind": "session_changed",
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "capacity_exceeded",
+      "interface_status": "proposed",
+      "description": "订阅数或通道数超过上游消费者容量上限，显式报错且不破坏既有采样",
+      "request": {
+        "method": "lab.subscribe",
+        "params": {
+          "consumer_id": "emberlab-proj-overflow",
+          "channels": [
+            "ch_01",
+            "ch_02"
+          ]
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "SUBSCRIPTION_CAPACITY_EXCEEDED",
+          "category": "resource_conflict",
+          "stage": "subscribe",
+          "message": "Active Lab subscription capacity limit reached",
+          "retryable": true,
+          "details": {
+            "session_id": "sess-rt-01",
+            "consumer_id": "emberlab-proj-overflow",
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "host_received",
+            "time_unit": "ms",
+            "max_subscriptions": 4,
+            "active_subscriptions": 4
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "capacity_exceeded",
+        "error_code": "SUBSCRIPTION_CAPACITY_EXCEEDED",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": false,
+        "requires_resubscribe": false,
+        "requires_user_reconfirm": false,
+        "can_masquerade_via_csv": false
+      }
+    },
+    {
+      "case_id": "legacy_capabilities_48c61bce",
+      "interface_status": "baseline_48c61bce",
+      "description": "基线 48c61bce 的真实 capabilities 返回：存在 variables.exportCsv 与 variables.sample，但缺失拟议实时订阅方法，禁止伪装实时订阅",
+      "request": {
+        "method": "capabilities",
+        "params": {}
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "protocol": 2,
+          "minClientProtocol": 1,
+          "instanceId": "48c61bce000000000000000000000001",
+          "methods": [
+            "config.get",
+            "watch.add",
+            "watch.list",
+            "watch.remove",
+            "chart.panels.list",
+            "chart.history.status",
+            "chart.history.clear",
+            "variables.list",
+            "variables.exportCsv",
+            "variables.read",
+            "variables.sample",
+            "sampling.status",
+            "sampling.configure",
+            "sampling.start",
+            "sampling.stop"
+          ]
+        }
+      },
+      "expected": {
+        "realtime_supported": false,
+        "outcome_kind": "capability_missing",
+        "missing_realtime_methods": [
+          "lab.subscribe",
+          "lab.pull",
+          "lab.history.query",
+          "lab.unsubscribe"
+        ],
+        "legacy_snapshot_methods": [
+          "variables.exportCsv",
+          "variables.sample"
+        ],
+        "can_masquerade_via_csv": false,
+        "offline_recording_allowed": true
+      }
+    },
+    {
+      "case_id": "legacy_method_not_found_48c61bce",
+      "interface_status": "baseline_48c61bce",
+      "description": "向基线 48c61bce 调用拟议方法 lab.subscribe 时返回 METHOD_NOT_FOUND，必须归类为 capability_missing 且禁止静默回退 CSV 轮询",
+      "request": {
+        "method": "lab.subscribe",
+        "params": {
+          "consumer_id": "emberlab-proj-01",
+          "channels": [
+            "motor.speed_rpm"
+          ]
+        }
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "METHOD_NOT_FOUND",
+          "message": "Unsupported Agent Bridge method: lab.subscribe"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "capability_missing",
+        "error_code": "METHOD_NOT_FOUND",
+        "cursor_unchanged": true,
+        "missing_sample_count": null,
+        "retry_same_cursor_safe": false,
+        "requires_resubscribe": false,
+        "requires_user_reconfirm": false,
+        "can_masquerade_via_csv": false,
+        "offline_recording_allowed": true
+      }
+    },
+    {
+      "case_id": "legacy_partial_realtime_methods",
+      "interface_status": "proposed",
+      "description": "仅暴露部分拟议方法（缺少 lab.pull）时仍视为缺失实时能力，不得宣称实时订阅可用",
+      "request": {
+        "method": "capabilities",
+        "params": {}
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "protocol": 2,
+          "minClientProtocol": 1,
+          "instanceId": "48c61bce000000000000000000000002",
+          "methods": [
+            "config.get",
+            "variables.exportCsv",
+            "lab.subscribe",
+            "lab.unsubscribe"
+          ]
+        }
+      },
+      "expected": {
+        "realtime_supported": false,
+        "outcome_kind": "capability_missing",
+        "missing_realtime_methods": [
+          "lab.pull",
+          "lab.history.query"
+        ],
+        "legacy_snapshot_methods": [
+          "variables.exportCsv"
+        ],
+        "can_masquerade_via_csv": false,
+        "offline_recording_allowed": true
+      }
+    },
+    {
+      "case_id": "legacy_capabilities_method_missing",
+      "interface_status": "baseline_48c61bce",
+      "description": "更旧版 Bridge 连 capabilities 本身也返回 METHOD_NOT_FOUND 时，仍明确报告缺失实时能力并禁止伪装",
+      "request": {
+        "method": "capabilities",
+        "params": {}
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "METHOD_NOT_FOUND",
+          "message": "Unsupported Agent Bridge method: capabilities"
+        }
+      },
+      "expected": {
+        "realtime_supported": false,
+        "outcome_kind": "capability_missing",
+        "error_code": "METHOD_NOT_FOUND",
+        "can_masquerade_via_csv": false,
+        "offline_recording_allowed": true
+      }
+    }
+  ]
+}
