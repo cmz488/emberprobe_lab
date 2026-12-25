@@ -13,6 +13,7 @@ import numpy as np
 
 from emberlab.channels import ChannelMap
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary, Source
+from emberlab.identification import FirstOrderIdentificationResult, identify_first_order_model
 from emberlab.io_validation import (
     AlignmentMethod,
     AnchorRole,
@@ -407,6 +408,8 @@ class Run:
         self._windows_by_id: dict[str, Window] = {}
         self._results: list[AnalysisResult] = []
         self._io_validations: list[IOValidationResult] = []
+        self._io_validations_by_id: dict[str, IOValidationResult] = {}
+        self._first_order_identifications: list[FirstOrderIdentificationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -453,6 +456,11 @@ class Run:
     def io_validations(self) -> tuple[IOValidationResult, ...]:
         """返回本次运行产出的 I/O 校验与对齐结果历史。"""
         return tuple(self._io_validations)
+
+    @property
+    def first_order_identifications(self) -> tuple[FirstOrderIdentificationResult, ...]:
+        """返回本次运行产出的一阶系统辨识结果历史。"""
+        return tuple(self._first_order_identifications)
 
     @property
     def created_at(self) -> str:
@@ -642,6 +650,35 @@ class Run:
             operating_condition=operating_condition,
         )
         self._io_validations.append(result)
+        self._io_validations_by_id[result.validation_id] = result
+        return result
+
+    def identify_first_order(
+        self,
+        io_validation: IOValidationResult,
+        *,
+        baseline_input: float | None = None,
+        baseline_output: float | None = None,
+        min_input_variation: float | None = None,
+        fit_initial_state: bool = False,
+    ) -> FirstOrderIdentificationResult:
+        """基于本运行产出的 IOValidationResult 辨识一阶模型并记录完整溯源历史。"""
+        owned = self._io_validations_by_id.get(io_validation.validation_id)
+        if owned is None or owned is not io_validation:
+            raise ValueError(
+                f"I/O 校验结果 {io_validation.validation_id} 不属于当前运行 {self._run_id}"
+            )
+
+        result = identify_first_order_model(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            io_validation=io_validation,
+            baseline_input=baseline_input,
+            baseline_output=baseline_output,
+            min_input_variation=min_input_variation,
+            fit_initial_state=fit_initial_state,
+        )
+        self._first_order_identifications.append(result)
         return result
 
 
