@@ -23,7 +23,6 @@ from emberlab.damping import (
 )
 from emberlab.data import QualityFlag, Session
 from emberlab.identification import (
-    DEFAULT_MIN_RELATIVE_VARIATION,
     FirstOrderIdentificationResult,
     FirstOrderModel,
     FirstOrderUncertainty,
@@ -68,6 +67,7 @@ OverlapScope = Literal[
     "duplicate_samples",
 ]
 CheckOperator = Literal["<=", ">="]
+DynamicThresholdSource = Literal["explicit_min_dynamic_std", "default_max_rmse"]
 IdentifiableResult = FirstOrderIdentificationResult | DampingEstimationResult
 
 
@@ -261,6 +261,29 @@ class ThresholdCheck:
 
 
 @dataclass(frozen=True)
+class DynamicEvidence:
+    """记录计分区间内的预测与实测动态标准差、实际动态门槛及判定结果，供复核。"""
+
+    predicted_std: float
+    measured_std: float
+    threshold: float
+    threshold_source: DynamicThresholdSource
+    unit: str
+    passed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的动态证据字典。"""
+        return {
+            "predicted_std": self.predicted_std,
+            "measured_std": self.measured_std,
+            "threshold": self.threshold,
+            "threshold_source": self.threshold_source,
+            "unit": self.unit,
+            "passed": self.passed,
+        }
+
+
+@dataclass(frozen=True)
 class ValidationMetrics:
     """独立留出区间上的误差指标与单位。"""
 
@@ -400,6 +423,7 @@ class ModelValidationResult:
     limitations: tuple[str, ...]
     remediation_suggestions: tuple[str, ...]
     created_at: str
+    dynamic_evidence: DynamicEvidence | None = None
 
     def __post_init__(self) -> None:
         """规整所有序列字段为不可变元组。"""
@@ -461,6 +485,9 @@ class ModelValidationResult:
             "rejection_reasons": list(self.rejection_reasons),
             "threshold_checks": [item.to_dict() for item in self.threshold_checks],
             "metrics": self.metrics.to_dict() if self.metrics is not None else None,
+            "dynamic_evidence": (
+                self.dynamic_evidence.to_dict() if self.dynamic_evidence is not None else None
+            ),
             "model": self.model.to_dict() if self.model is not None else None,
             "parameter_uncertainty": (
                 self.parameter_uncertainty.to_dict()
@@ -714,26 +741,31 @@ def _sample_pair_matches(
     return math.isclose(u_a, u_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=u_abs_tol)
 
 
-def _is_dynamic_step(y0: float, y1: float, signal_scale: float = 0.0) -> bool:
-    """按信号自身量级（无绝对 1.0 下限）判断相邻输出是否存在有效动态变化。"""
+def _is_dynamic_step(y0: float, y1: float, variation_scale: float) -> bool:
+    """按去直流偏置后的变化量级（兼顾 float64 ULP）判断相邻输出是否存在有效动态变化。"""
     if not (math.isfinite(y0) and math.isfinite(y1)):
         return False
-    scale = max(abs(y0), abs(y1), signal_scale)
-    if scale == 0.0:
+    if not math.isfinite(variation_scale) or variation_scale <= 0.0:
         return False
     half_dy = abs(0.5 * y1 - 0.5 * y0)
-    return half_dy > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * scale
+    ulp_floor = 4.0 * math.ulp(max(abs(y0), abs(y1)))
+    step_floor = max(1e-9 * variation_scale, ulp_floor)
+    return half_dy > step_floor
 
 
 def _dynamic_anchor_key(
     y0: float,
     y1: float,
-    signal_scale: float,
+    variation_scale: float,
 ) -> tuple[str, str] | None:
-    """为动态变化相邻样本构造量级无关、独立于时间原点的哈希键；平缓平台返回 None。"""
-    if not _is_dynamic_step(y0, y1, signal_scale):
+    """为动态变化相邻样本构造抗高直流偏置、独立于时间原点的哈希键；平缓平台返回 None。"""
+    if not _is_dynamic_step(y0, y1, variation_scale):
         return None
-    return (f"{y0:.5e}", f"{y1:.5e}")
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        dy = y1 - y0
+    if not math.isfinite(dy):
+        return None
+    return (f"{y0:.10e}", f"{dy:.4e}")
 
 
 def _dts_match(ts_a0: float, ts_a1: float, ts_b0: float, ts_b1: float) -> bool:
@@ -844,9 +876,9 @@ def _block_is_dynamic_duplicate(
     v_lo: int,
     v_hi: int,
     *,
-    y_scale: float,
+    variation_scale: float,
 ) -> bool:
-    """按单位缩放无关口径判定连续一致片段是否达到最小长度且含足够动态变化。"""
+    """按去直流偏置变化量级判定连续一致片段是否达到最小长度且含足够动态变化。"""
     block_len = v_hi - v_lo + 1
     if block_len < MIN_DUPLICATE_CONTIGUOUS_RUN:
         return False
@@ -854,25 +886,24 @@ def _block_is_dynamic_duplicate(
     dynamic_steps = sum(
         1
         for idx in range(int(seg.size) - 1)
-        if _is_dynamic_step(float(seg[idx]), float(seg[idx + 1]), y_scale)
+        if _is_dynamic_step(float(seg[idx]), float(seg[idx + 1]), variation_scale)
     )
     if dynamic_steps < MIN_DUPLICATE_DYNAMIC_STEPS:
         return False
-    seg_scale = max(float(np.max(np.abs(seg))), y_scale)
-    if seg_scale == 0.0:
-        return False
-    return _safe_half_span(seg) > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * seg_scale
+    seg_abs_max = float(np.max(np.abs(seg)))
+    span_floor = max(1e-9 * variation_scale, 4.0 * math.ulp(seg_abs_max))
+    return _safe_half_span(seg) > span_floor
 
 
 def _build_dynamic_anchor_index(
     fit_y: np.ndarray,
     *,
-    y_scale: float,
+    variation_scale: float,
 ) -> dict[tuple[str, str], list[int]]:
     """仅为存在动态变化的相邻拟合点建索引，长平缓平台索引为空，每桶上限防退化。"""
     index: dict[tuple[str, str], list[int]] = {}
     for idx in range(int(fit_y.size) - 1):
-        key = _dynamic_anchor_key(float(fit_y[idx]), float(fit_y[idx + 1]), y_scale)
+        key = _dynamic_anchor_key(float(fit_y[idx]), float(fit_y[idx + 1]), variation_scale)
         if key is None:
             continue
         bucket = index.setdefault(key, [])
@@ -894,6 +925,7 @@ def _scan_anchor_candidates(
     *,
     y_scale: float,
     u_scale: float,
+    variation_scale: float,
 ) -> tuple[float, float] | None:
     """沿未扫描过的对角线核验动态锚点候选，命中连续动态复制时返回留出区间。"""
     for fit_idx in candidates:
@@ -916,7 +948,7 @@ def _scan_anchor_candidates(
             continue
         v_lo, v_hi = span
         checked_diagonals[diag] = max(checked_diagonals.get(diag, -1), v_hi)
-        if _block_is_dynamic_duplicate(val_y, v_lo, v_hi, y_scale=y_scale):
+        if _block_is_dynamic_duplicate(val_y, v_lo, v_hi, variation_scale=variation_scale):
             return (float(val_ts[v_lo]), float(val_ts[v_hi]))
     return None
 
@@ -929,20 +961,24 @@ def _detect_shifted_dynamic_duplicates(
     val_y: np.ndarray,
     val_u: np.ndarray | None,
 ) -> tuple[float, float] | None:
-    """线性时间检测同时间戳或任意时间原点平移后的连续动态重复片段（长平台为 O(N)）。"""
+    """线性时间检测同时间戳或任意时间原点平移后的连续动态重复片段（抗高直流偏置，长平台 O(N)）。"""
     if fit_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN or val_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN:
         return None
-    y_scale = _finite_abs_max((fit_y, val_y))
-    u_scale = _finite_abs_max((fit_u, val_u))
-    if y_scale == 0.0:
+    fit_finite = fit_y[np.isfinite(fit_y)]
+    val_finite = val_y[np.isfinite(val_y)]
+    variation_scale = max(_safe_half_span(fit_finite), _safe_half_span(val_finite))
+    if not math.isfinite(variation_scale) or variation_scale <= 0.0:
         return None
-    anchor_index = _build_dynamic_anchor_index(fit_y, y_scale=y_scale)
+    u_scale = _finite_abs_max((fit_u, val_u))
+    anchor_index = _build_dynamic_anchor_index(fit_y, variation_scale=variation_scale)
     if not anchor_index:
         return None
 
     checked_diagonals: dict[int, int] = {}
     for val_idx in range(int(val_y.size) - 1):
-        key = _dynamic_anchor_key(float(val_y[val_idx]), float(val_y[val_idx + 1]), y_scale)
+        key = _dynamic_anchor_key(
+            float(val_y[val_idx]), float(val_y[val_idx + 1]), variation_scale
+        )
         if key is None:
             continue
         candidates = anchor_index.get(key)
@@ -958,8 +994,9 @@ def _detect_shifted_dynamic_duplicates(
             candidates,
             val_idx,
             checked_diagonals,
-            y_scale=y_scale,
+            y_scale=variation_scale,
             u_scale=u_scale,
+            variation_scale=variation_scale,
         )
         if hit is not None:
             return hit
@@ -1518,31 +1555,37 @@ def _safe_population_std(values: np.ndarray) -> float | None:
     return std_val if math.isfinite(std_val) else None
 
 
-def _has_falsifiable_validation_dynamics(
+def _evaluate_validation_dynamics(
     y_vals: np.ndarray,
     y_pred: np.ndarray,
     thresholds: ValidationThresholds,
     *,
     exclude_first_sample: bool,
-) -> tuple[bool, bool, float]:
-    """核查计分区间内预测与实测标准差是否均高于动态门槛，返回 (达标, 数值有效, 有效门槛)。
+) -> DynamicEvidence | None:
+    """核算计分区间内的预测与实测动态标准差并构造结构化动态证据，溢出返回 None。
 
-    若未显式预登记 min_dynamic_std，则保守采用 max_rmse 作为动态标准差下限，确保通过验证的
-    动态信号幅值高于允许误差预算。
+    若未显式预登记 min_dynamic_std，则保守采用 max_rmse 作为动态标准差下限。
     """
     score_y_meas = y_vals[1:] if exclude_first_sample else y_vals
     score_y_pred = y_pred[1:] if exclude_first_sample else y_pred
     pred_std = _safe_population_std(score_y_pred)
     meas_std = _safe_population_std(score_y_meas)
-    dyn_floor = (
-        thresholds.min_dynamic_std
-        if thresholds.min_dynamic_std is not None
-        else thresholds.max_rmse
-    )
     if pred_std is None or meas_std is None:
-        return (False, False, dyn_floor)
-    has_dynamics = pred_std > dyn_floor and meas_std > dyn_floor
-    return (has_dynamics, True, dyn_floor)
+        return None
+    if thresholds.min_dynamic_std is not None:
+        dyn_floor = thresholds.min_dynamic_std
+        source: DynamicThresholdSource = "explicit_min_dynamic_std"
+    else:
+        dyn_floor = thresholds.max_rmse
+        source = "default_max_rmse"
+    return DynamicEvidence(
+        predicted_std=pred_std,
+        measured_std=meas_std,
+        threshold=dyn_floor,
+        threshold_source=source,
+        unit=thresholds.unit,
+        passed=(pred_std > dyn_floor and meas_std > dyn_floor),
+    )
 
 
 def _resolve_initial_output(
@@ -1700,6 +1743,7 @@ def _make_rejected_result(
     diagnostics: Sequence[str],
     remediations: Sequence[str],
     extra_flags: Sequence[QualityFlag],
+    dynamic_evidence: DynamicEvidence | None = None,
 ) -> ModelValidationResult:
     """构造未通过前置核查或不可辨识时的拒绝验证结果，保留独立只读溯源与补测建议。"""
     ts = _immutable_float_array(validation_io.timestamps)
@@ -1805,6 +1849,7 @@ def _make_rejected_result(
         limitations=tuple(limitations),
         remediation_suggestions=tuple(remediations),
         created_at=_utc_now_iso(),
+        dynamic_evidence=dynamic_evidence,
     )
 
 
@@ -1871,6 +1916,7 @@ def _build_evaluated_result(
     residuals: np.ndarray,
     metrics: ValidationMetrics,
     checks: tuple[ThresholdCheck, ...],
+    dynamic_evidence: DynamicEvidence,
 ) -> ModelValidationResult:
     """核算留出阈值判定、四态状态与整定门禁，返回深度只读 ModelValidationResult。"""
     failed_checks = [chk for chk in checks if not chk.passed]
@@ -1992,6 +2038,7 @@ def _build_evaluated_result(
         limitations=tuple(limitations),
         remediation_suggestions=tuple(remediations),
         created_at=_utc_now_iso(),
+        dynamic_evidence=dynamic_evidence,
     )
 
 
@@ -2133,13 +2180,13 @@ def validate_holdout_model(
 
     checks = _evaluate_thresholds(metrics, thresholds)
     all_passed = all(chk.passed for chk in checks)
-    has_dynamics, dyn_valid, dyn_floor = _has_falsifiable_validation_dynamics(
+    dynamic_evidence = _evaluate_validation_dynamics(
         y_vals,
         y_pred,
         thresholds,
         exclude_first_sample=exclude_first,
     )
-    if not dyn_valid:
+    if dynamic_evidence is None:
         return _make_rejected_result(
             run_id=run_id,
             experiment_name=experiment_name,
@@ -2155,7 +2202,7 @@ def validate_holdout_model(
             extra_flags=("invalid",),
         )
 
-    if all_passed and not has_dynamics:
+    if all_passed and not dynamic_evidence.passed:
         return _make_rejected_result(
             run_id=run_id,
             experiment_name=experiment_name,
@@ -2167,11 +2214,13 @@ def validate_holdout_model(
             initial_output_mode=effective_mode,
             reasons=("insufficient_validation_dynamics",),
             diagnostics=(
-                f"留出区间内模型预测动态标准差或实测输出标准差未超过动态门槛 "
-                f"{dyn_floor:.6g} {thresholds.unit}，无法有效区分动态模型与常值基线，已拒绝验证。"
+                f"留出计分区间预测标准差 {dynamic_evidence.predicted_std:.6g} {thresholds.unit}、"
+                f"实测标准差 {dynamic_evidence.measured_std:.6g} {thresholds.unit} 未同时超过"
+                f"动态门槛 {dynamic_evidence.threshold:.6g} {thresholds.unit}，已拒绝验证。"
             ),
             remediations=("在留出区间施加足以产生显著动态响应的阶跃/多阶跃激励，或选取真实初态瞬变记录。",),
             extra_flags=("insufficient",),
+            dynamic_evidence=dynamic_evidence,
         )
 
     return _build_evaluated_result(
@@ -2190,4 +2239,5 @@ def validate_holdout_model(
         residuals=residuals,
         metrics=metrics,
         checks=checks,
+        dynamic_evidence=dynamic_evidence,
     )

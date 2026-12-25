@@ -2690,3 +2690,133 @@ def test_r12_small_unit_scale_replay_rejected_and_independent_small_scale_allowe
         assert res_indep.status == "validated"
         assert res_indep.ready_for_tuning is True
         assert res_indep.overlap.overlap_detected is False
+
+
+def test_r13_high_dc_offset_partial_slices_rejected_and_min_dynamic_std_controls() -> None:
+    """R13（四轮 P1）：高直流偏置下部分切片重放须拦截，并验证显式 min_dynamic_std 门槛对照。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts_fit]
+    y_base_curve = _analytical_first_order_piecewise(
+        ts_fit, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+
+    dc_offset = 100_000.0
+    y_pressure = [dc_offset + (v - 25.0) * 0.04 for v in y_base_curve]
+
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_pressure,
+        session_id="sess-r13-fit",
+        dataset_id="dataset-r13-fit",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    fit_run = emberlab.create_run(fit_src, name="r13-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    assert identified.identifiable is True
+
+    strict_th = emberlab.ValidationThresholds(
+        max_rmse=0.01,
+        max_abs_bias=0.01,
+        unit="Pa",
+        source="preregistered://r13-pressure/v1",
+    )
+
+    # 1) 全量 121、前 120 及中段切片 [5:105]、[10:90]、[20:80] 换名重放 -> 全部须拒绝
+    for label, sl in (
+        ("full121", slice(0, 121)),
+        ("prefix120", slice(0, 120)),
+        ("slice_5_105", slice(5, 105)),
+        ("slice_10_90", slice(10, 90)),
+        ("slice_20_80", slice(20, 80)),
+    ):
+        rep_src, rep_cmap = _make_thermal_source(
+            ts_fit[sl],
+            u_fit[sl],
+            y_pressure[sl],
+            session_id=f"sess-r13-{label}",
+            dataset_id=f"dataset-r13-{label}",
+            output_scale=1.0,
+            output_offset=0.0,
+            output_unit="Pa",
+            dt=None,
+        )
+        rep_run = emberlab.create_run(rep_src, name=f"r13-{label}")
+        rep_io = rep_run.validate_io(
+            rep_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=rep_cmap,
+            loop_mode="open_loop",
+        )
+        res = rep_run.validate_model(identified, rep_io, thresholds=strict_th)
+        assert res.status == "unvalidated", f"{label} 应被拒绝"
+        assert res.ready_for_tuning is False
+        assert "duplicate_sample_data" in res.rejection_reasons
+
+    # 2) 高直流偏置下的真正独立记录 + 显式 min_dynamic_std 三档对照（None / 0.05 / 1.0）
+    u_indep = [20.0 if t < 1.0 else 50.0 for t in ts_fit]
+    y_indep = _analytical_first_order_piecewise(
+        ts_fit,
+        u_indep,
+        y_init=dc_offset + 0.32,
+        u_base=10.0,
+        y_base=dc_offset,
+        gain=0.032,
+        tau=2.0,
+    )
+    indep_src, indep_cmap = _make_thermal_source(
+        ts_fit,
+        u_indep,
+        y_indep,
+        session_id="sess-r13-indep",
+        dataset_id="dataset-r13-indep",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    indep_run = emberlab.create_run(indep_src, name="r13-indep")
+    indep_io = indep_run.validate_io(
+        indep_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=indep_cmap,
+        loop_mode="open_loop",
+    )
+
+    for dyn_floor, expected_status, expected_ready in (
+        (None, "unvalidated", False),
+        (0.05, "validated", True),
+        (1.0, "unvalidated", False),
+    ):
+        th = emberlab.ValidationThresholds(
+            max_rmse=0.5,
+            max_abs_bias=0.5,
+            unit="Pa",
+            source="preregistered://r13-dyn-floor/v1",
+            min_dynamic_std=dyn_floor,
+        )
+        res_dyn = indep_run.validate_model(identified, indep_io, thresholds=th)
+        assert res_dyn.status == expected_status
+        assert res_dyn.ready_for_tuning is expected_ready
+        assert res_dyn.overlap.overlap_detected is False
+        assert res_dyn.dynamic_evidence is not None
+        assert res_dyn.dynamic_evidence.unit == "Pa"
+        assert res_dyn.dynamic_evidence.passed is expected_ready
+        expected_src = "default_max_rmse" if dyn_floor is None else "explicit_min_dynamic_std"
+        assert res_dyn.dynamic_evidence.threshold_source == expected_src
+        assert res_dyn.dynamic_evidence.threshold == pytest.approx(
+            0.5 if dyn_floor is None else dyn_floor
+        )
+        assert res_dyn.to_dict()["dynamic_evidence"]["passed"] is expected_ready

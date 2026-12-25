@@ -74,6 +74,8 @@ from emberlab.io_validation import (
 )
 from emberlab.model_validation import (
     CheckOperator,
+    DynamicEvidence,
+    DynamicThresholdSource,
     IdentifiableResult,
     InitialOutputMode,
     ModelKind,
@@ -112,6 +114,8 @@ __all__ = [
     "DataStream",
     "DeclarationSource",
     "DiagnosticReport",
+    "DynamicEvidence",
+    "DynamicThresholdSource",
     "Experiment",
     "FirstOrderConfig",
     "FirstOrderIdentificationResult",
