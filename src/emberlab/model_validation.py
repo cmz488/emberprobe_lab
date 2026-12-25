@@ -42,10 +42,10 @@ MODEL_VALIDATION_ALGORITHM_VERSION = "0.1.0"
 DEFAULT_MIN_VALIDATION_SAMPLES = 4
 OVERLAP_TIME_EPS = 1e-12
 DUPLICATE_VALUE_REL_TOL = 1e-12
-DUPLICATE_VALUE_ABS_TOL = 1e-12
 MIN_DUPLICATE_CONTIGUOUS_RUN = 4
 MIN_DUPLICATE_DYNAMIC_STEPS = 2
 MAX_ANCHORS_PER_KEY = 32
+MAX_DT_ULP_FRACTION = 0.01
 HALF_FLOAT64_MAX = 0.5 * sys.float_info.max
 VALID_INITIAL_OUTPUT_MODES = frozenset({"first_sample", "model_steady_state", "explicit"})
 FAILED_CHECK_BLOCK_REASON: dict[str, str] = {
@@ -175,6 +175,7 @@ class ValidationThresholds:
     max_abs_error: float | None = None
     min_r2: float | None = None
     min_sample_count: int = DEFAULT_MIN_VALIDATION_SAMPLES
+    min_dynamic_std: float | None = None
 
     def __post_init__(self) -> None:
         """校验阈值数值范围、单位与来源字符串非空。"""
@@ -206,12 +207,19 @@ class ValidationThresholds:
         if self.min_sample_count < 2:
             raise ValueError(f"min_sample_count 至少为 2：{self.min_sample_count}")
 
+        min_dyn_std: float | None = None
+        if self.min_dynamic_std is not None:
+            min_dyn_std = _validate_finite_float(self.min_dynamic_std, "min_dynamic_std")
+            if min_dyn_std <= 0.0:
+                raise ValueError(f"min_dynamic_std 必须为正数：{min_dyn_std}")
+
         object.__setattr__(self, "max_rmse", max_rmse)
         object.__setattr__(self, "max_abs_bias", max_abs_bias)
         object.__setattr__(self, "unit", self.unit.strip())
         object.__setattr__(self, "source", self.source.strip())
         object.__setattr__(self, "max_abs_error", max_abs_err)
         object.__setattr__(self, "min_r2", min_r2)
+        object.__setattr__(self, "min_dynamic_std", min_dyn_std)
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的预登记阈值字典。"""
@@ -223,6 +231,7 @@ class ValidationThresholds:
             "max_abs_error": self.max_abs_error,
             "min_r2": self.min_r2,
             "min_sample_count": self.min_sample_count,
+            "min_dynamic_std": self.min_dynamic_std,
         }
 
 
@@ -669,52 +678,80 @@ def _check_same_stream_preprocessing(
     return changed
 
 
+def _finite_abs_max(arrays: Sequence[np.ndarray | None]) -> float:
+    """汇总多个数组中的有限最大绝对值，用于保持单位缩放无关的比较与动态判定。"""
+    best = 0.0
+    for arr in arrays:
+        if arr is None or arr.size == 0:
+            continue
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            continue
+        best = max(best, float(np.max(np.abs(finite))))
+    return best
+
+
 def _sample_pair_matches(
     y_a: float,
     y_b: float,
     u_a: float | None,
     u_b: float | None,
+    *,
+    y_scale: float,
+    u_scale: float,
 ) -> bool:
-    """判断两条对齐样本的物理输出及可选输入是否在浮点精度内完全重合。"""
+    """按单位缩放无关的相对容差判断两条样本的物理输出及可选输入是否重合。"""
     if not (math.isfinite(y_a) and math.isfinite(y_b)):
         return False
-    if not math.isclose(
-        y_a, y_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=DUPLICATE_VALUE_ABS_TOL
-    ):
+    y_abs_tol = DUPLICATE_VALUE_REL_TOL * y_scale
+    if not math.isclose(y_a, y_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=y_abs_tol):
         return False
     if u_a is None or u_b is None:
         return True
     if not (math.isfinite(u_a) and math.isfinite(u_b)):
         return False
-    return math.isclose(
-        u_a, u_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=DUPLICATE_VALUE_ABS_TOL
-    )
+    u_abs_tol = DUPLICATE_VALUE_REL_TOL * u_scale
+    return math.isclose(u_a, u_b, rel_tol=DUPLICATE_VALUE_REL_TOL, abs_tol=u_abs_tol)
 
 
-def _is_dynamic_step(y0: float, y1: float) -> bool:
-    """按防溢出半差值判断相邻两输出样本之间是否存在有效动态变化。"""
+def _is_dynamic_step(y0: float, y1: float, signal_scale: float = 0.0) -> bool:
+    """按信号自身量级（无绝对 1.0 下限）判断相邻输出是否存在有效动态变化。"""
     if not (math.isfinite(y0) and math.isfinite(y1)):
         return False
+    scale = max(abs(y0), abs(y1), signal_scale)
+    if scale == 0.0:
+        return False
     half_dy = abs(0.5 * y1 - 0.5 * y0)
-    scale = max(1.0, abs(y0), abs(y1))
     return half_dy > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * scale
 
 
-def _dynamic_anchor_key(y0: float, y1: float, dt: float) -> tuple[str, str, str] | None:
-    """为动态变化相邻样本构造量级无关、无浮点转整溢出的哈希键；平缓平台返回 None。"""
-    if not (_is_dynamic_step(y0, y1) and math.isfinite(dt) and dt > 0.0):
+def _dynamic_anchor_key(
+    y0: float,
+    y1: float,
+    signal_scale: float,
+) -> tuple[str, str] | None:
+    """为动态变化相邻样本构造量级无关、独立于时间原点的哈希键；平缓平台返回 None。"""
+    if not _is_dynamic_step(y0, y1, signal_scale):
         return None
-    return (f"{y0:.5e}", f"{y1:.5e}", f"{dt:.5e}")
+    return (f"{y0:.5e}", f"{y1:.5e}")
 
 
 def _dts_match(ts_a0: float, ts_a1: float, ts_b0: float, ts_b1: float) -> bool:
-    """安全比较相邻时间步长是否一致，屏蔽极端时间戳相减溢出告警。"""
+    """按受采样间隔约束的 ULP 容差比较相邻时间步长，兼容 Unix 时间原点并区分不同采样率。"""
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         dt_a = ts_a1 - ts_a0
         dt_b = ts_b1 - ts_b0
-    if not (math.isfinite(dt_a) and math.isfinite(dt_b)):
+        diff = abs(dt_a - dt_b)
+    if not (math.isfinite(dt_a) and math.isfinite(dt_b) and math.isfinite(diff)):
         return False
-    return math.isclose(dt_a, dt_b, rel_tol=1e-9, abs_tol=1e-9)
+    if dt_a <= 0.0 or dt_b <= 0.0:
+        return False
+    dt_ref = min(dt_a, dt_b)
+    ulp_a = math.ulp(max(abs(ts_a0), abs(ts_a1)))
+    ulp_b = math.ulp(max(abs(ts_b0), abs(ts_b1)))
+    capped_ulp_tol = min(4.0 * max(ulp_a, ulp_b), MAX_DT_ULP_FRACTION * dt_ref)
+    tol = max(1e-9 * max(dt_a, dt_b), capped_ulp_tol)
+    return diff <= tol
 
 
 def _expand_diagonal_match(
@@ -726,6 +763,9 @@ def _expand_diagonal_match(
     val_u: np.ndarray | None,
     fit_idx: int,
     val_idx: int,
+    *,
+    y_scale: float,
+    u_scale: float,
 ) -> tuple[int, int] | None:
     """从命中锚点沿对角线双向扩展最大连续一致片段，返回留出起止下标 (val_lo, val_hi)。"""
     ok0 = _sample_pair_matches(
@@ -733,12 +773,16 @@ def _expand_diagonal_match(
         float(val_y[val_idx]),
         float(fit_u[fit_idx]) if fit_u is not None else None,
         float(val_u[val_idx]) if val_u is not None else None,
+        y_scale=y_scale,
+        u_scale=u_scale,
     )
     ok1 = _sample_pair_matches(
         float(fit_y[fit_idx + 1]),
         float(val_y[val_idx + 1]),
         float(fit_u[fit_idx + 1]) if fit_u is not None else None,
         float(val_u[val_idx + 1]) if val_u is not None else None,
+        y_scale=y_scale,
+        u_scale=u_scale,
     )
     dt_ok = _dts_match(
         float(fit_ts[fit_idx]),
@@ -763,6 +807,8 @@ def _expand_diagonal_match(
             float(val_y[v_lo - 1]),
             float(fit_u[f_lo - 1]) if fit_u is not None else None,
             float(val_u[v_lo - 1]) if val_u is not None else None,
+            y_scale=y_scale,
+            u_scale=u_scale,
         ):
             break
         f_lo -= 1
@@ -783,6 +829,8 @@ def _expand_diagonal_match(
             float(val_y[v_hi + 1]),
             float(fit_u[f_hi + 1]) if fit_u is not None else None,
             float(val_u[v_hi + 1]) if val_u is not None else None,
+            y_scale=y_scale,
+            u_scale=u_scale,
         ):
             break
         f_hi += 1
@@ -791,14 +839,14 @@ def _expand_diagonal_match(
     return (v_lo, v_hi)
 
 
-def _safe_dt_at(ts: np.ndarray, idx: int) -> float:
-    """安全计算相邻时间戳步长 ts[idx+1] - ts[idx]，屏蔽极端值相减溢出告警。"""
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        return float(ts[idx + 1] - ts[idx])
-
-
-def _block_is_dynamic_duplicate(val_y: np.ndarray, v_lo: int, v_hi: int) -> bool:
-    """判定连续一致片段是否达到最小长度且包含足够真实动态变化。"""
+def _block_is_dynamic_duplicate(
+    val_y: np.ndarray,
+    v_lo: int,
+    v_hi: int,
+    *,
+    y_scale: float,
+) -> bool:
+    """按单位缩放无关口径判定连续一致片段是否达到最小长度且含足够动态变化。"""
     block_len = v_hi - v_lo + 1
     if block_len < MIN_DUPLICATE_CONTIGUOUS_RUN:
         return False
@@ -806,24 +854,25 @@ def _block_is_dynamic_duplicate(val_y: np.ndarray, v_lo: int, v_hi: int) -> bool
     dynamic_steps = sum(
         1
         for idx in range(int(seg.size) - 1)
-        if _is_dynamic_step(float(seg[idx]), float(seg[idx + 1]))
+        if _is_dynamic_step(float(seg[idx]), float(seg[idx + 1]), y_scale)
     )
     if dynamic_steps < MIN_DUPLICATE_DYNAMIC_STEPS:
         return False
-    abs_max = float(np.max(np.abs(seg)))
-    return _safe_half_span(seg) > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * max(1.0, abs_max)
+    seg_scale = max(float(np.max(np.abs(seg))), y_scale)
+    if seg_scale == 0.0:
+        return False
+    return _safe_half_span(seg) > 0.5 * DEFAULT_MIN_RELATIVE_VARIATION * seg_scale
 
 
 def _build_dynamic_anchor_index(
-    fit_ts: np.ndarray,
     fit_y: np.ndarray,
-) -> dict[tuple[str, str, str], list[int]]:
+    *,
+    y_scale: float,
+) -> dict[tuple[str, str], list[int]]:
     """仅为存在动态变化的相邻拟合点建索引，长平缓平台索引为空，每桶上限防退化。"""
-    index: dict[tuple[str, str, str], list[int]] = {}
-    for idx in range(int(fit_ts.size) - 1):
-        key = _dynamic_anchor_key(
-            float(fit_y[idx]), float(fit_y[idx + 1]), _safe_dt_at(fit_ts, idx)
-        )
+    index: dict[tuple[str, str], list[int]] = {}
+    for idx in range(int(fit_y.size) - 1):
+        key = _dynamic_anchor_key(float(fit_y[idx]), float(fit_y[idx + 1]), y_scale)
         if key is None:
             continue
         bucket = index.setdefault(key, [])
@@ -842,6 +891,9 @@ def _scan_anchor_candidates(
     candidates: Sequence[int],
     val_idx: int,
     checked_diagonals: dict[int, int],
+    *,
+    y_scale: float,
+    u_scale: float,
 ) -> tuple[float, float] | None:
     """沿未扫描过的对角线核验动态锚点候选，命中连续动态复制时返回留出区间。"""
     for fit_idx in candidates:
@@ -849,13 +901,22 @@ def _scan_anchor_candidates(
         if checked_diagonals.get(diag, -1) >= val_idx:
             continue
         span = _expand_diagonal_match(
-            fit_ts, fit_y, fit_u, val_ts, val_y, val_u, fit_idx, val_idx
+            fit_ts,
+            fit_y,
+            fit_u,
+            val_ts,
+            val_y,
+            val_u,
+            fit_idx,
+            val_idx,
+            y_scale=y_scale,
+            u_scale=u_scale,
         )
         if span is None:
             continue
         v_lo, v_hi = span
         checked_diagonals[diag] = max(checked_diagonals.get(diag, -1), v_hi)
-        if _block_is_dynamic_duplicate(val_y, v_lo, v_hi):
+        if _block_is_dynamic_duplicate(val_y, v_lo, v_hi, y_scale=y_scale):
             return (float(val_ts[v_lo]), float(val_ts[v_hi]))
     return None
 
@@ -868,18 +929,20 @@ def _detect_shifted_dynamic_duplicates(
     val_y: np.ndarray,
     val_u: np.ndarray | None,
 ) -> tuple[float, float] | None:
-    """线性时间检测同时间戳或时间平移后的连续动态重复片段（长平台为 O(N)）。"""
+    """线性时间检测同时间戳或任意时间原点平移后的连续动态重复片段（长平台为 O(N)）。"""
     if fit_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN or val_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN:
         return None
-    anchor_index = _build_dynamic_anchor_index(fit_ts, fit_y)
+    y_scale = _finite_abs_max((fit_y, val_y))
+    u_scale = _finite_abs_max((fit_u, val_u))
+    if y_scale == 0.0:
+        return None
+    anchor_index = _build_dynamic_anchor_index(fit_y, y_scale=y_scale)
     if not anchor_index:
         return None
 
     checked_diagonals: dict[int, int] = {}
-    for val_idx in range(int(val_ts.size) - 1):
-        key = _dynamic_anchor_key(
-            float(val_y[val_idx]), float(val_y[val_idx + 1]), _safe_dt_at(val_ts, val_idx)
-        )
+    for val_idx in range(int(val_y.size) - 1):
+        key = _dynamic_anchor_key(float(val_y[val_idx]), float(val_y[val_idx + 1]), y_scale)
         if key is None:
             continue
         candidates = anchor_index.get(key)
@@ -895,13 +958,15 @@ def _detect_shifted_dynamic_duplicates(
             candidates,
             val_idx,
             checked_diagonals,
+            y_scale=y_scale,
+            u_scale=u_scale,
         )
         if hit is not None:
             return hit
     return None
 
 
-def _is_exact_short_full_replay(
+def _is_exact_full_replay(
     fit_ts: np.ndarray,
     fit_y: np.ndarray,
     fit_u: np.ndarray | None,
@@ -909,36 +974,39 @@ def _is_exact_short_full_replay(
     val_y: np.ndarray,
     val_u: np.ndarray | None,
 ) -> tuple[float, float] | None:
-    """捕获不足 4 点的超短序列完整逐点重放。"""
+    """独立于动态筛选检测等长序列的全量逐点精确重放（含任意时间原点平移与任意物理量级）。"""
     n_val = int(val_ts.size)
     if n_val < 2 or n_val != int(fit_ts.size):
         return None
-    for idx in range(n_val):
-        if not math.isclose(
-            float(fit_ts[idx]), float(val_ts[idx]), rel_tol=1e-12, abs_tol=OVERLAP_TIME_EPS
+    y_scale = _finite_abs_max((fit_y, val_y))
+    u_scale = _finite_abs_max((fit_u, val_u))
+    for idx in range(n_val - 1):
+        if not _dts_match(
+            float(fit_ts[idx]),
+            float(fit_ts[idx + 1]),
+            float(val_ts[idx]),
+            float(val_ts[idx + 1]),
         ):
             return None
+    for idx in range(n_val):
         ok = _sample_pair_matches(
             float(fit_y[idx]),
             float(val_y[idx]),
             float(fit_u[idx]) if fit_u is not None else None,
             float(val_u[idx]) if val_u is not None else None,
+            y_scale=y_scale,
+            u_scale=u_scale,
         )
         if not ok:
             return None
-    has_step = any(
-        _is_dynamic_step(float(val_y[idx]), float(val_y[idx + 1])) for idx in range(n_val - 1)
-    )
-    if has_step:
-        return (float(val_ts[0]), float(val_ts[-1]))
-    return None
+    return (float(val_ts[0]), float(val_ts[-1]))
 
 
 def _detect_duplicate_recording_samples(
     meta: _IdentificationMeta,
     validation_io: IOValidationResult,
 ) -> tuple[float, float] | None:
-    """基于连续动态内容指纹识别直接重放、部分重叠复制或时间平移复制，忽略零散偶合。"""
+    """优先检出全量精确重放，再以单位与时间原点无关的连续动态内容指纹检出片段复制。"""
     if meta.timestamps.size == 0 or validation_io.timestamps.size == 0:
         return None
     fit_y = meta.output_snapshot.physical_values
@@ -953,12 +1021,12 @@ def _detect_duplicate_recording_samples(
         fit_u = None
         val_u = None
 
-    shifted = _detect_shifted_dynamic_duplicates(
+    full_replay = _is_exact_full_replay(
         meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
     )
-    if shifted is not None:
-        return shifted
-    return _is_exact_short_full_replay(
+    if full_replay is not None:
+        return full_replay
+    return _detect_shifted_dynamic_duplicates(
         meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
     )
 
@@ -1456,20 +1524,25 @@ def _has_falsifiable_validation_dynamics(
     thresholds: ValidationThresholds,
     *,
     exclude_first_sample: bool,
-) -> tuple[bool, bool]:
-    """核查计分区间内预测曲线与实测曲线的标准差是否均高于误差门槛 max_rmse。
+) -> tuple[bool, bool, float]:
+    """核查计分区间内预测与实测标准差是否均高于动态门槛，返回 (达标, 数值有效, 有效门槛)。
 
-    返回 (具备可证伪动态证据, 是否数值有效)。预测与实测动态幅值均须高于 max_rmse，
-    才能防止恒定预测+有界噪声或微小输入扰动在零/微弱动态下被误判为 validated。
+    若未显式预登记 min_dynamic_std，则保守采用 max_rmse 作为动态标准差下限，确保通过验证的
+    动态信号幅值高于允许误差预算。
     """
     score_y_meas = y_vals[1:] if exclude_first_sample else y_vals
     score_y_pred = y_pred[1:] if exclude_first_sample else y_pred
     pred_std = _safe_population_std(score_y_pred)
     meas_std = _safe_population_std(score_y_meas)
+    dyn_floor = (
+        thresholds.min_dynamic_std
+        if thresholds.min_dynamic_std is not None
+        else thresholds.max_rmse
+    )
     if pred_std is None or meas_std is None:
-        return (False, False)
-    has_dynamics = pred_std > thresholds.max_rmse and meas_std > thresholds.max_rmse
-    return (has_dynamics, True)
+        return (False, False, dyn_floor)
+    has_dynamics = pred_std > dyn_floor and meas_std > dyn_floor
+    return (has_dynamics, True, dyn_floor)
 
 
 def _resolve_initial_output(
@@ -1797,9 +1870,9 @@ def _build_evaluated_result(
     y_pred: np.ndarray,
     residuals: np.ndarray,
     metrics: ValidationMetrics,
+    checks: tuple[ThresholdCheck, ...],
 ) -> ModelValidationResult:
     """核算留出阈值判定、四态状态与整定门禁，返回深度只读 ModelValidationResult。"""
-    checks = _evaluate_thresholds(metrics, thresholds)
     failed_checks = [chk for chk in checks if not chk.passed]
     all_passed = not failed_checks
     status: ModelStatus = "validated" if all_passed else "failed"
@@ -1822,9 +1895,23 @@ def _build_evaluated_result(
         limitations.append(FREE_DECAY_TUNING_LIMITATION)
         remediations.append("若需进行 PID 参数整定，须采集带实际输入的受迫响应并辨识完整对象模型。")
 
+    dyn_floor = (
+        thresholds.min_dynamic_std
+        if thresholds.min_dynamic_std is not None
+        else thresholds.max_rmse
+    )
+    dyn_note = (
+        f"采用显式预登记动态标准差门槛 min_dynamic_std={dyn_floor:.6g} {thresholds.unit}。"
+        if thresholds.min_dynamic_std is not None
+        else (
+            f"未指定独立 min_dynamic_std，保守要求计分区间预测与实测标准差均高于 "
+            f"max_rmse={dyn_floor:.6g} {thresholds.unit}。"
+        )
+    )
     assumptions = [
         "验证阶段保持拟合得到的模型参数与物理换算不变，仅按留出输入或衰减时间轴前向仿真预测。",
         f"预登记阈值来源：{thresholds.source}。",
+        dyn_note,
     ]
     if metrics.excluded_initial_sample:
         assumptions.append(
@@ -2046,7 +2133,7 @@ def validate_holdout_model(
 
     checks = _evaluate_thresholds(metrics, thresholds)
     all_passed = all(chk.passed for chk in checks)
-    has_dynamics, dyn_valid = _has_falsifiable_validation_dynamics(
+    has_dynamics, dyn_valid, dyn_floor = _has_falsifiable_validation_dynamics(
         y_vals,
         y_pred,
         thresholds,
@@ -2080,8 +2167,8 @@ def validate_holdout_model(
             initial_output_mode=effective_mode,
             reasons=("insufficient_validation_dynamics",),
             diagnostics=(
-                "留出区间内模型预测动态标准差或实测输出标准差未超过预登记误差阈值 max_rmse，"
-                "无法有效区分动态模型与常值基线，已拒绝验证。"
+                f"留出区间内模型预测动态标准差或实测输出标准差未超过动态门槛 "
+                f"{dyn_floor:.6g} {thresholds.unit}，无法有效区分动态模型与常值基线，已拒绝验证。"
             ),
             remediations=("在留出区间施加足以产生显著动态响应的阶跃/多阶跃激励，或选取真实初态瞬变记录。",),
             extra_flags=("insufficient",),
@@ -2102,4 +2189,5 @@ def validate_holdout_model(
         y_pred=y_pred,
         residuals=residuals,
         metrics=metrics,
+        checks=checks,
     )

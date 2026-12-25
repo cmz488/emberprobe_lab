@@ -2454,3 +2454,239 @@ def test_r10_long_flat_plateau_shifted_validation_completes_in_linear_time() -> 
     res_huge = huge_run.validate_model(identified, huge_io, thresholds=thresholds)
     assert res_huge.status == "failed"
     assert res_huge.ready_for_tuning is False
+
+
+def test_r11_unix_epoch_shifted_replay_rejected_and_different_interval_allowed() -> None:
+    """R11（三轮 P1）：Unix 时间原点平移重放须拦截，不同采样间隔的真实独立记录须放行。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts_fit]
+    y_fit = _analytical_first_order_piecewise(
+        ts_fit, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+    fit_src, fit_cmap = _make_thermal_source(
+        ts_fit,
+        u_fit,
+        y_fit,
+        session_id="sess-r11-fit",
+        dataset_id="dataset-r11-fit",
+        source_ref="memory://r11-fit",
+    )
+    fit_run = emberlab.create_run(fit_src, name="r11-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=fit_cmap,
+        loop_mode="open_loop",
+    )
+    identified = fit_run.identify_first_order(fit_io)
+    thresholds = emberlab.ValidationThresholds(
+        max_rmse=0.1,
+        max_abs_bias=0.1,
+        unit="degC",
+        source="preregistered://r11/v1",
+    )
+
+    unix_base = 1_700_000_000.0
+
+    # 1) 同源与异源在 Unix 时间原点 (+1.7e9) 下全量平移重放 -> 均须拒绝
+    for idx, ref in enumerate((fit_io.source_ref, "memory://r11-other-ref")):
+        ts_unix = [v + unix_base for v in ts_fit]
+        rep_src, rep_cmap = _make_thermal_source(
+            ts_unix,
+            u_fit,
+            y_fit,
+            session_id=f"sess-r11-unix-{idx}",
+            dataset_id=f"dataset-r11-unix-{idx}",
+            source_ref=ref,
+            dt=None,
+        )
+        rep_run = emberlab.create_run(rep_src, name=f"r11-unix-{idx}")
+        rep_io = rep_run.validate_io(
+            rep_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=rep_cmap,
+            loop_mode="open_loop",
+        )
+        res = rep_run.validate_model(identified, rep_io, thresholds=thresholds)
+        assert res.status == "unvalidated"
+        assert res.ready_for_tuning is False
+        assert res.overlap.overlap_detected is True
+        assert "duplicate_sample_data" in res.rejection_reasons
+
+    # 2) 部分片段平移到 Unix 时间原点（取 [2.0, 10.0] 片段）-> 同样拒绝
+    part_ts = [v + unix_base for v in ts_fit[20:101]]
+    part_src, part_cmap = _make_thermal_source(
+        part_ts,
+        u_fit[20:101],
+        y_fit[20:101],
+        session_id="sess-r11-unix-part",
+        dataset_id="dataset-r11-unix-part",
+        source_ref="memory://r11-unix-part",
+        dt=None,
+    )
+    part_run = emberlab.create_run(part_src, name="r11-unix-part")
+    part_io = part_run.validate_io(
+        part_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=part_cmap,
+        loop_mode="open_loop",
+    )
+    res_part = part_run.validate_model(identified, part_io, thresholds=thresholds)
+    assert res_part.status == "unvalidated"
+    assert "duplicate_sample_data" in res_part.rejection_reasons
+
+    # 3) 对照：Unix 时间原点下真正不同采样间隔（dt=0.105s）的独立响应 -> 放行通过
+    ts_diff_dt = [unix_base + i * 0.105 for i in range(100)]
+    u_diff_dt = [15.0 if (t - unix_base) < 1.0 else 50.0 for t in ts_diff_dt]
+    y_diff_dt = _analytical_first_order_piecewise(
+        ts_diff_dt,
+        u_diff_dt,
+        y_init=25.0 + 0.8 * (15.0 - 10.0),
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+    diff_src, diff_cmap = _make_thermal_source(
+        ts_diff_dt,
+        u_diff_dt,
+        y_diff_dt,
+        session_id="sess-r11-diff-dt",
+        dataset_id="dataset-r11-diff-dt",
+        source_ref="memory://r11-diff-dt",
+        dt=None,
+    )
+    diff_run = emberlab.create_run(diff_src, name="r11-diff-dt")
+    diff_io = diff_run.validate_io(
+        diff_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=diff_cmap,
+        loop_mode="open_loop",
+    )
+    res_diff = diff_run.validate_model(identified, diff_io, thresholds=thresholds)
+    assert res_diff.status == "validated"
+    assert res_diff.ready_for_tuning is True
+    assert res_diff.overlap.overlap_detected is False
+
+
+def test_r12_small_unit_scale_replay_rejected_and_independent_small_scale_allowed() -> None:
+    """R12（三轮 P1）：1e-12 A / 1e-15 A 等小量级重放须拦截，同量级不同独立记录不得误拒。"""
+    ts_fit = [round(i * 0.1, 6) for i in range(121)]
+    u_fit = [10.0 if t < 0.5 else 60.0 for t in ts_fit]
+    y_fit_base = _analytical_first_order_piecewise(
+        ts_fit, u_fit, y_init=25.0, u_base=10.0, y_base=25.0, gain=0.8, tau=2.0
+    )
+
+    u_indep = [15.0 if t < 1.0 else 45.0 for t in ts_fit]
+    y_indep_base = _analytical_first_order_piecewise(
+        ts_fit,
+        u_indep,
+        y_init=25.0 + 0.8 * (15.0 - 10.0),
+        u_base=10.0,
+        y_base=25.0,
+        gain=0.8,
+        tau=2.0,
+    )
+
+    for scale, unit in ((1e-12, "A"), (1e-15, "A")):
+        fit_src, fit_cmap = _make_thermal_source(
+            ts_fit,
+            u_fit,
+            [v * scale for v in y_fit_base],
+            session_id=f"sess-r12-fit-{scale}",
+            dataset_id=f"dataset-r12-fit-{scale}",
+            output_scale=scale,
+            output_offset=0.0,
+            output_unit=unit,
+        )
+        fit_run = emberlab.create_run(fit_src, name=f"r12-fit-{scale}")
+        fit_io = fit_run.validate_io(
+            fit_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=fit_cmap,
+            loop_mode="open_loop",
+        )
+        identified = fit_run.identify_first_order(fit_io)
+        thresholds = emberlab.ValidationThresholds(
+            max_rmse=0.1 * scale,
+            max_abs_bias=0.1 * scale,
+            unit=unit,
+            source=f"preregistered://r12/{scale}",
+        )
+
+        # 1) 全量换名重放 -> 必须拒绝
+        rep_src, rep_cmap = _make_thermal_source(
+            ts_fit,
+            u_fit,
+            [v * scale for v in y_fit_base],
+            session_id=f"sess-r12-rep-{scale}",
+            dataset_id=f"dataset-r12-rep-{scale}",
+            output_scale=scale,
+            output_offset=0.0,
+            output_unit=unit,
+        )
+        rep_run = emberlab.create_run(rep_src, name=f"r12-rep-{scale}")
+        rep_io = rep_run.validate_io(
+            rep_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=rep_cmap,
+            loop_mode="open_loop",
+        )
+        res_rep = rep_run.validate_model(identified, rep_io, thresholds=thresholds)
+        assert res_rep.status == "unvalidated"
+        assert res_rep.ready_for_tuning is False
+        assert "duplicate_sample_data" in res_rep.rejection_reasons
+
+        # 2) 部分片段平移重放（[2.0, 10.0] -> +20s）-> 同样必须拒绝
+        part_src, part_cmap = _make_thermal_source(
+            [round(t + 20.0, 6) for t in ts_fit[20:101]],
+            u_fit[20:101],
+            [v * scale for v in y_fit_base[20:101]],
+            session_id=f"sess-r12-part-{scale}",
+            dataset_id=f"dataset-r12-part-{scale}",
+            output_scale=scale,
+            output_offset=0.0,
+            output_unit=unit,
+            dt=None,
+        )
+        part_run = emberlab.create_run(part_src, name=f"r12-part-{scale}")
+        part_io = part_run.validate_io(
+            part_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=part_cmap,
+            loop_mode="open_loop",
+        )
+        res_part = part_run.validate_model(identified, part_io, thresholds=thresholds)
+        assert res_part.status == "unvalidated"
+        assert "duplicate_sample_data" in res_part.rejection_reasons
+
+        # 3) 对照：同小量级下真正独立的不同阶跃记录 -> 必须通过不得误拒
+        indep_src, indep_cmap = _make_thermal_source(
+            ts_fit,
+            u_indep,
+            [v * scale for v in y_indep_base],
+            session_id=f"sess-r12-indep-{scale}",
+            dataset_id=f"dataset-r12-indep-{scale}",
+            output_scale=scale,
+            output_offset=0.0,
+            output_unit=unit,
+        )
+        indep_run = emberlab.create_run(indep_src, name=f"r12-indep-{scale}")
+        indep_io = indep_run.validate_io(
+            indep_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=indep_cmap,
+            loop_mode="open_loop",
+        )
+        res_indep = indep_run.validate_model(identified, indep_io, thresholds=thresholds)
+        assert res_indep.status == "validated"
+        assert res_indep.ready_for_tuning is True
+        assert res_indep.overlap.overlap_detected is False
