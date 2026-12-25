@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -10,7 +11,15 @@ from types import MappingProxyType
 
 import numpy as np
 
+from emberlab.channels import ChannelMap
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary, Source
+from emberlab.io_validation import (
+    AlignmentMethod,
+    AnchorRole,
+    IOValidationResult,
+    LoopMode,
+    validate_window_io,
+)
 from emberlab.window import (
     ChannelSeries,
     DataStream,
@@ -18,6 +27,7 @@ from emberlab.window import (
     evaluate_channel_coverage_and_quality,
     evaluate_series_coverage_and_quality,
     freeze_value,
+    merge_quality_flags,
     thaw_value,
 )
 
@@ -213,6 +223,27 @@ class AnalysisResult:
         }
 
 
+def _split_float64_convertible(
+    raw_values: Sequence[object],
+) -> tuple[list[float], list[object], int]:
+    """将有效原始值安全转换为有限 float64，分离超出范围的超大整数而不抛 OverflowError。"""
+    floats: list[float] = []
+    convertible_raw: list[object] = []
+    unconvertible = 0
+    for val in raw_values:
+        try:
+            numeric = float(val)  # type: ignore[arg-type]
+        except OverflowError:
+            unconvertible += 1
+            continue
+        if not math.isfinite(numeric):
+            unconvertible += 1
+            continue
+        floats.append(numeric)
+        convertible_raw.append(val)
+    return (floats, convertible_raw, unconvertible)
+
+
 def _compute_channel_statistics(
     series: ChannelSeries,
     *,
@@ -221,9 +252,8 @@ def _compute_channel_statistics(
     end_bound: float | None,
     last_n: int | None,
 ) -> ChannelStatistics:
-    """对单通道只读序列核算统计量，并收集缺失、无效、单样本与类型/单位诊断。"""
+    """对单通道只读序列核算统计量，并收集缺失、无效、不可换算大整数与类型/单位诊断。"""
     count = series.sample_count
-    valid_count = series.valid_count
     missing_count = series.missing_count
     invalid_count = series.invalid_count
     diagnostics: list[str] = []
@@ -272,43 +302,61 @@ def _compute_channel_statistics(
         diagnostics.append("通道缺少已确认单位，统计量不附加物理量纲。")
 
     valid_raw = series.valid_raw_values()
-    if not valid_raw:
+    floats, convertible_raw, unconvertible_count = _split_float64_convertible(valid_raw)
+    effective_valid_count = len(floats)
+    effective_invalid_count = invalid_count + unconvertible_count
+    effective_valid_fraction = (effective_valid_count / count) if count > 0 else None
+
+    flags: list[QualityFlag] = list(summary.quality_flags)
+    if unconvertible_count > 0:
+        diagnostics.append(
+            f"存在 {unconvertible_count} 条超出 float64 有限范围的超大整数样本，"
+            "已保留原值并从浮点统计中排除。"
+        )
+        flags = [f for f in flags if f != "valid"]
+        if "invalid" not in flags:
+            flags.append("invalid")
+
+    if effective_valid_count == 0:
         diagnostics.append("有效样本数为 0，无法计算均值、极值与标准差。")
+        flags = [f for f in flags if f != "valid"]
+        if "insufficient" not in flags:
+            flags.append("insufficient")
         return ChannelStatistics(
             channel_id=series.channel.channel_id,
             unit=series.channel.unit,
             count=count,
             valid_count=0,
             missing_count=missing_count,
-            invalid_count=invalid_count,
+            invalid_count=effective_invalid_count,
             mean=None,
             std=None,
             min=None,
             max=None,
             time_range=series.time_range,
-            valid_fraction=summary.valid_fraction,
+            valid_fraction=effective_valid_fraction,
             coverage=summary.coverage,
             coverage_computable=summary.coverage_computable,
             expected_sample_count=summary.expected_sample_count,
             covered_sample_count=summary.covered_sample_count,
-            quality_flags=summary.quality_flags,
+            quality_flags=tuple(flags),
             diagnostics=tuple(diagnostics),
         )
 
-    if any(isinstance(v, bool) for v in valid_raw):
+    if any(isinstance(v, bool) for v in convertible_raw):
         diagnostics.append("布尔通道按 True=1.0 / False=0.0 换算后计算数值统计。")
     if any(
         isinstance(v, int) and not isinstance(v, bool) and abs(v) > FLOAT64_EXACT_INT_LIMIT
-        for v in valid_raw
+        for v in convertible_raw
     ):
         diagnostics.append("样本包含超出 float64 精确整数范围的大整数，统计结果存在浮点舍入。")
 
-    numeric = np.asarray([float(v) for v in valid_raw], dtype=np.float64)
+    numeric = np.asarray(floats, dtype=np.float64)
     mean_val = float(np.mean(numeric))
     min_val = float(np.min(numeric))
     max_val = float(np.max(numeric))
     std_val: float | None = None
-    if valid_count >= 2:
+    if effective_valid_count >= 2:
         std_val = float(np.std(numeric, ddof=1))
     else:
         diagnostics.append("有效样本不足 2 条，未计算样本标准差（ddof=1）。")
@@ -317,20 +365,20 @@ def _compute_channel_statistics(
         channel_id=series.channel.channel_id,
         unit=series.channel.unit,
         count=count,
-        valid_count=valid_count,
+        valid_count=effective_valid_count,
         missing_count=missing_count,
-        invalid_count=invalid_count,
+        invalid_count=effective_invalid_count,
         mean=mean_val,
         std=std_val,
         min=min_val,
         max=max_val,
         time_range=series.time_range,
-        valid_fraction=summary.valid_fraction,
+        valid_fraction=effective_valid_fraction,
         coverage=summary.coverage,
         coverage_computable=summary.coverage_computable,
         expected_sample_count=summary.expected_sample_count,
         covered_sample_count=summary.covered_sample_count,
-        quality_flags=summary.quality_flags,
+        quality_flags=tuple(flags),
         diagnostics=tuple(diagnostics),
     )
 
@@ -358,6 +406,7 @@ class Run:
         self._windows: list[Window] = []
         self._windows_by_id: dict[str, Window] = {}
         self._results: list[AnalysisResult] = []
+        self._io_validations: list[IOValidationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -399,6 +448,11 @@ class Run:
     def results(self) -> tuple[AnalysisResult, ...]:
         """返回本次运行产出的分析结果历史。"""
         return tuple(self._results)
+
+    @property
+    def io_validations(self) -> tuple[IOValidationResult, ...]:
+        """返回本次运行产出的 I/O 校验与对齐结果历史。"""
+        return tuple(self._io_validations)
 
     @property
     def created_at(self) -> str:
@@ -497,7 +551,7 @@ class Run:
         sample_count = sum(stat.count for stat in stats_map.values())
         valid_count = sum(stat.valid_count for stat in stats_map.values())
         missing_count = sum(stat.missing_count for stat in stats_map.values())
-        valid_fraction, coverage, coverage_computable, quality_flags = (
+        _raw_valid_fraction, coverage, coverage_computable, base_flags = (
             evaluate_series_coverage_and_quality(
                 selected_series,
                 has_discontinuity=has_discontinuity,
@@ -506,6 +560,9 @@ class Run:
                 last_n=last_n,
             )
         )
+        valid_fraction = (valid_count / sample_count) if sample_count > 0 else None
+        extra_flags = [flag for stat in stats_map.values() for flag in stat.quality_flags]
+        quality_flags = merge_quality_flags(base_flags, extra_flags)
 
         effective_selection = {
             "channels": selected_ids,
@@ -547,6 +604,44 @@ class Run:
             created_at=_utc_now_iso(),
         )
         self._results.append(result)
+        return result
+
+    def validate_io(
+        self,
+        window: Window,
+        *,
+        output_channel: str,
+        input_channel: str | None = None,
+        reference_channel: str | None = None,
+        channel_map: ChannelMap | None = None,
+        alignment: AlignmentMethod = "exact",
+        anchor: AnchorRole = "output",
+        tolerance: float | None = None,
+        max_gap: float | None = None,
+        loop_mode: LoopMode = "unknown",
+        operating_condition: Mapping[str, object] | None = None,
+    ) -> IOValidationResult:
+        """基于本运行冻结的窗口校验实际输入与测量输出、换算单位并对齐时间轴。"""
+        owned = self._windows_by_id.get(window.snapshot_id)
+        if owned is None or owned is not window:
+            raise ValueError(f"窗口快照 {window.snapshot_id} 不属于当前运行 {self._run_id}")
+
+        result = validate_window_io(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            window=window,
+            output_channel=output_channel,
+            input_channel=input_channel,
+            reference_channel=reference_channel,
+            channel_map=channel_map,
+            alignment=alignment,
+            anchor=anchor,
+            tolerance=tolerance,
+            max_gap=max_gap,
+            loop_mode=loop_mode,
+            operating_condition=operating_condition,
+        )
+        self._io_validations.append(result)
         return result
 
 

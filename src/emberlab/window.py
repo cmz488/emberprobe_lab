@@ -133,7 +133,15 @@ def _build_values_array(
             return _readonly_array(raw_values, np.int64)
         return _readonly_array(list(raw_values), object)
 
-    floats = [np.nan if v is None else float(v) for v in raw_values]
+    floats: list[float] = []
+    for v in raw_values:
+        if v is None:
+            floats.append(np.nan)
+            continue
+        try:
+            floats.append(float(v))
+        except OverflowError:
+            return _readonly_array(list(raw_values), object)
     return _readonly_array(floats, np.float64)
 
 
@@ -249,6 +257,7 @@ class Window:
     selection: Mapping[str, object]
     run_id: str | None = None
     frozen: bool = True
+    spanned_batch_seqs: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         """深度冻结所有嵌套映射与序列，防止外部修改快照元数据。"""
@@ -256,6 +265,7 @@ class Window:
         object.__setattr__(self, "series", MappingProxyType(dict(self.series)))
         object.__setattr__(self, "boundaries", tuple(self.boundaries))
         object.__setattr__(self, "batch_seqs", tuple(self.batch_seqs))
+        object.__setattr__(self, "spanned_batch_seqs", tuple(self.spanned_batch_seqs))
         object.__setattr__(self, "quality_flags", tuple(self.quality_flags))
         object.__setattr__(self, "selection", freeze_value(dict(self.selection)))
 
@@ -284,6 +294,7 @@ class Window:
             "quality_flags": list(self.quality_flags),
             "boundaries": [b.to_dict() for b in self.boundaries],
             "batch_seqs": list(self.batch_seqs),
+            "spanned_batch_seqs": list(self.spanned_batch_seqs),
             "selection": thaw_value(self.selection),
             "frozen": self.frozen,
         }
@@ -383,12 +394,18 @@ def _session_boundary_matches(
     unbounded: bool,
     low: float | None,
     high: float | None,
-    spanned_batch_seqs: set[int],
+    min_seq: int | None,
+    max_seq: int | None,
 ) -> bool:
-    """判断会话级边界是否应纳入当前冻结窗口（支持设备时间戳或批次序号关联）。"""
+    """判断会话级边界是否应纳入当前冻结窗口（支持设备时间戳或逻辑序号闭区间关联）。"""
     if unbounded:
         return True
-    if item.batch_seq is not None and item.batch_seq in spanned_batch_seqs:
+    if (
+        item.batch_seq is not None
+        and min_seq is not None
+        and max_seq is not None
+        and min_seq <= item.batch_seq <= max_seq
+    ):
         return True
     if item.timestamp is not None:
         return _timestamp_in_span(item.timestamp, low, high)
@@ -409,15 +426,11 @@ def _collect_window_boundaries(
     unbounded = low is None and high is None and last_n is None
 
     included_set = set(included_batch_indices)
-    min_idx = min(included_set) if included_set else None
-    max_idx = max(included_set) if included_set else None
-    spanned_batch_seqs = {
-        meta.batch_seq
-        for meta in batches_meta
-        if min_idx is not None
-        and max_idx is not None
-        and min_idx <= meta.batch_index <= max_idx
+    included_seqs = {
+        meta.batch_seq for meta in batches_meta if meta.batch_index in included_set
     }
+    min_seq = min(included_seqs) if included_seqs else None
+    max_seq = max(included_seqs) if included_seqs else None
 
     boundaries: list[SessionBoundary] = [
         item
@@ -427,7 +440,8 @@ def _collect_window_boundaries(
             unbounded=unbounded,
             low=low,
             high=high,
-            spanned_batch_seqs=spanned_batch_seqs,
+            min_seq=min_seq,
+            max_seq=max_seq,
         )
     ]
 
@@ -435,9 +449,7 @@ def _collect_window_boundaries(
         if not meta.discontinuous:
             continue
         in_batch_span = (
-            min_idx is not None
-            and max_idx is not None
-            and (meta.batch_index in included_set or min_idx < meta.batch_index < max_idx)
+            min_seq is not None and max_seq is not None and min_seq <= meta.batch_seq <= max_seq
         )
         # 仅在存在设备采样时间戳时才与设备时间区间比较，绝不拿宿主 received_at 混比。
         in_device_time_span = unbounded or (
@@ -458,7 +470,7 @@ def _collect_window_boundaries(
     return tuple(boundaries)
 
 
-def _sampling_grid_bounds(
+def sampling_grid_bounds(
     series: ChannelSeries,
     start_bound: float | None,
     end_bound: float | None,
@@ -551,7 +563,7 @@ def evaluate_channel_coverage_and_quality(
     coverage_computable = False
 
     if not has_discontinuity:
-        grid = _sampling_grid_bounds(series, start_bound, end_bound, last_n)
+        grid = sampling_grid_bounds(series, start_bound, end_bound, last_n)
         if grid is not None:
             origin, k_min, k_max, expected = grid
             covered = _covered_slot_count(series, origin, k_min, k_max, expected)
@@ -628,6 +640,20 @@ def _append_flag(flags: list[QualityFlag], flag: QualityFlag) -> None:
     """保持顺序地追加不重复的质量标记。"""
     if flag not in flags:
         flags.append(flag)
+
+
+def merge_quality_flags(
+    base_flags: Sequence[QualityFlag],
+    extra_flags: Sequence[QualityFlag],
+) -> tuple[QualityFlag, ...]:
+    """合并非 valid 质量标记，存在异常标记时移除 valid 并保持顺序去重。"""
+    merged: list[QualityFlag] = list(base_flags)
+    for flag in extra_flags:
+        if flag == "valid" or flag in merged:
+            continue
+        merged = [item for item in merged if item != "valid"]
+        merged.append(flag)
+    return tuple(merged)
 
 
 class DataStream:
@@ -814,6 +840,19 @@ class DataStream:
             end_bound,
             last_n,
         )
+        min_seq = min(ordered_batch_seqs) if ordered_batch_seqs else None
+        max_seq = max(ordered_batch_seqs) if ordered_batch_seqs else None
+        boundary_seqs = {b.batch_seq for b in boundaries if b.batch_seq is not None}
+        spanned_batch_seqs = tuple(
+            meta.batch_seq
+            for meta in self._batches_meta
+            if (
+                min_seq is not None
+                and max_seq is not None
+                and min_seq <= meta.batch_seq <= max_seq
+            )
+            or meta.batch_seq in boundary_seqs
+        )
         has_discontinuity = any(b.kind == "discontinuous" for b in boundaries)
 
         sample_count = sum(s.sample_count for s in series_map.values())
@@ -847,6 +886,7 @@ class DataStream:
             quality_flags=quality_flags,
             boundaries=boundaries,
             batch_seqs=ordered_batch_seqs,
+            spanned_batch_seqs=spanned_batch_seqs,
             selection={
                 "channels": selected_ids,
                 "start_time": start_bound,
