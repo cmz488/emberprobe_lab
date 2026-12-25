@@ -124,3 +124,99 @@ def test_diagnose_validates_channel_declarations_in_channels_toml(tmp_path: Path
     project_check = {item.name: item for item in report.checks}["project"]
     assert project_check.status == "error"
     assert "scale" in project_check.summary
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "match_pattern"),
+    [
+        (
+            'schema_version = 1\n[channels.u]\nvariable = "ctrl.u"\nscal = 0.1\n',
+            "未知字段|scal",
+        ),
+        (
+            'schema_version = 1\n[channels.u]\nvariable = "ctrl.u"\nroles = "reference_command"\n',
+            "未知字段|roles",
+        ),
+        (
+            'schema_version = 1\n[channels.u]\nvariable = "ctrl.u"\n[channels.u.extra]\na = 1\n',
+            "未知字段|extra",
+        ),
+        (
+            'schema_version = 1\n[channels." u "]\nvariable = "a"\n[channels.u]\nvariable = "b"\n',
+            "重复|冲突|alias",
+        ),
+        (
+            'schema_version = 1\n[channels."   "]\nvariable = "a"\n',
+            "alias",
+        ),
+    ],
+)
+def test_load_channel_map_rejects_unknown_keys_subtables_and_whitespace_alias_collisions(
+    tmp_path: Path,
+    toml_text: str,
+    match_pattern: str,
+) -> None:
+    """未知键、拼写错误、嵌套子表及去空白后冲突的别名均必须报错拒绝。"""
+    toml_path = tmp_path / "channels.toml"
+    toml_path.write_text(toml_text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=match_pattern):
+        emberlab.load_channel_map(toml_path)
+
+
+def test_diagnose_rejects_unknown_key_and_huge_int_overflow_in_channels_toml(
+    tmp_path: Path,
+) -> None:
+    """未知键与超大整数溢出在 diagnose 与 parse_channel_map 中应转为 ValueError/错误报告。"""
+    emberlab.init_project(tmp_path)
+    channels_path = tmp_path / "emberlab" / "channels.toml"
+    channels_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'roles = "reference_command"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    report = emberlab.diagnose(tmp_path)
+    assert report.offline_ready is False
+    project_check = {item.name: item for item in report.checks}["project"]
+    assert project_check.status == "error"
+    assert "roles" in project_check.summary
+
+    with pytest.raises(ValueError, match="scale|范围|有限"):
+        emberlab.parse_channel_map(
+            {
+                "schema_version": 1,
+                "channels": {"u": {"variable": "ctrl.u", "scale": 10**400}},
+            }
+        )
+
+    with pytest.raises(ValueError, match="offset|范围|有限"):
+        emberlab.parse_channel_map(
+            {
+                "schema_version": 1,
+                "channels": {"u": {"variable": "ctrl.u", "offset": 10**400}},
+            }
+        )
+
+
+def test_parse_channel_map_normalizes_padded_alias_key() -> None:
+    """带前后空白的单一合法别名应统一规整为去空白后的键名。"""
+    cmap = emberlab.parse_channel_map(
+        {
+            "schema_version": 1,
+            "channels": {
+                " u_in ": {
+                    "variable": "ctrl.u",
+                    "unit": "V",
+                    "confirmation_status": "confirmed",
+                    "role": "plant_input",
+                }
+            },
+        }
+    )
+    assert list(cmap.channels.keys()) == ["u_in"]
+    assert cmap.channels["u_in"].alias == "u_in"

@@ -249,6 +249,7 @@ class Window:
     selection: Mapping[str, object]
     run_id: str | None = None
     frozen: bool = True
+    spanned_batch_seqs: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         """深度冻结所有嵌套映射与序列，防止外部修改快照元数据。"""
@@ -256,6 +257,7 @@ class Window:
         object.__setattr__(self, "series", MappingProxyType(dict(self.series)))
         object.__setattr__(self, "boundaries", tuple(self.boundaries))
         object.__setattr__(self, "batch_seqs", tuple(self.batch_seqs))
+        object.__setattr__(self, "spanned_batch_seqs", tuple(self.spanned_batch_seqs))
         object.__setattr__(self, "quality_flags", tuple(self.quality_flags))
         object.__setattr__(self, "selection", freeze_value(dict(self.selection)))
 
@@ -284,6 +286,7 @@ class Window:
             "quality_flags": list(self.quality_flags),
             "boundaries": [b.to_dict() for b in self.boundaries],
             "batch_seqs": list(self.batch_seqs),
+            "spanned_batch_seqs": list(self.spanned_batch_seqs),
             "selection": thaw_value(self.selection),
             "frozen": self.frozen,
         }
@@ -458,7 +461,7 @@ def _collect_window_boundaries(
     return tuple(boundaries)
 
 
-def _sampling_grid_bounds(
+def sampling_grid_bounds(
     series: ChannelSeries,
     start_bound: float | None,
     end_bound: float | None,
@@ -551,7 +554,7 @@ def evaluate_channel_coverage_and_quality(
     coverage_computable = False
 
     if not has_discontinuity:
-        grid = _sampling_grid_bounds(series, start_bound, end_bound, last_n)
+        grid = sampling_grid_bounds(series, start_bound, end_bound, last_n)
         if grid is not None:
             origin, k_min, k_max, expected = grid
             covered = _covered_slot_count(series, origin, k_min, k_max, expected)
@@ -814,6 +817,19 @@ class DataStream:
             end_bound,
             last_n,
         )
+        min_idx = min(included_indices) if included_indices else None
+        max_idx = max(included_indices) if included_indices else None
+        boundary_seqs = {b.batch_seq for b in boundaries if b.batch_seq is not None}
+        spanned_batch_seqs = tuple(
+            meta.batch_seq
+            for meta in self._batches_meta
+            if (
+                min_idx is not None
+                and max_idx is not None
+                and min_idx <= meta.batch_index <= max_idx
+            )
+            or meta.batch_seq in boundary_seqs
+        )
         has_discontinuity = any(b.kind == "discontinuous" for b in boundaries)
 
         sample_count = sum(s.sample_count for s in series_map.values())
@@ -847,6 +863,7 @@ class DataStream:
             quality_flags=quality_flags,
             boundaries=boundaries,
             batch_seqs=ordered_batch_seqs,
+            spanned_batch_seqs=spanned_batch_seqs,
             selection={
                 "channels": selected_ids,
                 "start_time": start_bound,

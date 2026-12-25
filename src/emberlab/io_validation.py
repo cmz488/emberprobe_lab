@@ -8,19 +8,24 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Literal
 
 import numpy as np
 
 from emberlab.channels import ChannelDeclaration, ChannelMap
-from emberlab.data import Channel, QualityFlag, SampleValue, Session
+from emberlab.data import Channel, QualityFlag, SampleValue, Session, SessionBoundary
 from emberlab.window import (
     ChannelSeries,
     Window,
     evaluate_series_coverage_and_quality,
     freeze_value,
+    sampling_grid_bounds,
     thaw_value,
 )
+
+IO_VALIDATION_METHOD = "io_validation"
+IO_VALIDATION_ALGORITHM_VERSION = "0.1.0"
 
 AlignmentMethod = Literal["exact", "nearest", "linear"]
 AnchorRole = Literal["output", "input"]
@@ -54,9 +59,50 @@ def _json_float_list(arr: np.ndarray) -> list[float | None]:
     return result
 
 
+def _append_unique(items: list[str], value: str) -> None:
+    """保持顺序地追加不重复的字符串条目。"""
+    if value not in items:
+        items.append(value)
+
+
+def _validate_json_value(value: object, path: str) -> object:
+    """校验工况值树仅含 JSON 兼容标量与容器，防止不可序列化或可变对象渗入。"""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} 包含非有限浮点值：{value}")
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(_validate_json_value(item, f"{path}[{idx}]") for idx, item in enumerate(value))
+    if isinstance(value, Mapping):
+        return _validate_json_mapping(value, path)
+    raise ValueError(f"{path} 包含非 JSON 兼容类型：{type(value).__name__}")
+
+
+def _validate_json_mapping(mapping: Mapping[str, object], path: str) -> dict[str, object]:
+    """校验字典键为非空字符串且值满足 JSON 兼容约束。"""
+    checked: dict[str, object] = {}
+    for key, val in mapping.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{path} 的键必须为非空字符串：{key!r}")
+        checked[key] = _validate_json_value(val, f"{path}.{key}")
+    return checked
+
+
+def _validate_operating_condition(raw: object) -> Mapping[str, object]:
+    """校验并深度冻结 operating_condition 映射。"""
+    if raw is None:
+        return freeze_value({})  # type: ignore[return-value]
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"operating_condition 必须为映射类型：{type(raw).__name__}")
+    validated = _validate_json_mapping(raw, "operating_condition")
+    return freeze_value(validated)  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class MissingInterval:
-    """记录显式缺失、无效样本、时间戳缺口、断点或对齐失配区间。"""
+    """记录显式缺失、无效样本、时间戳缺口、断点、对齐失配或歧义区间。"""
 
     start_time: float | None
     end_time: float | None
@@ -83,7 +129,7 @@ class MissingInterval:
 
 @dataclass(frozen=True)
 class AlignmentReport:
-    """记录跨通道时间对齐方式、参数及匹配/丢弃/插值统计。"""
+    """记录跨通道时间对齐方式、有效参数及匹配/丢弃/插值统计。"""
 
     method: AlignmentMethod
     anchor_channel: str
@@ -144,10 +190,16 @@ class IOValidationResult:
     validation_id: str
     run_id: str
     experiment_name: str
+    method: str
+    algorithm_version: str
     dataset_id: str | None
     source_ref: str
     session: Session
     window_snapshot_id: str
+    window_selection: Mapping[str, object]
+    window_time_range: tuple[float, float] | None
+    boundaries: tuple[SessionBoundary, ...]
+    channel_definitions: Mapping[str, Channel]
     channel_map_ref: str | None
     loop_mode: LoopMode
     operating_condition: Mapping[str, object]
@@ -161,18 +213,32 @@ class IOValidationResult:
     reference: ValidatedSignal | None
     alignment: AlignmentReport
     missing_intervals: tuple[MissingInterval, ...]
+    valid_fraction: float | None
+    coverage: float | None
+    coverage_computable: bool
     quality_flags: tuple[QualityFlag, ...]
     degradation_reasons: tuple[str, ...]
     limitations: tuple[str, ...]
     created_at: str
 
     def __post_init__(self) -> None:
-        """深度冻结工况映射与序列字段。"""
+        """深度冻结工况、窗口选择、通道定义与序列字段。"""
         object.__setattr__(
             self,
             "operating_condition",
-            freeze_value(dict(self.operating_condition)),
+            _validate_operating_condition(self.operating_condition),
         )
+        object.__setattr__(
+            self,
+            "window_selection",
+            freeze_value(dict(self.window_selection)),
+        )
+        object.__setattr__(
+            self,
+            "channel_definitions",
+            MappingProxyType(dict(self.channel_definitions)),
+        )
+        object.__setattr__(self, "boundaries", tuple(self.boundaries))
         object.__setattr__(self, "missing_intervals", tuple(self.missing_intervals))
         object.__setattr__(self, "quality_flags", tuple(self.quality_flags))
         object.__setattr__(self, "degradation_reasons", tuple(self.degradation_reasons))
@@ -184,10 +250,20 @@ class IOValidationResult:
             "validation_id": self.validation_id,
             "run_id": self.run_id,
             "experiment_name": self.experiment_name,
+            "method": self.method,
+            "algorithm_version": self.algorithm_version,
             "dataset_id": self.dataset_id,
             "source_ref": self.source_ref,
             "session": self.session.to_dict(),
             "window_snapshot_id": self.window_snapshot_id,
+            "window_selection": thaw_value(self.window_selection),
+            "window_time_range": (
+                list(self.window_time_range) if self.window_time_range is not None else None
+            ),
+            "boundaries": [b.to_dict() for b in self.boundaries],
+            "channel_definitions": {
+                cid: ch.to_dict() for cid, ch in self.channel_definitions.items()
+            },
             "channel_map_ref": self.channel_map_ref,
             "loop_mode": self.loop_mode,
             "operating_condition": thaw_value(self.operating_condition),
@@ -203,6 +279,9 @@ class IOValidationResult:
             "reference": self.reference.to_dict() if self.reference is not None else None,
             "alignment": self.alignment.to_dict(),
             "missing_intervals": [item.to_dict() for item in self.missing_intervals],
+            "valid_fraction": self.valid_fraction,
+            "coverage": self.coverage,
+            "coverage_computable": self.coverage_computable,
             "quality_flags": list(self.quality_flags),
             "degradation_reasons": list(self.degradation_reasons),
             "limitations": list(self.limitations),
@@ -210,33 +289,44 @@ class IOValidationResult:
         }
 
 
-def _resolve_declaration(
-    channel: Channel,
-    channel_map: ChannelMap | None,
-) -> tuple[ChannelDeclaration, DeclarationSource]:
-    """按别名优先、变量路径次之匹配 TOML 声明，别名命中但路径冲突时报错。"""
-    if channel_map is not None:
-        by_alias = channel_map.channels.get(channel.channel_id)
-        if by_alias is not None:
-            if by_alias.variable != channel.variable:
-                raise ValueError(
-                    f"通道 {channel.channel_id} 的变量路径与 TOML 声明冲突："
-                    f"窗口为 {channel.variable}，TOML 为 {by_alias.variable}"
-                )
-            return (by_alias, "channel_map_alias")
+def _validate_channel_arg(value: object, name: str, *, required: bool) -> str | None:
+    """校验通道参数为非空字符串或 None，避免空串或非字符串逃逸到下游索引。"""
+    if value is None:
+        if required:
+            raise ValueError(f"{name} 必须为非空字符串")
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} 必须为非空字符串：{value!r}")
+    return value.strip()
 
-        by_var = [
-            decl for decl in channel_map.channels.values() if decl.variable == channel.variable
-        ]
-        if len(by_var) > 1:
-            raise ValueError(
-                f"变量路径 {channel.variable} 在 channels.toml 中存在多条匹配声明，"
-                f"无法唯一绑定通道 {channel.channel_id}"
-            )
-        if len(by_var) == 1:
-            return (by_var[0], "channel_map_variable")
 
-    fallback = ChannelDeclaration(
+def _validate_optional_non_negative(
+    value: float | None,
+    name: str,
+    *,
+    strictly_positive: bool = False,
+) -> float | None:
+    """校验可选数值参数为有限非负（或正）浮点数，捕获超大整数溢出。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为有限数值：{value}")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} 超出有限浮点范围：{value}") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} 必须为有限数值：{value}")
+    if strictly_positive and numeric <= 0.0:
+        raise ValueError(f"{name} 必须为正数：{value}")
+    if not strictly_positive and numeric < 0.0:
+        raise ValueError(f"{name} 不能为负数：{value}")
+    return numeric
+
+
+def _fallback_declaration(channel: Channel) -> ChannelDeclaration:
+    """无 TOML 声明匹配时由窗口元数据构造未确认的默认声明。"""
+    return ChannelDeclaration(
         alias=channel.channel_id,
         variable=channel.variable,
         name=channel.name,
@@ -247,70 +337,138 @@ def _resolve_declaration(
         confirmation_status="unconfirmed",
         role="unknown",
     )
-    return (fallback, "window_metadata")
+
+
+def _resolve_declaration(
+    channel: Channel,
+    channel_map: ChannelMap | None,
+) -> tuple[ChannelDeclaration, DeclarationSource]:
+    """按别名优先、变量路径次之匹配 TOML 声明，别名命中但路径冲突时报错。"""
+    if channel_map is None:
+        return (_fallback_declaration(channel), "window_metadata")
+
+    by_alias = channel_map.channels.get(channel.channel_id)
+    if by_alias is not None:
+        if by_alias.variable != channel.variable:
+            raise ValueError(
+                f"通道 {channel.channel_id} 的变量路径与 TOML 声明冲突："
+                f"窗口为 {channel.variable}，TOML 为 {by_alias.variable}"
+            )
+        return (by_alias, "channel_map_alias")
+
+    by_var = [decl for decl in channel_map.channels.values() if decl.variable == channel.variable]
+    if len(by_var) > 1:
+        raise ValueError(
+            f"变量路径 {channel.variable} 在 channels.toml 中存在多条匹配声明，"
+            f"无法唯一绑定通道 {channel.channel_id}"
+        )
+    if len(by_var) == 1:
+        return (by_var[0], "channel_map_variable")
+    return (_fallback_declaration(channel), "window_metadata")
+
+
+def _check_metadata_conflict(
+    channel: Channel,
+    decl: ChannelDeclaration,
+    decl_src: DeclarationSource,
+    reasons: list[str],
+    limitations: list[str],
+) -> None:
+    """核对 TOML 声明与窗口通道的 unit/quantity 是否冲突，冲突时显式降级。"""
+    if decl_src == "window_metadata":
+        return
+    if channel.unit is not None and decl.unit is not None and channel.unit != decl.unit:
+        _append_unique(reasons, "channel_metadata_conflict")
+        limitations.append(
+            f"通道 {channel.channel_id} 单位冲突：窗口为 {channel.unit}，TOML 声明为 {decl.unit}。"
+        )
+    if (
+        channel.quantity is not None
+        and decl.quantity is not None
+        and channel.quantity != decl.quantity
+    ):
+        _append_unique(reasons, "channel_metadata_conflict")
+        limitations.append(
+            f"通道 {channel.channel_id} 量纲冲突："
+            f"窗口为 {channel.quantity}，TOML 声明为 {decl.quantity}。"
+        )
+
+
+@dataclass(frozen=True)
+class _SegmentContext:
+    """封装窗口连续段编号、全量断点时间戳与不可定位断点标记。"""
+
+    seq_to_seg: Mapping[int, int]
+    discont_ts: tuple[float, ...]
+    has_discontinuity: bool
+    unlocated_discontinuity: bool
 
 
 @dataclass(frozen=True)
 class _ValidPoint:
-    """单条已排序的有效样本点，携带所属连续段编号。"""
+    """单条按时间与到达顺序排列的有效样本点，记录所属段号与同时间戳序号。"""
 
     timestamp: float
     raw_value: SampleValue
     segment_id: int
+    batch_seq: int
+    point_idx: int
+    occ_idx: int
 
 
 @dataclass(frozen=True)
 class _AlignedPick:
-    """对齐到单个基准时间戳后的采样或插值结果。"""
+    """对齐到单个基准时间戳后的采样或插值结果及消费的源点索引。"""
 
     raw_value: SampleValue | None
     physical_value: float
     source_timestamp: float
     interpolated: bool
+    used_indices: tuple[int, ...] = ()
 
 
-def _validate_optional_non_negative(
-    value: float | None,
-    name: str,
-    *,
-    strictly_positive: bool = False,
-) -> float | None:
-    """校验可选数值参数为有限非负（或正）浮点数。"""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} 必须为有限数值：{value}")
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise ValueError(f"{name} 必须为有限数值：{value}")
-    if strictly_positive and numeric <= 0.0:
-        raise ValueError(f"{name} 必须为正数：{value}")
-    if not strictly_positive and numeric < 0.0:
-        raise ValueError(f"{name} 不能为负数：{value}")
-    return numeric
+@dataclass(frozen=True)
+class _ChannelPoints:
+    """缓存单通道的有效样本列表、时间戳索引与显式缺失/无效时间戳。"""
+
+    points: list[_ValidPoint]
+    timestamps: list[float]
+    by_seg_ts: Mapping[tuple[int, float], list[_ValidPoint]]
+    bad_ts: list[float]
 
 
-def _build_segment_map(window: Window) -> tuple[dict[int, int], tuple[float, ...]]:
-    """根据窗口断点构建 batch_seq 到连续段编号的映射及独立断点时间戳列表。"""
-    discont_seqs = {
-        b.batch_seq
-        for b in window.boundaries
-        if b.kind == "discontinuous" and b.batch_seq is not None
-    }
+def _build_segment_context(window: Window) -> _SegmentContext:
+    """基于窗口全部 discontinuous 边界与 spanned_batch_seqs 构建连续段与断点屏障。"""
+    discont_boundaries = [b for b in window.boundaries if b.kind == "discontinuous"]
+    has_discontinuity = bool(discont_boundaries)
+    discont_seqs = {b.batch_seq for b in discont_boundaries if b.batch_seq is not None}
     discont_ts = tuple(
-        sorted(
-            b.timestamp
-            for b in window.boundaries
-            if b.kind == "discontinuous" and b.batch_seq is None and b.timestamp is not None
-        )
+        sorted(b.timestamp for b in discont_boundaries if b.timestamp is not None)
     )
+
+    timeline_seqs = window.spanned_batch_seqs if window.spanned_batch_seqs else window.batch_seqs
     seq_to_seg: dict[int, int] = {}
     seg_id = 0
-    for seq in window.batch_seqs:
+    for seq in timeline_seqs:
         if seq in discont_seqs:
             seg_id += 1
         seq_to_seg[seq] = seg_id
-    return (seq_to_seg, discont_ts)
+    for seq in window.batch_seqs:
+        if seq in seq_to_seg:
+            continue
+        seg_id += int(seq in discont_seqs)
+        seq_to_seg[seq] = seg_id
+
+    unlocated = any(
+        b.timestamp is None and (b.batch_seq is None or b.batch_seq not in seq_to_seg)
+        for b in discont_boundaries
+    )
+    return _SegmentContext(
+        seq_to_seg=seq_to_seg,
+        discont_ts=discont_ts,
+        has_discontinuity=has_discontinuity,
+        unlocated_discontinuity=unlocated,
+    )
 
 
 def _crosses_discontinuity(
@@ -327,160 +485,296 @@ def _crosses_discontinuity(
     return any(low < b_ts <= high for b_ts in discont_ts)
 
 
-def _extract_valid_points(
+def _extract_channel_points(
     series: ChannelSeries,
     seq_to_seg: Mapping[int, int],
-) -> tuple[list[_ValidPoint], list[float]]:
-    """提取按时间排序的有效样本点，以及所有显式缺失/无效样本的时间戳列表。"""
+) -> _ChannelPoints:
+    """提取按时间与到达顺序稳定排序的有效样本，并按 (段号, 时间戳) 编号。"""
     valid_np = series.to_numpy(valid_only=True)
     valid_ts = [float(ts) for ts in valid_np["timestamps"].tolist()]
     valid_seqs = [int(seq) for seq in valid_np["batch_seqs"].tolist()]
     valid_raw = list(series.valid_raw_values())
 
-    points = [
-        _ValidPoint(timestamp=ts, raw_value=val, segment_id=seq_to_seg.get(seq, 0))
-        for ts, val, seq in zip(valid_ts, valid_raw, valid_seqs, strict=True)
+    staged = [
+        (ts, idx, val, seq_to_seg.get(seq, 0), seq)
+        for idx, (ts, val, seq) in enumerate(
+            zip(valid_ts, valid_raw, valid_seqs, strict=True)
+        )
     ]
-    points.sort(key=lambda item: item.timestamp)
+    staged.sort(key=lambda item: (item[0], item[1]))
+
+    points: list[_ValidPoint] = []
+    by_seg_ts: dict[tuple[int, float], list[_ValidPoint]] = {}
+    for point_idx, (ts, _orig_idx, val, seg_id, batch_seq) in enumerate(staged):
+        group = by_seg_ts.setdefault((seg_id, ts), [])
+        pt = _ValidPoint(
+            timestamp=ts,
+            raw_value=val,
+            segment_id=seg_id,
+            batch_seq=batch_seq,
+            point_idx=point_idx,
+            occ_idx=len(group),
+        )
+        group.append(pt)
+        points.append(pt)
 
     all_np = series.to_numpy(valid_only=False)
-    all_ts = all_np["timestamps"].tolist()
-    valid_mask = all_np["valid"].tolist()
-    missing_mask = all_np["missing"].tolist()
     bad_ts = sorted(
         float(ts)
-        for ts, is_valid, is_missing in zip(all_ts, valid_mask, missing_mask, strict=True)
+        for ts, is_valid, is_missing in zip(
+            all_np["timestamps"].tolist(),
+            all_np["valid"].tolist(),
+            all_np["missing"].tolist(),
+            strict=True,
+        )
         if is_missing or not is_valid
     )
-    return (points, bad_ts)
+    return _ChannelPoints(
+        points=points,
+        timestamps=[pt.timestamp for pt in points],
+        by_seg_ts=by_seg_ts,
+        bad_ts=bad_ts,
+    )
 
 
 def _scale_raw_value(raw: SampleValue, declaration: ChannelDeclaration) -> float:
-    """按物理换算公式 physical = raw * scale + offset 计算物理值。"""
-    return float(raw) * declaration.scale + declaration.offset
+    """按物理换算公式 physical = raw * scale + offset 计算物理值，拦截浮点溢出。"""
+    try:
+        numeric = float(raw) * declaration.scale + declaration.offset
+    except OverflowError as exc:
+        raise ValueError(f"通道 {declaration.alias} 原始值换算超出有限浮点范围：{raw}") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"通道 {declaration.alias} 换算结果非有限数值：{numeric}")
+    return numeric
 
 
 def _pick_exact(
-    target_ts: float,
-    target_seg: int,
-    points: Sequence[_ValidPoint],
-    timestamps: Sequence[float],
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
     decl: ChannelDeclaration,
-    discont_ts: tuple[float, ...],
-) -> _AlignedPick | None:
-    """精确匹配相同时间戳且同连续段的原始样本。"""
-    idx = bisect.bisect_left(timestamps, target_ts)
-    while idx < len(points) and points[idx].timestamp == target_ts:
-        pt = points[idx]
-        crossed = _crosses_discontinuity(
-            target_ts, target_seg, pt.timestamp, pt.segment_id, discont_ts
-        )
-        if not crossed:
-            return _AlignedPick(
-                raw_value=pt.raw_value,
-                physical_value=_scale_raw_value(pt.raw_value, decl),
-                source_timestamp=pt.timestamp,
-                interpolated=False,
-            )
-        idx += 1
-    return None
+    seg_ctx: _SegmentContext,
+) -> tuple[_AlignedPick | None, str]:
+    """在完整等时间戳组内按段号与出现序号配对，不静默复用首条。"""
+    group = ch_pts.by_seg_ts.get((anchor_pt.segment_id, anchor_pt.timestamp), ())
+    if not group or anchor_pt.occ_idx >= len(group):
+        return (None, "unmatched_alignment")
+    pt = group[anchor_pt.occ_idx]
+    if seg_ctx.unlocated_discontinuity and pt.batch_seq != anchor_pt.batch_seq:
+        return (None, "unmatched_alignment")
+    return (
+        _AlignedPick(
+            raw_value=pt.raw_value,
+            physical_value=_scale_raw_value(pt.raw_value, decl),
+            source_timestamp=pt.timestamp,
+            interpolated=False,
+            used_indices=(pt.point_idx,),
+        ),
+        "",
+    )
+
+
+def _collect_nearest_candidates(
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
+    tolerance: float,
+    seg_ctx: _SegmentContext,
+) -> list[_ValidPoint]:
+    """扫描容差窗口内所有同连续段且不跨越断点的候选点。"""
+    lo = bisect.bisect_left(ch_pts.timestamps, anchor_pt.timestamp - tolerance - 1e-12)
+    hi = bisect.bisect_right(ch_pts.timestamps, anchor_pt.timestamp + tolerance + 1e-12)
+    eligible: list[_ValidPoint] = []
+    for pt in ch_pts.points[lo:hi]:
+        if abs(pt.timestamp - anchor_pt.timestamp) > tolerance + 1e-12:
+            continue
+        if _crosses_discontinuity(
+            anchor_pt.timestamp,
+            anchor_pt.segment_id,
+            pt.timestamp,
+            pt.segment_id,
+            seg_ctx.discont_ts,
+        ):
+            continue
+        eligible.append(pt)
+    return eligible
 
 
 def _pick_nearest(
-    target_ts: float,
-    target_seg: int,
-    points: Sequence[_ValidPoint],
-    timestamps: Sequence[float],
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
     decl: ChannelDeclaration,
     tolerance: float,
-    discont_ts: tuple[float, ...],
-) -> _AlignedPick | None:
-    """在容差内选择不跨越断点的最近原始样本，保留其真实源时间戳与原值。"""
-    pos = bisect.bisect_left(timestamps, target_ts)
-    candidates: list[tuple[float, _ValidPoint]] = []
-    for idx in (pos - 1, pos):
-        if idx < 0 or idx >= len(points):
-            continue
-        pt = points[idx]
-        diff = abs(pt.timestamp - target_ts)
-        crossed = _crosses_discontinuity(
-            target_ts, target_seg, pt.timestamp, pt.segment_id, discont_ts
-        )
-        if diff <= tolerance + 1e-12 and not crossed:
-            candidates.append((diff, pt))
-    if not candidates:
-        return None
-    _, best = min(candidates, key=lambda item: (item[0], item[1].timestamp))
-    return _AlignedPick(
-        raw_value=best.raw_value,
-        physical_value=_scale_raw_value(best.raw_value, decl),
-        source_timestamp=best.timestamp,
-        interpolated=False,
+    seg_ctx: _SegmentContext,
+) -> tuple[_AlignedPick | None, str]:
+    """检查完整等时间戳组与容差内全部候选，处理等距歧义与跨段重复时间戳。"""
+    if seg_ctx.unlocated_discontinuity:
+        return _pick_exact(anchor_pt, ch_pts, decl, seg_ctx)
+
+    exact_group = ch_pts.by_seg_ts.get((anchor_pt.segment_id, anchor_pt.timestamp), ())
+    if exact_group:
+        if anchor_pt.occ_idx < len(exact_group):
+            pt = exact_group[anchor_pt.occ_idx]
+            return (
+                _AlignedPick(
+                    raw_value=pt.raw_value,
+                    physical_value=_scale_raw_value(pt.raw_value, decl),
+                    source_timestamp=pt.timestamp,
+                    interpolated=False,
+                    used_indices=(pt.point_idx,),
+                ),
+                "",
+            )
+        return (None, "unmatched_alignment")
+
+    eligible = _collect_nearest_candidates(anchor_pt, ch_pts, tolerance, seg_ctx)
+    if not eligible:
+        return (None, "unmatched_alignment")
+
+    min_diff = min(abs(pt.timestamp - anchor_pt.timestamp) for pt in eligible)
+    best = [
+        pt
+        for pt in eligible
+        if abs(abs(pt.timestamp - anchor_pt.timestamp) - min_diff) <= 1e-12
+    ]
+    distinct_ts = {pt.timestamp for pt in best}
+    if len(distinct_ts) > 1:
+        return (None, "ambiguous_alignment")
+    if anchor_pt.occ_idx >= len(best):
+        return (None, "unmatched_alignment")
+
+    pt = best[anchor_pt.occ_idx]
+    return (
+        _AlignedPick(
+            raw_value=pt.raw_value,
+            physical_value=_scale_raw_value(pt.raw_value, decl),
+            source_timestamp=pt.timestamp,
+            interpolated=False,
+            used_indices=(pt.point_idx,),
+        ),
+        "",
     )
+
+
+def _find_segment_brackets(
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
+) -> tuple[list[_ValidPoint], list[_ValidPoint]]:
+    """在同连续段内寻找严格包围 target_ts 的左右最近等时间戳组。"""
+    lo = bisect.bisect_left(ch_pts.timestamps, anchor_pt.timestamp)
+    hi = bisect.bisect_right(ch_pts.timestamps, anchor_pt.timestamp)
+
+    left_ts: float | None = None
+    for idx in range(lo - 1, -1, -1):
+        pt = ch_pts.points[idx]
+        if pt.segment_id == anchor_pt.segment_id:
+            left_ts = pt.timestamp
+            break
+
+    right_ts: float | None = None
+    for idx in range(hi, len(ch_pts.points)):
+        pt = ch_pts.points[idx]
+        if pt.segment_id == anchor_pt.segment_id:
+            right_ts = pt.timestamp
+            break
+
+    left_group = (
+        list(ch_pts.by_seg_ts.get((anchor_pt.segment_id, left_ts), ()))
+        if left_ts is not None
+        else []
+    )
+    right_group = (
+        list(ch_pts.by_seg_ts.get((anchor_pt.segment_id, right_ts), ()))
+        if right_ts is not None
+        else []
+    )
+    return (left_group, right_group)
 
 
 def _pick_linear(
-    target_ts: float,
-    target_seg: int,
-    points: Sequence[_ValidPoint],
-    timestamps: Sequence[float],
-    bad_ts: Sequence[float],
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
     decl: ChannelDeclaration,
     max_gap: float | None,
-    discont_ts: tuple[float, ...],
-) -> _AlignedPick | None:
-    """在相邻有效点间线性插值，命中原样则保留原值，绝不跨越断点或显式缺失点。"""
-    exact = _pick_exact(target_ts, target_seg, points, timestamps, decl, discont_ts)
-    if exact is not None:
-        return exact
+    seg_ctx: _SegmentContext,
+) -> tuple[_AlignedPick | None, str]:
+    """优先同段等时间戳配对；插值时严格校验断点、显式缺失、max_gap 与端点唯一性。"""
+    exact_group = ch_pts.by_seg_ts.get((anchor_pt.segment_id, anchor_pt.timestamp), ())
+    if exact_group:
+        return _pick_exact(anchor_pt, ch_pts, decl, seg_ctx)
+    if seg_ctx.unlocated_discontinuity:
+        return (None, "unmatched_alignment")
 
-    pos = bisect.bisect_left(timestamps, target_ts)
-    if pos <= 0 or pos >= len(points):
-        return None
-    left = points[pos - 1]
-    right = points[pos]
-    if left.timestamp >= right.timestamp:
-        return None
-    if max_gap is not None and (right.timestamp - left.timestamp) > max_gap + 1e-12:
-        return None
-    if _crosses_discontinuity(
-        left.timestamp, left.segment_id, right.timestamp, right.segment_id, discont_ts
-    ):
-        return None
-    if _crosses_discontinuity(
-        target_ts, target_seg, left.timestamp, left.segment_id, discont_ts
-    ):
-        return None
-    if any(left.timestamp < ts < right.timestamp for ts in bad_ts):
-        return None
+    left_group, right_group = _find_segment_brackets(anchor_pt, ch_pts)
+    if not left_group or not right_group:
+        return (None, "unmatched_alignment")
 
-    ratio = (target_ts - left.timestamp) / (right.timestamp - left.timestamp)
-    left_phys = _scale_raw_value(left.raw_value, decl)
-    right_phys = _scale_raw_value(right.raw_value, decl)
+    left_ts = left_group[0].timestamp
+    right_ts = right_group[0].timestamp
+    if max_gap is not None and (right_ts - left_ts) > max_gap + 1e-12:
+        return (None, "unmatched_alignment")
+    if _crosses_discontinuity(
+        left_ts, anchor_pt.segment_id, right_ts, anchor_pt.segment_id, seg_ctx.discont_ts
+    ):
+        return (None, "unmatched_alignment")
+    if any(left_ts < ts < right_ts for ts in ch_pts.bad_ts):
+        return (None, "unmatched_alignment")
+
+    left_vals = {_scale_raw_value(pt.raw_value, decl) for pt in left_group}
+    right_vals = {_scale_raw_value(pt.raw_value, decl) for pt in right_group}
+    if len(left_vals) > 1 or len(right_vals) > 1:
+        return (None, "ambiguous_alignment")
+
+    left_phys = next(iter(left_vals))
+    right_phys = next(iter(right_vals))
+    ratio = (anchor_pt.timestamp - left_ts) / (right_ts - left_ts)
     interp_phys = left_phys + ratio * (right_phys - left_phys)
-    return _AlignedPick(
-        raw_value=None,
-        physical_value=interp_phys,
-        source_timestamp=float("nan"),
-        interpolated=True,
+    used = tuple(pt.point_idx for pt in (*left_group, *right_group))
+    return (
+        _AlignedPick(
+            raw_value=None,
+            physical_value=interp_phys,
+            source_timestamp=float("nan"),
+            interpolated=True,
+            used_indices=used,
+        ),
+        "",
     )
+
+
+def _select_pick(
+    *,
+    method: AlignmentMethod,
+    anchor_pt: _ValidPoint,
+    ch_pts: _ChannelPoints,
+    decl: ChannelDeclaration,
+    tolerance: float | None,
+    max_gap: float | None,
+    seg_ctx: _SegmentContext,
+) -> tuple[_AlignedPick | None, str]:
+    """按对齐方式分发单点匹配或线性插值。"""
+    if method == "exact":
+        return _pick_exact(anchor_pt, ch_pts, decl, seg_ctx)
+    if method == "nearest":
+        assert tolerance is not None
+        return _pick_nearest(anchor_pt, ch_pts, decl, tolerance, seg_ctx)
+    return _pick_linear(anchor_pt, ch_pts, decl, max_gap, seg_ctx)
 
 
 def _align_row_for_anchor(
     *,
     anchor_pt: _ValidPoint,
     anchor_channel: str,
-    extracted: Mapping[str, tuple[list[_ValidPoint], list[float], list[float]]],
+    extracted: Mapping[str, _ChannelPoints],
     declarations: Mapping[str, tuple[ChannelDeclaration, DeclarationSource]],
     method: AlignmentMethod,
     tolerance: float | None,
     max_gap: float | None,
-    discont_ts: tuple[float, ...],
-) -> tuple[dict[str, _AlignedPick], list[str]]:
-    """为单个基准样本对齐所有通道，返回对齐结果与失配通道列表。"""
+    seg_ctx: _SegmentContext,
+) -> tuple[dict[str, _AlignedPick], list[str], str]:
+    """为单个基准样本对齐所有参与通道，返回对齐结果、失配通道列表及原因。"""
     row_picks: dict[str, _AlignedPick] = {}
     failed_cids: list[str] = []
-    for cid, (pts, ts_list, bad_ts) in extracted.items():
+    fail_reason = "unmatched_alignment"
+    for cid, ch_pts in extracted.items():
         decl = declarations[cid][0]
         if cid == anchor_channel:
             row_picks[cid] = _AlignedPick(
@@ -488,25 +782,51 @@ def _align_row_for_anchor(
                 physical_value=_scale_raw_value(anchor_pt.raw_value, decl),
                 source_timestamp=anchor_pt.timestamp,
                 interpolated=False,
+                used_indices=(anchor_pt.point_idx,),
             )
             continue
-        pick = _select_pick(
+        pick, reason = _select_pick(
             method=method,
-            target_ts=anchor_pt.timestamp,
-            target_seg=anchor_pt.segment_id,
-            points=pts,
-            timestamps=ts_list,
-            bad_ts=bad_ts,
+            anchor_pt=anchor_pt,
+            ch_pts=ch_pts,
             decl=decl,
             tolerance=tolerance,
             max_gap=max_gap,
-            discont_ts=discont_ts,
+            seg_ctx=seg_ctx,
         )
         if pick is None:
             failed_cids.append(cid)
-        else:
-            row_picks[cid] = pick
-    return (row_picks, failed_cids)
+            fail_reason = reason if reason == "ambiguous_alignment" else fail_reason
+            continue
+        row_picks[cid] = pick
+    return (row_picks, failed_cids, fail_reason)
+
+
+def _collect_unconsumed_non_anchor(
+    anchor_channel: str,
+    extracted: Mapping[str, _ChannelPoints],
+    consumed_by_cid: Mapping[str, set[int]],
+) -> list[MissingInterval]:
+    """统计非基准通道未被任何对齐行消费的有效样本，纳入 dropped 与 missing_intervals。"""
+    intervals: list[MissingInterval] = []
+    for cid, ch_pts in extracted.items():
+        if cid == anchor_channel:
+            continue
+        used = consumed_by_cid[cid]
+        for pt in ch_pts.points:
+            if pt.point_idx in used:
+                continue
+            intervals.append(
+                MissingInterval(
+                    start_time=pt.timestamp,
+                    end_time=pt.timestamp,
+                    reason="unmatched_alignment",
+                    channel_ids=(cid,),
+                    missing_count_known=True,
+                    missing_count=1,
+                )
+            )
+    return intervals
 
 
 def _align_signals(
@@ -517,23 +837,22 @@ def _align_signals(
     method: AlignmentMethod,
     tolerance: float | None,
     max_gap: float | None,
-    seq_to_seg: Mapping[int, int],
-    discont_ts: tuple[float, ...],
+    seg_ctx: _SegmentContext,
 ) -> tuple[np.ndarray, dict[str, ValidatedSignal], AlignmentReport, list[MissingInterval]]:
-    """按指定方式将所有参与通道对齐到基准时间轴，并返回未匹配区间记录。"""
-    extracted: dict[str, tuple[list[_ValidPoint], list[float], list[float]]] = {}
-    for cid, series in series_by_id.items():
-        pts, bad_ts = _extract_valid_points(series, seq_to_seg)
-        extracted[cid] = (pts, [pt.timestamp for pt in pts], bad_ts)
-
-    anchor_points = extracted[anchor_channel][0]
+    """按指定方式将所有参与通道对齐到基准时间轴，记录基准与非基准通道未匹配样本。"""
+    extracted = {
+        cid: _extract_channel_points(series, seg_ctx.seq_to_seg)
+        for cid, series in series_by_id.items()
+    }
+    anchor_points = extracted[anchor_channel].points
     aligned_ts: list[float] = []
     picks_by_cid: dict[str, list[_AlignedPick]] = {cid: [] for cid in series_by_id}
+    consumed_by_cid: dict[str, set[int]] = {cid: set() for cid in series_by_id}
     unmatched_intervals: list[MissingInterval] = []
     interpolated_count = 0
 
     for anchor_pt in anchor_points:
-        row_picks, failed_cids = _align_row_for_anchor(
+        row_picks, failed_cids, fail_reason = _align_row_for_anchor(
             anchor_pt=anchor_pt,
             anchor_channel=anchor_channel,
             extracted=extracted,
@@ -541,14 +860,14 @@ def _align_signals(
             method=method,
             tolerance=tolerance,
             max_gap=max_gap,
-            discont_ts=discont_ts,
+            seg_ctx=seg_ctx,
         )
         if failed_cids:
             unmatched_intervals.append(
                 MissingInterval(
                     start_time=anchor_pt.timestamp,
                     end_time=anchor_pt.timestamp,
-                    reason="unmatched_alignment",
+                    reason=fail_reason,
                     channel_ids=tuple(failed_cids),
                     missing_count_known=True,
                     missing_count=1,
@@ -559,7 +878,13 @@ def _align_signals(
         aligned_ts.append(anchor_pt.timestamp)
         for cid, pick in row_picks.items():
             picks_by_cid[cid].append(pick)
+            consumed_by_cid[cid].update(pick.used_indices)
             interpolated_count += int(pick.interpolated)
+
+    non_anchor_unmatched = _collect_unconsumed_non_anchor(
+        anchor_channel, extracted, consumed_by_cid
+    )
+    all_unmatched = [*unmatched_intervals, *non_anchor_unmatched]
 
     signals: dict[str, ValidatedSignal] = {}
     for cid, picks in picks_by_cid.items():
@@ -580,48 +905,119 @@ def _align_signals(
     report = AlignmentReport(
         method=method,
         anchor_channel=anchor_channel,
-        tolerance=tolerance,
-        max_gap=max_gap,
+        tolerance=tolerance if method == "nearest" else None,
+        max_gap=max_gap if method == "linear" else None,
         matched_count=len(aligned_ts),
-        dropped_count=len(unmatched_intervals),
+        dropped_count=len(all_unmatched),
         interpolated_count=interpolated_count,
     )
-    return (_readonly_array(aligned_ts, np.float64), signals, report, unmatched_intervals)
+    return (_readonly_array(aligned_ts, np.float64), signals, report, all_unmatched)
 
 
-def _select_pick(
-    *,
-    method: AlignmentMethod,
-    target_ts: float,
-    target_seg: int,
-    points: Sequence[_ValidPoint],
-    timestamps: Sequence[float],
-    bad_ts: Sequence[float],
-    decl: ChannelDeclaration,
-    tolerance: float | None,
-    max_gap: float | None,
-    discont_ts: tuple[float, ...],
-) -> _AlignedPick | None:
-    """按对齐策略分发单点匹配或线性插值。"""
-    if method == "exact":
-        return _pick_exact(target_ts, target_seg, points, timestamps, decl, discont_ts)
-    if method == "nearest":
-        assert tolerance is not None
-        return _pick_nearest(
-            target_ts, target_seg, points, timestamps, decl, tolerance, discont_ts
+def _grid_missing_intervals(
+    cid: str,
+    series: ChannelSeries,
+    ts_list: Sequence[float],
+    start_bound: float | None,
+    end_bound: float | None,
+    last_n: int | None,
+) -> list[MissingInterval]:
+    """按窗口期望采样网格计算首部、中部与尾部未记录时间戳缺口，与 coverage 口径一致。"""
+    grid = sampling_grid_bounds(series, start_bound, end_bound, last_n)
+    if grid is None:
+        return []
+    origin, k_min, k_max, _expected = grid
+    interval = series.channel.expected_interval
+    assert interval is not None
+
+    slot_min_ts: dict[int, float] = {}
+    slot_max_ts: dict[int, float] = {}
+    for ts in ts_list:
+        k = round((ts - origin) / interval)
+        if k < k_min or k > k_max:
+            continue
+        slot_min_ts[k] = min(ts, slot_min_ts[k]) if k in slot_min_ts else ts
+        slot_max_ts[k] = max(ts, slot_max_ts[k]) if k in slot_max_ts else ts
+
+    gaps: list[MissingInterval] = []
+    run_start: int | None = None
+    for k in range(k_min, k_max + 2):
+        present = k <= k_max and k in slot_min_ts
+        if not present and k <= k_max:
+            run_start = k if run_start is None else run_start
+            continue
+        if run_start is None:
+            continue
+        run_end = k - 1
+        g_start = (
+            slot_max_ts[run_start - 1]
+            if (run_start - 1) in slot_max_ts
+            else origin + run_start * interval
         )
-    return _pick_linear(
-        target_ts, target_seg, points, timestamps, bad_ts, decl, max_gap, discont_ts
+        g_end = (
+            slot_min_ts[run_end + 1]
+            if (run_end + 1) in slot_min_ts
+            else origin + run_end * interval
+        )
+        gaps.append(
+            MissingInterval(
+                start_time=g_start,
+                end_time=g_end,
+                reason="timestamp_gap",
+                channel_ids=(cid,),
+                missing_count_known=True,
+                missing_count=run_end - run_start + 1,
+            )
+        )
+        run_start = None
+    return gaps
+
+
+def _segment_interior_gaps(
+    cid: str,
+    interval: float,
+    ts_list: Sequence[float],
+    seq_list: Sequence[int],
+    seg_ctx: _SegmentContext,
+) -> list[MissingInterval]:
+    """存在已知断点时仅在同连续段相邻样本间推算缺口，绝不跨断点误报。"""
+    if seg_ctx.unlocated_discontinuity or len(ts_list) < 2:
+        return []
+    ordered = sorted(
+        zip(ts_list, [seg_ctx.seq_to_seg.get(seq, 0) for seq in seq_list], strict=True),
+        key=lambda item: item[0],
     )
+    gaps: list[MissingInterval] = []
+    for (t_prev, seg_prev), (t_next, seg_next) in zip(ordered, ordered[1:], strict=False):
+        if _crosses_discontinuity(t_prev, seg_prev, t_next, seg_next, seg_ctx.discont_ts):
+            continue
+        delta = t_next - t_prev
+        if delta <= interval * 1.5 + 1e-12:
+            continue
+        missing_slots = round(delta / interval) - 1
+        if missing_slots >= 1:
+            gaps.append(
+                MissingInterval(
+                    start_time=t_prev,
+                    end_time=t_next,
+                    reason="timestamp_gap",
+                    channel_ids=(cid,),
+                    missing_count_known=True,
+                    missing_count=missing_slots,
+                )
+            )
+    return gaps
 
 
 def _collect_channel_missing_intervals(
     cid: str,
     series: ChannelSeries,
-    seq_to_seg: Mapping[int, int],
-    discont_ts: tuple[float, ...],
+    seg_ctx: _SegmentContext,
+    start_bound: float | None,
+    end_bound: float | None,
+    last_n: int | None,
 ) -> list[MissingInterval]:
-    """收集单通道的显式缺失、无效样本以及按期望间隔推算的时间戳缺口。"""
+    """收集单通道的显式缺失、无效样本以及与覆盖率一致的时间戳缺口。"""
     intervals: list[MissingInterval] = []
     data = series.to_numpy(valid_only=False)
     ts_list = [float(ts) for ts in data["timestamps"].tolist()]
@@ -654,31 +1050,14 @@ def _collect_channel_missing_intervals(
             )
 
     interval = series.channel.expected_interval
-    if interval is None or len(ts_list) < 2:
+    if interval is None:
         return intervals
-
-    ordered = sorted(
-        zip(ts_list, [seq_to_seg.get(seq, 0) for seq in seq_list], strict=True),
-        key=lambda item: item[0],
-    )
-    for (t_prev, seg_prev), (t_next, seg_next) in zip(ordered, ordered[1:], strict=False):
-        if _crosses_discontinuity(t_prev, seg_prev, t_next, seg_next, discont_ts):
-            continue
-        delta = t_next - t_prev
-        if delta <= interval * 1.5 + 1e-12:
-            continue
-        missing_slots = round(delta / interval) - 1
-        if missing_slots >= 1:
-            intervals.append(
-                MissingInterval(
-                    start_time=t_prev,
-                    end_time=t_next,
-                    reason="timestamp_gap",
-                    channel_ids=(cid,),
-                    missing_count_known=True,
-                    missing_count=missing_slots,
-                )
-            )
+    if not seg_ctx.has_discontinuity:
+        intervals.extend(
+            _grid_missing_intervals(cid, series, ts_list, start_bound, end_bound, last_n)
+        )
+        return intervals
+    intervals.extend(_segment_interior_gaps(cid, interval, ts_list, seq_list, seg_ctx))
     return intervals
 
 
@@ -687,14 +1066,18 @@ def _collect_all_missing_intervals(
     series_by_id: Mapping[str, ChannelSeries],
     selected_ids: tuple[str, ...],
     unmatched_intervals: Sequence[MissingInterval],
-    seq_to_seg: Mapping[int, int],
-    discont_ts: tuple[float, ...],
+    seg_ctx: _SegmentContext,
+    start_bound: float | None,
+    end_bound: float | None,
+    last_n: int | None,
 ) -> tuple[MissingInterval, ...]:
-    """汇总各通道缺失/无效/时间戳缺口、窗口断点及对齐未匹配区间。"""
+    """汇总各参与通道缺失/无效/时间戳缺口、窗口断点及对齐未匹配区间。"""
     intervals: list[MissingInterval] = []
     for cid in selected_ids:
         intervals.extend(
-            _collect_channel_missing_intervals(cid, series_by_id[cid], seq_to_seg, discont_ts)
+            _collect_channel_missing_intervals(
+                cid, series_by_id[cid], seg_ctx, start_bound, end_bound, last_n
+            )
         )
     for boundary in window.boundaries:
         if boundary.kind == "discontinuous":
@@ -713,94 +1096,165 @@ def _collect_all_missing_intervals(
     return tuple(intervals)
 
 
-def _append_unique(items: list[str], value: str) -> None:
-    """保持顺序地追加不重复的字符串条目。"""
-    if value not in items:
-        items.append(value)
+@dataclass(frozen=True)
+class _RoleBinding:
+    """通道角色白名单校验后的有效绑定结果，被拒绝通道不进入后续对齐。"""
+
+    output_cid: str
+    actual_input_cid: str | None
+    reference_cid: str | None
+    reference_only: bool
+    align_cids: tuple[str, ...]
+    anchor_channel: str
 
 
-def _evaluate_input_binding(
+def _bind_channel_roles(
     *,
-    input_channel: str | None,
-    reference: ValidatedSignal | None,
-    signals: Mapping[str, ValidatedSignal],
+    output_cid: str,
+    input_cid: str | None,
+    ref_cid: str | None,
+    anchor: AnchorRole,
     loop_mode: LoopMode,
+    declarations: Mapping[str, tuple[ChannelDeclaration, DeclarationSource]],
     reasons: list[str],
     limitations: list[str],
-) -> tuple[ValidatedSignal | None, ValidatedSignal | None, bool]:
-    """区分对象实际输入与参考指令，拦截缺失输入或以参考指令冒充实际输入的情形。"""
-    if input_channel is None and reference is None:
+) -> _RoleBinding:
+    """在对齐前对输入、输出与参考通道做正向角色白名单校验并剔除被拒绝通道。"""
+    output_decl = declarations[output_cid][0]
+    if output_decl.role != "measured_output":
+        _append_unique(reasons, "invalid_output_role")
+        limitations.append(
+            f"输出通道 {output_cid} 声明角色为 {output_decl.role}（需为 measured_output），"
+            "不能确认其为对象测量输出。"
+        )
+
+    effective_ref_cid: str | None = None
+    if ref_cid is not None:
+        ref_decl = declarations[ref_cid][0]
+        if ref_decl.role == "reference_command":
+            effective_ref_cid = ref_cid
+        else:
+            _append_unique(reasons, "invalid_reference_role")
+            limitations.append(
+                f"参考通道 {ref_cid} 声明角色为 {ref_decl.role}（需为 reference_command），"
+                "已拒绝作为参考指令参与对齐。"
+            )
+
+    actual_input_cid, reference_only = _bind_input_role(
+        input_cid=input_cid,
+        effective_ref_cid=effective_ref_cid,
+        loop_mode=loop_mode,
+        declarations=declarations,
+        reasons=reasons,
+        limitations=limitations,
+    )
+
+    anchor_channel = output_cid
+    if anchor == "input":
+        if actual_input_cid is not None:
+            anchor_channel = actual_input_cid
+        else:
+            _append_unique(reasons, "anchor_fallback_to_output")
+            limitations.append(
+                "指定 anchor='input' 但输入通道未通过角色校验，已回退至输出通道作为对齐基准。"
+            )
+
+    align_cids = tuple(
+        dict.fromkeys(
+            cid for cid in (output_cid, actual_input_cid, effective_ref_cid) if cid is not None
+        )
+    )
+    return _RoleBinding(
+        output_cid=output_cid,
+        actual_input_cid=actual_input_cid,
+        reference_cid=effective_ref_cid,
+        reference_only=reference_only,
+        align_cids=align_cids,
+        anchor_channel=anchor_channel,
+    )
+
+
+def _bind_input_role(
+    *,
+    input_cid: str | None,
+    effective_ref_cid: str | None,
+    loop_mode: LoopMode,
+    declarations: Mapping[str, tuple[ChannelDeclaration, DeclarationSource]],
+    reasons: list[str],
+    limitations: list[str],
+) -> tuple[str | None, bool]:
+    """校验对象实际输入白名单（仅 plant_input），拦截缺失、参考指令或非对象输入角色。"""
+    if input_cid is None and effective_ref_cid is None:
         _append_unique(reasons, "missing_actual_input")
         limitations.append(
             "缺少对象实际输入通道，已降级为仅测量输出模式，不可直接用于对象输入输出辨识。"
         )
-        return (None, None, False)
+        return (None, False)
 
-    if input_channel is None and reference is not None:
+    if input_cid is None and effective_ref_cid is not None:
         _append_unique(reasons, "missing_actual_input")
         _append_unique(reasons, "reference_only_input")
         limitations.append(
-            f"未提供对象实际输入，仅有参考指令通道 {reference.channel_id}，"
-            "不能将其冒充对象实际输入。"
+            f"未提供对象实际输入，仅有参考指令通道 {effective_ref_cid}，不能将其冒充对象实际输入。"
         )
         if loop_mode == "closed_loop":
             limitations.append(
                 "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
             )
-        return (None, reference, True)
+        return (None, True)
 
-    assert input_channel is not None
-    candidate = signals[input_channel]
-    if candidate.declaration.role != "reference_command":
-        return (candidate, reference, False)
+    assert input_cid is not None
+    input_decl = declarations[input_cid][0]
+    if input_decl.role == "plant_input":
+        return (input_cid, False)
 
-    resolved_ref = reference if reference is not None else candidate
-    _append_unique(reasons, "reference_cannot_substitute_plant_input")
-    _append_unique(reasons, "reference_only_input")
+    if input_decl.role == "reference_command":
+        _append_unique(reasons, "reference_cannot_substitute_plant_input")
+        _append_unique(reasons, "reference_only_input")
+        _append_unique(reasons, "missing_actual_input")
+        limitations.append(
+            f"通道 {input_cid} 声明为参考指令（reference_command），"
+            "已拒绝冒充对象实际输入并从输入对齐中剔除。"
+        )
+        return (None, True)
+
+    _append_unique(reasons, "invalid_input_role")
     _append_unique(reasons, "missing_actual_input")
     limitations.append(
-        f"通道 {candidate.channel_id} 声明为参考指令（reference_command），"
-        "已拒绝冒充对象实际输入。"
+        f"输入通道 {input_cid} 声明角色为 {input_decl.role}（需为 plant_input），"
+        "已拒绝作为对象实际输入并从对齐中剔除。"
     )
-    return (None, resolved_ref, True)
+    return (None, effective_ref_cid is not None)
 
 
-def _evaluate_io_readiness(
+def _extract_window_bounds(window: Window) -> tuple[float | None, float | None, int | None]:
+    """从窗口 selection 元数据读取起止时间边界与 last_n。"""
+    raw_start = window.selection.get("start_time")
+    raw_end = window.selection.get("end_time")
+    raw_last_n = window.selection.get("last_n")
+    start_bound = raw_start if isinstance(raw_start, float) else None
+    end_bound = raw_end if isinstance(raw_end, float) else None
+    is_valid_last_n = isinstance(raw_last_n, int) and not isinstance(raw_last_n, bool)
+    last_n = raw_last_n if is_valid_last_n else None
+    return (start_bound, end_bound, last_n)
+
+
+def _append_signal_and_quality_limitations(
     *,
-    output_signal: ValidatedSignal,
-    input_channel: str | None,
-    reference_channel: str | None,
-    signals: Mapping[str, ValidatedSignal],
+    active_signals: Sequence[ValidatedSignal],
     loop_mode: LoopMode,
+    seg_ctx: _SegmentContext,
     align_report: AlignmentReport,
-    has_discontinuity: bool,
-) -> tuple[
-    ValidatedSignal | None,
-    ValidatedSignal | None,
-    bool,
-    IOStatus,
-    bool,
-    bool,
-    tuple[str, ...],
-    tuple[str, ...],
-]:
-    """判定实际输入有效性、显式降级原因与限制说明，禁止参考指令冒充实际输入。"""
-    reasons: list[str] = []
-    limitations: list[str] = []
-    initial_ref = signals[reference_channel] if reference_channel is not None else None
-    actual_input, reference, reference_only = _evaluate_input_binding(
-        input_channel=input_channel,
-        reference=initial_ref,
-        signals=signals,
-        loop_mode=loop_mode,
-        reasons=reasons,
-        limitations=limitations,
-    )
-
-    active_signals = [
-        sig for sig in (output_signal, actual_input, reference) if sig is not None
-    ]
+    coverage_computable: bool,
+    reasons: list[str],
+    limitations: list[str],
+) -> None:
+    """汇总单位、确认状态、回路模式、断点、对齐样本数与覆盖率可计算性限制。"""
+    seen_cids: set[str] = set()
     for sig in active_signals:
+        if sig.channel_id in seen_cids:
+            continue
+        seen_cids.add(sig.channel_id)
         if sig.unit is None:
             _append_unique(reasons, "unknown_unit")
             limitations.append(
@@ -813,17 +1267,25 @@ def _evaluate_io_readiness(
                 f"{sig.declaration.confirmation_status}（未确认），物理换算存在限制。"
             )
 
+    if loop_mode == "unknown":
+        _append_unique(reasons, "unknown_loop_mode")
+        limitations.append("未核对开环或闭环条件（loop_mode='unknown'），无法直接进入对象辨识。")
+    if seg_ctx.has_discontinuity:
+        _append_unique(reasons, "discontinuous_window")
+        limitations.append(
+            "窗口包含采样断点（discontinuous），已禁止跨断点插值与跨段匹配，覆盖率不可计算。"
+        )
+    if seg_ctx.unlocated_discontinuity:
+        _append_unique(reasons, "unlocated_discontinuity")
+        limitations.append("存在无法定位批次或时间戳的采样断点，已保守禁止跨点匹配与插值。")
     if align_report.matched_count == 0:
         _append_unique(reasons, "insufficient_aligned_samples")
         limitations.append("对齐后有效样本数为 0，无法支持对象辨识。")
-
-    if has_discontinuity:
-        limitations.append(
-            "窗口包含采样断点（discontinuous），已禁止跨断点插值并在 missing_intervals 中留痕。"
-        )
+    if not coverage_computable and not seg_ctx.has_discontinuity:
+        limitations.append("部分参与通道未声明期望采样间隔，无法计算窗口网格覆盖率与未记录缺口。")
     if align_report.dropped_count > 0:
         limitations.append(
-            f"时间对齐（{align_report.method}）丢弃了 {align_report.dropped_count} 个未匹配基准点，"
+            f"时间对齐（{align_report.method}）共有 {align_report.dropped_count} 条未匹配样本，"
             "详见 missing_intervals。"
         )
     if align_report.interpolated_count > 0:
@@ -832,19 +1294,56 @@ def _evaluate_io_readiness(
             "已通过 interpolated_mask 与原始测量区分。"
         )
 
-    degraded = bool(reasons)
-    status: IOStatus = "degraded" if degraded else "ready"
-    plant_io_ready = not degraded and actual_input is not None
-    return (
-        actual_input,
-        reference,
-        reference_only,
-        status,
-        plant_io_ready,
-        degraded,
-        tuple(reasons),
-        tuple(limitations),
-    )
+
+def _validate_request_args(
+    *,
+    window: Window,
+    output_channel: object,
+    input_channel: object,
+    reference_channel: object,
+    alignment: AlignmentMethod,
+    anchor: AnchorRole,
+    tolerance: float | None,
+    max_gap: float | None,
+    loop_mode: LoopMode,
+    operating_condition: Mapping[str, object] | None,
+) -> tuple[
+    str,
+    str | None,
+    str | None,
+    float | None,
+    float | None,
+    Mapping[str, object],
+]:
+    """统一校验入口通道标识、角色冲突、对齐参数与工况结构。"""
+    if alignment not in VALID_ALIGNMENT_METHODS:
+        raise ValueError(f"不支持的对齐方式：{alignment}")
+    if anchor not in VALID_ANCHORS:
+        raise ValueError(f"不支持的对齐基准角色：{anchor}")
+    if loop_mode not in VALID_LOOP_MODES:
+        raise ValueError(f"不支持的回路模式：{loop_mode}")
+
+    output_cid = _validate_channel_arg(output_channel, "output_channel", required=True)
+    assert output_cid is not None
+    input_cid = _validate_channel_arg(input_channel, "input_channel", required=False)
+    ref_cid = _validate_channel_arg(reference_channel, "reference_channel", required=False)
+
+    provided = [cid for cid in (output_cid, input_cid, ref_cid) if cid is not None]
+    if len(set(provided)) != len(provided):
+        raise ValueError("同一通道不能兼任多个角色（output/input/reference 必须互不相同）")
+    if anchor == "input" and input_cid is None:
+        raise ValueError("指定 anchor='input' 时必须提供 input_channel")
+
+    validated_tol = _validate_optional_non_negative(tolerance, "tolerance")
+    validated_gap = _validate_optional_non_negative(max_gap, "max_gap", strictly_positive=True)
+    if alignment == "nearest" and validated_tol is None:
+        raise ValueError("使用 nearest 对齐时必须指定非负 tolerance")
+
+    frozen_condition = _validate_operating_condition(operating_condition)
+    missing_in_window = [cid for cid in provided if cid not in window.series]
+    if missing_in_window:
+        raise ValueError(f"冻结窗口不包含指定通道：{', '.join(missing_in_window)}")
+    return (output_cid, input_cid, ref_cid, validated_tol, validated_gap, frozen_condition)
 
 
 def validate_window_io(
@@ -864,120 +1363,140 @@ def validate_window_io(
     operating_condition: Mapping[str, object] | None = None,
 ) -> IOValidationResult:
     """在冻结窗口上校验输入输出通道、应用 TOML 换算、对齐时间轴并汇总质量限制。"""
-    if alignment not in VALID_ALIGNMENT_METHODS:
-        raise ValueError(f"不支持的对齐方式：{alignment}")
-    if anchor not in VALID_ANCHORS:
-        raise ValueError(f"不支持的对齐基准角色：{anchor}")
-    if loop_mode not in VALID_LOOP_MODES:
-        raise ValueError(f"不支持的回路模式：{loop_mode}")
+    output_cid, input_cid, ref_cid, validated_tol, validated_gap, frozen_condition = (
+        _validate_request_args(
+            window=window,
+            output_channel=output_channel,
+            input_channel=input_channel,
+            reference_channel=reference_channel,
+            alignment=alignment,
+            anchor=anchor,
+            tolerance=tolerance,
+            max_gap=max_gap,
+            loop_mode=loop_mode,
+            operating_condition=operating_condition,
+        )
+    )
 
-    validated_tol = _validate_optional_non_negative(tolerance, "tolerance")
-    validated_gap = _validate_optional_non_negative(max_gap, "max_gap", strictly_positive=True)
-    if alignment == "nearest" and validated_tol is None:
-        raise ValueError("使用 nearest 对齐时必须指定非负 tolerance")
-
-    requested = [cid for cid in (output_channel, input_channel, reference_channel) if cid]
-    missing_in_window = [cid for cid in requested if cid not in window.series]
-    if missing_in_window:
-        raise ValueError(f"冻结窗口不包含指定通道：{', '.join(missing_in_window)}")
-
-    selected_ids = tuple(dict.fromkeys(requested))
-    series_by_id = {cid: window.series[cid] for cid in selected_ids}
+    requested_ids = tuple(
+        dict.fromkeys(cid for cid in (output_cid, input_cid, ref_cid) if cid is not None)
+    )
     declarations = {
-        cid: _resolve_declaration(window.channels[cid], channel_map) for cid in selected_ids
+        cid: _resolve_declaration(window.channels[cid], channel_map) for cid in requested_ids
     }
 
-    anchor_channel = (
-        input_channel if anchor == "input" and input_channel is not None else output_channel
-    )
-    seq_to_seg, discont_ts = _build_segment_map(window)
-    timestamps, signals, align_report, unmatched_intervals = _align_signals(
-        series_by_id=series_by_id,
+    reasons: list[str] = []
+    limitations: list[str] = []
+    binding = _bind_channel_roles(
+        output_cid=output_cid,
+        input_cid=input_cid,
+        ref_cid=ref_cid,
+        anchor=anchor,
+        loop_mode=loop_mode,
         declarations=declarations,
-        anchor_channel=anchor_channel,
+        reasons=reasons,
+        limitations=limitations,
+    )
+
+    for cid in binding.align_cids:
+        decl, decl_src = declarations[cid]
+        _check_metadata_conflict(window.channels[cid], decl, decl_src, reasons, limitations)
+
+    seg_ctx = _build_segment_context(window)
+    align_series = {cid: window.series[cid] for cid in binding.align_cids}
+    align_decls = {cid: declarations[cid] for cid in binding.align_cids}
+    timestamps, signals, align_report, unmatched_intervals = _align_signals(
+        series_by_id=align_series,
+        declarations=align_decls,
+        anchor_channel=binding.anchor_channel,
         method=alignment,
         tolerance=validated_tol,
         max_gap=validated_gap,
-        seq_to_seg=seq_to_seg,
-        discont_ts=discont_ts,
-    )
-    missing_intervals = _collect_all_missing_intervals(
-        window=window,
-        series_by_id=series_by_id,
-        selected_ids=selected_ids,
-        unmatched_intervals=unmatched_intervals,
-        seq_to_seg=seq_to_seg,
-        discont_ts=discont_ts,
+        seg_ctx=seg_ctx,
     )
 
-    has_discontinuity = any(b.kind == "discontinuous" for b in window.boundaries)
-    raw_start = window.selection.get("start_time")
-    raw_end = window.selection.get("end_time")
-    raw_last_n = window.selection.get("last_n")
-    start_bound = raw_start if isinstance(raw_start, float) else None
-    end_bound = raw_end if isinstance(raw_end, float) else None
-    is_valid_last_n = isinstance(raw_last_n, int) and not isinstance(raw_last_n, bool)
-    last_n = raw_last_n if is_valid_last_n else None
-    _, _, _, base_flags = evaluate_series_coverage_and_quality(
-        [series_by_id[cid] for cid in selected_ids],
-        has_discontinuity=has_discontinuity,
+    start_bound, end_bound, last_n = _extract_window_bounds(window)
+    missing_intervals = _collect_all_missing_intervals(
+        window=window,
+        series_by_id=align_series,
+        selected_ids=binding.align_cids,
+        unmatched_intervals=unmatched_intervals,
+        seg_ctx=seg_ctx,
         start_bound=start_bound,
         end_bound=end_bound,
         last_n=last_n,
     )
+    valid_fraction, coverage, coverage_computable, base_flags = (
+        evaluate_series_coverage_and_quality(
+            [align_series[cid] for cid in binding.align_cids],
+            has_discontinuity=seg_ctx.has_discontinuity,
+            start_bound=start_bound,
+            end_bound=end_bound,
+            last_n=last_n,
+        )
+    )
+
     flags = list(base_flags)
     if align_report.dropped_count > 0 and "missing" not in flags:
-        if flags == ["valid"]:
-            flags = []
+        flags = [f for f in flags if f != "valid"]
         flags.append("missing")
     if align_report.matched_count == 0 and "insufficient" not in flags:
-        if flags == ["valid"]:
-            flags = []
+        flags = [f for f in flags if f != "valid"]
         flags.append("insufficient")
 
-    output_signal = signals[output_channel]
-    (
-        actual_input,
-        reference,
-        reference_only,
-        status,
-        plant_io_ready,
-        degraded,
-        degradation_reasons,
-        limitations,
-    ) = _evaluate_io_readiness(
-        output_signal=output_signal,
-        input_channel=input_channel,
-        reference_channel=reference_channel,
-        signals=signals,
-        loop_mode=loop_mode,
-        align_report=align_report,
-        has_discontinuity=has_discontinuity,
+    output_signal = signals[binding.output_cid]
+    actual_input = (
+        signals[binding.actual_input_cid] if binding.actual_input_cid is not None else None
     )
+    reference = signals[binding.reference_cid] if binding.reference_cid is not None else None
+    active_signals = [sig for sig in (output_signal, actual_input, reference) if sig is not None]
+
+    _append_signal_and_quality_limitations(
+        active_signals=active_signals,
+        loop_mode=loop_mode,
+        seg_ctx=seg_ctx,
+        align_report=align_report,
+        coverage_computable=coverage_computable,
+        reasons=reasons,
+        limitations=limitations,
+    )
+
+    degraded = bool(reasons)
+    status: IOStatus = "degraded" if degraded else "ready"
+    plant_io_ready = not degraded and actual_input is not None
 
     return IOValidationResult(
         validation_id=f"io-{uuid.uuid4().hex[:12]}",
         run_id=run_id,
         experiment_name=experiment_name,
+        method=IO_VALIDATION_METHOD,
+        algorithm_version=IO_VALIDATION_ALGORITHM_VERSION,
         dataset_id=window.dataset_id,
         source_ref=window.source_ref,
         session=window.session,
         window_snapshot_id=window.snapshot_id,
+        window_selection=window.selection,
+        window_time_range=window.time_range,
+        boundaries=window.boundaries,
+        channel_definitions={cid: window.channels[cid] for cid in binding.align_cids},
         channel_map_ref=channel_map.source_ref if channel_map is not None else None,
         loop_mode=loop_mode,
-        operating_condition=operating_condition or {},
+        operating_condition=frozen_condition,
         status=status,
         plant_io_ready=plant_io_ready,
         degraded=degraded,
-        reference_only=reference_only,
+        reference_only=binding.reference_only,
         timestamps=timestamps,
         output=output_signal,
         actual_input=actual_input,
         reference=reference,
         alignment=align_report,
         missing_intervals=missing_intervals,
+        valid_fraction=valid_fraction,
+        coverage=coverage,
+        coverage_computable=coverage_computable,
         quality_flags=tuple(flags),
-        degradation_reasons=degradation_reasons,
-        limitations=limitations,
+        degradation_reasons=tuple(reasons),
+        limitations=tuple(limitations),
         created_at=_utc_now_iso(),
     )

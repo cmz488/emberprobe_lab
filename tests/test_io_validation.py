@@ -526,6 +526,7 @@ def test_validate_io_degrades_when_actual_input_missing_or_only_reference_presen
                     emberlab.Sample(channel_id="y", timestamp=0.0, value=25.0),
                     emberlab.Sample(channel_id="setpoint", timestamp=0.1, value=40.0),
                     emberlab.Sample(channel_id="y", timestamp=0.1, value=27.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=29.0),
                 ),
             ),
         ),
@@ -586,7 +587,7 @@ def test_validate_io_degrades_when_actual_input_missing_or_only_reference_presen
     assert "reference_only_input" in ref_only.degradation_reasons
     assert any("参考指令" in msg for msg in ref_only.limitations)
 
-    # 场景 3：将声明为 reference_command 的通道误传为 input_channel，禁止冒充实际输入
+    # 场景 3：将声明为 reference_command 的通道误传为 input_channel，禁止冒充实际输入且不得截断输出
     misused_ref = run.validate_io(
         window,
         input_channel="setpoint",
@@ -599,8 +600,9 @@ def test_validate_io_degrades_when_actual_input_missing_or_only_reference_presen
     assert misused_ref.plant_io_ready is False
     assert misused_ref.reference_only is True
     assert misused_ref.actual_input is None
-    assert misused_ref.reference is not None
-    assert misused_ref.reference.channel_id == "setpoint"
+    assert misused_ref.reference is None
+    assert misused_ref.timestamps.tolist() == pytest.approx([0.0, 0.1, 0.2])
+    assert misused_ref.missing_intervals == ()
     assert "reference_cannot_substitute_plant_input" in misused_ref.degradation_reasons
     assert any("参考指令" in msg and "实际输入" in msg for msg in misused_ref.limitations)
 
@@ -781,12 +783,767 @@ def test_validate_io_linear_respects_max_gap_and_explicit_missing_barrier(
     assert result.alignment.interpolated_count == 1
     assert result.alignment.dropped_count == 2
     assert result.actual_input is not None
-    # physical = raw * 0.5 + 5.0 -> 10->10.0, 30->20.0 (midpoint=15.0), 50->30.0, 90->50.0
+    # 按 physical = raw * 0.5 + 5.0 换算：10->10.0，30->20.0（中点 15.0），50->30.0，90->50.0
     assert result.actual_input.physical_values.tolist() == pytest.approx(
         [10.0, 15.0, 20.0, 30.0, 50.0]
     )
     assert result.actual_input.interpolated_mask.tolist() == [False, True, False, False, False]
-    unmatched_times = [
-        m.start_time for m in result.missing_intervals if m.reason == "unmatched_alignment"
+    unmatched = [m for m in result.missing_intervals if m.reason == "unmatched_alignment"]
+    assert len(unmatched) == 2
+    assert [m.start_time for m in unmatched] == pytest.approx([0.12, 0.35])
+    assert all(m.channel_ids == ("u",) for m in unmatched)
+
+
+def test_validate_io_empty_and_unselected_discontinuous_batches_block_linear_nearest_and_gaps(
+    tmp_path: Path,
+) -> None:
+    """空断点批次、仅含未选通道样本的断点批次及无定位信息断点均不得跨段插值、匹配或误报 gap。"""
+    session = emberlab.Session(
+        session_id="sess-empty-disc",
+        source_id="recording://empty-disc",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        observed_since=0.0,
+        expected_interval=0.5,
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        observed_since=0.0,
+        expected_interval=0.5,
+    )
+    ch_z = emberlab.Channel(
+        channel_id="z",
+        name="无关通道",
+        variable="aux.z",
+        value_type="float64",
+        unit="V",
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    # 场景 1：空断点批次（batch2 samples=()）
+    ds_empty = emberlab.RecordedDataset(
+        dataset_id="empty-disc",
+        source_ref="memory://empty-disc",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-empty-disc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-empty-disc",
+                discontinuous=True,
+                boundary_reason="empty_gap",
+                samples=(),
+            ),
+            emberlab.Batch(
+                batch_seq=3,
+                session_id="sess-empty-disc",
+                samples=(
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.0, value=20.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=10.0),
+                ),
+            ),
+        ),
+    )
+    run_empty = emberlab.create_run(emberlab.RecordingSource(ds_empty), name="empty-disc")
+    win_empty = run_empty.freeze_window()
+
+    lin_res = run_empty.validate_io(
+        win_empty,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert lin_res.timestamps.tolist() == pytest.approx([0.0, 1.0])
+    assert lin_res.actual_input is not None
+    assert lin_res.actual_input.physical_values.tolist() == pytest.approx([10.0, 20.0])
+    assert lin_res.alignment.interpolated_count == 0
+    assert lin_res.status == "degraded"
+    assert lin_res.plant_io_ready is False
+    assert "discontinuous_window" in lin_res.degradation_reasons
+    assert all(m.reason != "timestamp_gap" for m in lin_res.missing_intervals)
+
+    near_res = run_empty.validate_io(
+        win_empty,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="nearest",
+        tolerance=0.6,
+        loop_mode="open_loop",
+    )
+    assert near_res.timestamps.tolist() == pytest.approx([0.0, 0.5, 1.0])
+    assert near_res.actual_input is not None
+    # t=0.5 在 batch3（seg1），只能匹配同段 batch3 的 u@1.0，不得跨过 batch2 匹配 batch1 的 u@0.0
+    assert near_res.actual_input.source_timestamps.tolist() == pytest.approx([0.0, 1.0, 1.0])
+
+    # 场景 2：断点批次仅含未选通道 z 的样本（带 timestamp=0.4），冻结窗口仅选 u/y
+    ds_unsel = emberlab.RecordedDataset(
+        dataset_id="unsel-disc",
+        source_ref="memory://unsel-disc",
+        session=session,
+        channels={"u": ch_u, "y": ch_y, "z": ch_z},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-empty-disc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-empty-disc",
+                discontinuous=True,
+                boundary_reason="unselected_ch_disc",
+                samples=(emberlab.Sample(channel_id="z", timestamp=0.4, value=99.0),),
+            ),
+            emberlab.Batch(
+                batch_seq=3,
+                session_id="sess-empty-disc",
+                samples=(
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.0, value=20.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=10.0),
+                ),
+            ),
+        ),
+    )
+    run_unsel = emberlab.create_run(emberlab.RecordingSource(ds_unsel), name="unsel-disc")
+    win_unsel = run_unsel.freeze_window(channels=["u", "y"])
+    unsel_res = run_unsel.validate_io(
+        win_unsel,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert unsel_res.timestamps.tolist() == pytest.approx([0.0, 1.0])
+    assert unsel_res.alignment.interpolated_count == 0
+    assert unsel_res.status == "degraded"
+    assert unsel_res.plant_io_ready is False
+
+    # 场景 3：无法在 batch_seqs 定位且无 timestamp 的会话级断点 -> 保守禁止跨点匹配与插值并降级
+    unloc_session = emberlab.Session(
+        session_id="sess-unloc",
+        source_id="recording://unloc",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        boundaries=(
+            emberlab.SessionBoundary(kind="discontinuous", batch_seq=999, reason="unknown_pos"),
+        ),
+    )
+    ds_unloc = emberlab.RecordedDataset(
+        dataset_id="unloc-disc",
+        source_ref="memory://unloc",
+        session=unloc_session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-unloc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.0, value=20.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=10.0),
+                ),
+            ),
+        ),
+    )
+    run_unloc = emberlab.create_run(emberlab.RecordingSource(ds_unloc), name="unloc-disc")
+    win_unloc = run_unloc.freeze_window()
+    unloc_lin = run_unloc.validate_io(
+        win_unloc,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert unloc_lin.timestamps.tolist() == pytest.approx([0.0, 1.0])
+    assert unloc_lin.alignment.interpolated_count == 0
+    assert "unlocated_discontinuity" in unloc_lin.degradation_reasons
+    assert unloc_lin.plant_io_ready is False
+
+
+@pytest.mark.parametrize(
+    "bad_input_role",
+    ["disturbance", "measured_output", "internal", "unknown"],
+)
+def test_validate_io_enforces_role_whitelist_and_excludes_rejected_input_from_alignment(
+    tmp_path: Path,
+    bad_input_role: str,
+) -> None:
+    """非法 input 角色不得被接收为 actual_input，也不得参与对齐截断输出或污染缺失区间。"""
+    session = emberlab.Session(
+        session_id="sess-roles",
+        source_id="recording://roles",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_bad = emberlab.Channel(
+        channel_id="bad_u",
+        name="非对象输入",
+        variable="ctrl.bad_u",
+        value_type="float64",
+        unit="V",
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="实测输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+    )
+    dataset = emberlab.RecordedDataset(
+        dataset_id="roles-demo",
+        source_ref="memory://roles",
+        session=session,
+        channels={"bad_u": ch_bad, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-roles",
+                samples=(
+                    # bad_u 仅有 t=0.0，缺少 t=0.1；被拒绝后不得把 y@0.1 截断
+                    emberlab.Sample(channel_id="bad_u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                ),
+            ),
+        ),
+    )
+    toml_path = tmp_path / f"role_{bad_input_role}.toml"
+    toml_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.bad_u]\n"
+            'variable = "ctrl.bad_u"\n'
+            'quantity = "voltage"\n'
+            'unit = "V"\n'
+            'confirmation_status = "confirmed"\n'
+            f'role = "{bad_input_role}"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n'
+        ),
+        encoding="utf-8",
+    )
+    cmap = emberlab.load_channel_map(toml_path)
+    run = emberlab.create_run(emberlab.RecordingSource(dataset), name="role-check")
+    win = run.freeze_window()
+
+    res = run.validate_io(
+        win,
+        input_channel="bad_u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    assert res.status == "degraded"
+    assert res.plant_io_ready is False
+    assert res.actual_input is None
+    assert "invalid_input_role" in res.degradation_reasons
+    assert res.timestamps.tolist() == pytest.approx([0.0, 0.1])
+    assert res.missing_intervals == ()
+
+
+def test_validate_io_rejects_duplicate_channel_roles_and_degrades_invalid_output_or_ref_role(
+    tmp_path: Path,
+) -> None:
+    """同一通道不得兼任多角色；output 为 reference_command/plant_input 或 ref 角色非法时须降级。"""
+    toml_path = tmp_path / "roles_mixed.toml"
+    toml_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.pwm_raw]\n"
+            'variable = "ctrl.ccr1"\n'
+            'quantity = "duty_cycle"\n'
+            'unit = "%"\n'
+            "scale = 0.1\n"
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.temp_adc]\n"
+            'variable = "sensor.ntc_adc"\n'
+            'quantity = "temperature"\n'
+            'unit = "degC"\n'
+            "scale = 0.05\n"
+            "offset = -25.0\n"
+            'confirmation_status = "confirmed"\n'
+            'role = "reference_command"\n'
+        ),
+        encoding="utf-8",
+    )
+    cmap = emberlab.load_channel_map(toml_path)
+    run = emberlab.create_run(_make_io_source(), name="dup-role-check")
+    win = run.freeze_window()
+
+    with pytest.raises(ValueError, match="兼任|重复|同一通道"):
+        run.validate_io(
+            win,
+            input_channel="pwm_raw",
+            output_channel="pwm_raw",
+            channel_map=cmap,
+            loop_mode="open_loop",
+        )
+
+    out_ref_res = run.validate_io(
+        win,
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    assert out_ref_res.status == "degraded"
+    assert out_ref_res.plant_io_ready is False
+    assert "invalid_output_role" in out_ref_res.degradation_reasons
+
+    # 将 plant_input 传给 reference_channel 应被拒绝并降级
+    bad_ref_res = run.validate_io(
+        win,
+        output_channel="temp_adc",
+        reference_channel="pwm_raw",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    assert bad_ref_res.status == "degraded"
+    assert bad_ref_res.reference is None
+    assert "invalid_reference_role" in bad_ref_res.degradation_reasons
+
+
+def test_validate_io_preserves_duplicate_timestamps_in_same_and_cross_segments(
+    tmp_path: Path,
+) -> None:
+    """同段与跨段重复时间戳应按主序与连续段完整配对，不静默丢弃或复用首条。"""
+    session = emberlab.Session(
+        session_id="sess-dup-ts",
+        source_id="recording://dup-ts",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    # 同段两条 t=0.1 合法样本 + 跨段 t=0.1 样本
+    ds = emberlab.RecordedDataset(
+        dataset_id="dup-ts",
+        source_ref="memory://dup-ts",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-dup-ts",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-dup-ts",
+                discontinuous=True,
+                boundary_reason="reset_clock",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=3.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=30.0),
+                ),
+            ),
+        ),
+    )
+    run = emberlab.create_run(emberlab.RecordingSource(ds), name="dup-ts")
+    win = run.freeze_window()
+
+    for mode, extra in (
+        ("exact", {}),
+        ("nearest", {"tolerance": 0.01}),
+        ("linear", {}),
+    ):
+        res = run.validate_io(
+            win,
+            input_channel="u",
+            output_channel="y",
+            channel_map=cmap,
+            alignment=mode,  # type: ignore[arg-type]
+            loop_mode="open_loop",
+            **extra,
+        )
+        assert res.timestamps.tolist() == pytest.approx([0.1, 0.1, 0.1])
+        assert res.actual_input is not None
+        assert res.actual_input.raw_values == (1.0, 2.0, 3.0)
+        assert res.output.raw_values == (10.0, 20.0, 30.0)
+        assert res.alignment.dropped_count == 0
+
+    # 重复时间戳数量不一致（y 有 2 条，u 仅有 1 条）不得复用 u 首条
+    ds_mismatch = emberlab.RecordedDataset(
+        dataset_id="dup-ts-mismatch",
+        source_ref="memory://dup-ts-mismatch",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-dup-ts",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                ),
+            ),
+        ),
+    )
+    run_mm = emberlab.create_run(emberlab.RecordingSource(ds_mismatch), name="dup-mismatch")
+    win_mm = run_mm.freeze_window()
+    mm_res = run_mm.validate_io(
+        win_mm,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    assert mm_res.timestamps.tolist() == pytest.approx([0.1])
+    assert mm_res.actual_input is not None
+    assert mm_res.actual_input.raw_values == (1.0,)
+    assert mm_res.alignment.dropped_count == 1
+    assert any(m.reason == "unmatched_alignment" for m in mm_res.missing_intervals)
+
+
+def test_validate_io_reports_leading_trailing_gaps_coverage_provenance_and_metadata_conflicts(
+    tmp_path: Path,
+) -> None:
+    """窗口首尾缺失、覆盖率、非 anchor 丢点、元数据冲突及 loop_mode 未知均须如实报告。"""
+    session = emberlab.Session(
+        session_id="sess-edge-gaps",
+        source_id="recording://edge-gaps",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        quantity="voltage",
+        observed_since=0.0,
+        expected_interval=0.1,
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        quantity="angular_velocity",
+        observed_since=0.0,
+        expected_interval=0.1,
+    )
+    ds = emberlab.RecordedDataset(
+        dataset_id="edge-gaps",
+        source_ref="memory://edge-gaps",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-edge-gaps",
+                samples=(
+                    # 窗口 [0.0, 0.4]：首部 0.0/0.1 与尾部 0.4 缺失；u@0.35 未被 anchor 消费
+                    emberlab.Sample(channel_id="u", timestamp=0.2, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=2.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.3, value=1.5),
+                    emberlab.Sample(channel_id="y", timestamp=0.3, value=3.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.35, value=1.8),
+                ),
+            ),
+        ),
+    )
+    cmap = _confirmed_io_map(tmp_path)
+    run = emberlab.create_run(emberlab.RecordingSource(ds), name="edge-gaps")
+    win = run.freeze_window(start_time=0.0, end_time=0.4)
+
+    res = run.validate_io(
+        win,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="exact",
+        anchor="output",
+        loop_mode="open_loop",
+    )
+    assert res.coverage_computable is True
+    assert res.valid_fraction == pytest.approx(1.0)
+    # 5 个网格槽（0.0, 0.1, 0.2, 0.3, 0.4）中 y 覆盖 2 槽，u 覆盖 3 槽（0.35 舍入到 0.4）或 2 槽
+    assert res.coverage is not None and 0.0 < res.coverage < 1.0
+    # 非 anchor 通道 u@0.35 未落在 anchor 时间戳上，应计入 dropped_count
+    assert res.alignment.dropped_count == 1
+    assert res.alignment.tolerance is None
+    assert res.alignment.max_gap is None
+
+    y_gaps = [
+        m for m in res.missing_intervals if m.reason == "timestamp_gap" and m.channel_ids == ("y",)
     ]
-    assert unmatched_times == pytest.approx([0.12, 0.35])
+    assert sum(m.missing_count or 0 for m in y_gaps) == 3
+
+    payload = json.loads(json.dumps(res.to_dict(), ensure_ascii=False))
+    assert payload["validation_id"] == res.validation_id
+    assert payload["created_at"] == res.created_at
+    assert payload["algorithm_version"] == res.algorithm_version
+    assert payload["window_selection"]["start_time"] == pytest.approx(0.0)
+    assert payload["window_time_range"] == pytest.approx([0.2, 0.35])
+    assert payload["boundaries"] == []
+    assert payload["channel_definitions"]["y"]["expected_interval"] == pytest.approx(0.1)
+    assert payload["coverage_computable"] is True
+    assert payload["valid_fraction"] == pytest.approx(1.0)
+    assert payload["output"]["declaration_source"] == "channel_map_alias"
+
+    # loop_mode="unknown" 应降级并报告限制
+    unk_loop = run.validate_io(
+        win,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="unknown",
+    )
+    assert unk_loop.status == "degraded"
+    assert unk_loop.plant_io_ready is False
+    assert "unknown_loop_mode" in unk_loop.degradation_reasons
+
+    # TOML unit 与 Window Channel unit 冲突时必须检测并降级
+    conflict_toml = tmp_path / "conflict.toml"
+    conflict_toml.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'quantity = "current"\n'
+            'unit = "A"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n'
+        ),
+        encoding="utf-8",
+    )
+    conflict_res = run.validate_io(
+        win,
+        input_channel="u",
+        output_channel="y",
+        channel_map=emberlab.load_channel_map(conflict_toml),
+        loop_mode="open_loop",
+    )
+    assert conflict_res.status == "degraded"
+    assert conflict_res.plant_io_ready is False
+    assert "channel_metadata_conflict" in conflict_res.degradation_reasons
+
+
+def test_validate_io_input_validation_anchor_input_no_map_and_operating_condition_safety(
+    tmp_path: Path,
+) -> None:
+    """空/非字符串通道、anchor='input'、无映射回退、非法工况与超大整数溢出均须正确处理。"""
+    run = emberlab.create_run(_make_io_source(), name="param-safety")
+    win = run.freeze_window()
+
+    with pytest.raises(ValueError, match="output_channel"):
+        run.validate_io(win, output_channel="")
+
+    with pytest.raises(ValueError, match="input_channel"):
+        run.validate_io(win, output_channel="temp_adc", input_channel="")
+
+    with pytest.raises(ValueError, match="reference_channel"):
+        run.validate_io(win, output_channel="temp_adc", reference_channel=123)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="anchor"):
+        run.validate_io(win, output_channel="temp_adc", anchor="input")
+
+    with pytest.raises(ValueError, match="tolerance"):
+        run.validate_io(
+            win,
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            alignment="nearest",
+            tolerance=-0.1,
+        )
+
+    with pytest.raises(ValueError, match="tolerance|范围|有限"):
+        run.validate_io(
+            win,
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            alignment="nearest",
+            tolerance=10**400,
+        )
+
+    with pytest.raises(ValueError, match="operating_condition"):
+        run.validate_io(
+            win,
+            output_channel="temp_adc",
+            operating_condition={"bad_set": {1, 2}},
+        )
+
+    with pytest.raises(ValueError, match="对齐方式|alignment"):
+        run.validate_io(win, output_channel="temp_adc", alignment="cubic")  # type: ignore[arg-type]
+
+    # anchor="input" 但输入角色未通过白名单时，应回退输出基准并显式记录原因
+    fallback_res = run.validate_io(
+        win,
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=None,
+        anchor="input",
+        loop_mode="open_loop",
+    )
+    assert fallback_res.alignment.anchor_channel == "temp_adc"
+    assert "anchor_fallback_to_output" in fallback_res.degradation_reasons
+
+    # nearest 等距双候选歧义应记录 ambiguous_alignment 而非静默猜测
+    tie_session = emberlab.Session(
+        session_id="sess-tie",
+        source_id="recording://tie",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    tie_ds = emberlab.RecordedDataset(
+        dataset_id="tie-demo",
+        source_ref="memory://tie",
+        session=tie_session,
+        channels={
+            "u": emberlab.Channel(
+                channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+            ),
+            "y": emberlab.Channel(
+                channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+            ),
+        },
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-tie",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.09, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.10, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.11, value=9.0),
+                ),
+            ),
+        ),
+    )
+    tie_run = emberlab.create_run(emberlab.RecordingSource(tie_ds), name="tie-check")
+    tie_res = tie_run.validate_io(
+        tie_run.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=_confirmed_io_map(tmp_path),
+        alignment="nearest",
+        tolerance=0.02,
+        loop_mode="open_loop",
+    )
+    assert tie_res.alignment.matched_count == 0
+    assert any(m.reason == "ambiguous_alignment" for m in tie_res.missing_intervals)
+
+    with pytest.raises(ValueError, match="通道"):
+        run.validate_io(win, output_channel="nonexistent")
+
+    # channel_map=None 回退为 window_metadata（未确认、降级）
+    no_map_res = run.validate_io(
+        win,
+        output_channel="temp_adc",
+        channel_map=None,
+        loop_mode="open_loop",
+    )
+    assert no_map_res.output.declaration_source == "window_metadata"
+    assert no_map_res.status == "degraded"
+    assert "unconfirmed_channel_declaration" in no_map_res.degradation_reasons
+
+    # anchor="input" 正常使用实际输入时间轴
+    toml_path = tmp_path / "ok_io.toml"
+    toml_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.pwm_raw]\n"
+            'variable = "ctrl.ccr1"\n'
+            'quantity = "duty_cycle"\n'
+            'unit = "%"\n'
+            "scale = 0.1\n"
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.temp_adc]\n"
+            'variable = "sensor.ntc_adc"\n'
+            'quantity = "temperature"\n'
+            'unit = "degC"\n'
+            "scale = 0.05\n"
+            "offset = -25.0\n"
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n'
+        ),
+        encoding="utf-8",
+    )
+    anchor_in_res = run.validate_io(
+        win,
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=emberlab.load_channel_map(toml_path),
+        anchor="input",
+        loop_mode="open_loop",
+    )
+    assert anchor_in_res.alignment.anchor_channel == "pwm_raw"
+    assert anchor_in_res.status == "ready"
+    assert anchor_in_res.plant_io_ready is True
+    assert hasattr(emberlab, "DeclarationSource")

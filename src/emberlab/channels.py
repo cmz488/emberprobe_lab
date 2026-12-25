@@ -26,6 +26,20 @@ VALID_CONFIRMATION_STATUSES = frozenset({"confirmed", "suggested", "unconfirmed"
 VALID_SIGNAL_ROLES = frozenset(
     {"plant_input", "measured_output", "reference_command", "disturbance", "internal", "unknown"}
 )
+ALLOWED_DECLARATION_KEYS = frozenset(
+    {
+        "variable",
+        "name",
+        "quantity",
+        "unit",
+        "scale",
+        "offset",
+        "confirmation_status",
+        "role",
+        "description",
+        "evidence",
+    }
+)
 
 
 def _is_strict_int(value: object) -> bool:
@@ -34,10 +48,13 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _parse_finite_float(value: object, field_name: str, *, allow_zero: bool = True) -> float:
-    """校验并返回有限浮点数，按需拒绝零值。"""
+    """校验并返回有限浮点数，捕获超大整数溢出并按需拒绝零值。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} 必须为有限数值：{value}")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} 超出有限浮点范围：{value}") from exc
     if not math.isfinite(numeric):
         raise ValueError(f"{field_name} 必须为有限数值：{value}")
     if not allow_zero and numeric == 0.0:
@@ -129,14 +146,24 @@ class ChannelMap:
     channels: Mapping[str, ChannelDeclaration]
 
     def __post_init__(self) -> None:
-        """校验版本号并冻结通道声明映射。"""
+        """校验版本号、规范化别名键并冻结通道声明映射。"""
         if not _is_strict_int(self.schema_version) or (
             self.schema_version != SUPPORTED_CHANNEL_MAP_SCHEMA_VERSION
         ):
             raise ValueError(
                 f"channels.toml 的 schema_version 必须为 {SUPPORTED_CHANNEL_MAP_SCHEMA_VERSION}"
             )
-        object.__setattr__(self, "channels", MappingProxyType(dict(self.channels)))
+        normalized: dict[str, ChannelDeclaration] = {}
+        for raw_key, decl in self.channels.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("通道声明 alias 不能为空")
+            if key != decl.alias:
+                raise ValueError(f"通道映射键 {key} 与声明 alias {decl.alias} 不一致")
+            if key in normalized:
+                raise ValueError(f"通道别名重复或冲突：{key}")
+            normalized[key] = decl
+        object.__setattr__(self, "channels", MappingProxyType(normalized))
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的字典。"""
@@ -148,23 +175,33 @@ class ChannelMap:
 
 
 def _parse_declaration_entry(alias: str, raw: object) -> ChannelDeclaration:
-    """解析单条 [channels.<alias>] 配置表为 ChannelDeclaration。"""
+    """解析单条 [channels.<alias>] 配置表为 ChannelDeclaration，拒绝未知键与嵌套子表。"""
+    normalized_alias = alias.strip()
+    if not normalized_alias:
+        raise ValueError("通道声明 alias 必须为非空字符串")
     if not isinstance(raw, Mapping):
-        raise ValueError(f"channels.{alias} 必须为配置表")
+        raise ValueError(f"channels.{normalized_alias} 必须为配置表")
+
+    unknown_keys = sorted(str(key) for key in raw if key not in ALLOWED_DECLARATION_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"channels.{normalized_alias} 包含未知字段：{', '.join(unknown_keys)}"
+        )
+
     variable = raw.get("variable")
     if not isinstance(variable, str) or not variable.strip():
-        raise ValueError(f"channels.{alias} 缺少非空字符串字段：variable")
+        raise ValueError(f"channels.{normalized_alias} 缺少非空字符串字段：variable")
 
     raw_status = raw.get("confirmation_status", "unconfirmed")
     if not isinstance(raw_status, str) or raw_status not in VALID_CONFIRMATION_STATUSES:
-        raise ValueError(f"channels.{alias}.confirmation_status 非法：{raw_status}")
+        raise ValueError(f"channels.{normalized_alias}.confirmation_status 非法：{raw_status}")
 
     raw_role = raw.get("role", "unknown")
     if not isinstance(raw_role, str) or raw_role not in VALID_SIGNAL_ROLES:
-        raise ValueError(f"channels.{alias}.role 非法：{raw_role}")
+        raise ValueError(f"channels.{normalized_alias}.role 非法：{raw_role}")
 
     return ChannelDeclaration(
-        alias=alias,
+        alias=normalized_alias,
         variable=variable,
         name=raw.get("name", "") if raw.get("name") is not None else "",
         quantity=raw.get("quantity"),
@@ -196,11 +233,15 @@ def validate_channels_toml_data(data: Mapping[str, object]) -> tuple[list[str], 
         errors.append("channels.toml 的 [channels] 必须为配置表")
         return (missing, errors)
 
-    for alias, entry in channels_sec.items():
+    seen_aliases: set[str] = set()
+    for raw_alias, entry in channels_sec.items():
         try:
-            _parse_declaration_entry(str(alias), entry)
+            decl = _parse_declaration_entry(str(raw_alias), entry)
+            if decl.alias in seen_aliases:
+                raise ValueError(f"通道别名重复或冲突：{decl.alias}")
+            seen_aliases.add(decl.alias)
         except ValueError as exc:
-            missing.append(f"channels.toml:channels.{alias}")
+            missing.append(f"channels.toml:channels.{raw_alias}")
             errors.append(str(exc))
 
     return (missing, errors)
@@ -211,7 +252,7 @@ def parse_channel_map(
     *,
     source_ref: str = "memory://channels.toml",
 ) -> ChannelMap:
-    """将已解析的 TOML 字典转换为不可变 ChannelMap。"""
+    """将已解析的 TOML 字典转换为不可变 ChannelMap，统一规范化别名键并拦截冲突。"""
     schema_ver = data.get("schema_version")
     if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_CHANNEL_MAP_SCHEMA_VERSION:
         raise ValueError(
@@ -222,10 +263,12 @@ def parse_channel_map(
     if not isinstance(channels_sec, Mapping):
         raise ValueError("channels.toml 的 [channels] 必须为配置表")
 
-    declarations = {
-        str(alias): _parse_declaration_entry(str(alias), entry)
-        for alias, entry in channels_sec.items()
-    }
+    declarations: dict[str, ChannelDeclaration] = {}
+    for raw_alias, entry in channels_sec.items():
+        decl = _parse_declaration_entry(str(raw_alias), entry)
+        if decl.alias in declarations:
+            raise ValueError(f"通道别名重复或冲突：{decl.alias}")
+        declarations[decl.alias] = decl
     return ChannelMap(
         schema_version=schema_ver,
         source_ref=source_ref,
