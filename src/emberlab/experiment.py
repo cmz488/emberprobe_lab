@@ -47,6 +47,14 @@ from emberlab.pid import (
     PIDSimulationResult,
     simulate_pid_baseline,
 )
+from emberlab.pid_tuning import (
+    PIDHardConstraints,
+    PIDObjectiveConfig,
+    PIDSearchBounds,
+    PIDSearchConfig,
+    PIDTuningResult,
+    tune_pid_candidates,
+)
 from emberlab.window import (
     ChannelSeries,
     DataStream,
@@ -439,6 +447,7 @@ class Run:
         self._damping_estimations: list[DampingEstimationResult] = []
         self._model_validations: list[ModelValidationResult] = []
         self._pid_simulations: list[PIDSimulationResult] = []
+        self._pid_tunings: list[PIDTuningResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -505,6 +514,11 @@ class Run:
     def pid_simulations(self) -> tuple[PIDSimulationResult, ...]:
         """返回本次运行产出的 PID 基线仿真结果历史。"""
         return tuple(self._pid_simulations)
+
+    @property
+    def pid_tunings(self) -> tuple[PIDTuningResult, ...]:
+        """返回本次运行产出的自动 PID 候选整定结果历史。"""
+        return tuple(self._pid_tunings)
 
     @property
     def created_at(self) -> str:
@@ -805,6 +819,38 @@ class Run:
             model=model,
         )
         self._pid_simulations.append(result)
+        return result
+
+    def tune_pid(
+        self,
+        model_validation: ModelGateInput,
+        *,
+        baseline_controller: PIDControllerDefinition,
+        scenario: PIDScenario,
+        initial_state: PIDInitialState,
+        search_bounds: PIDSearchBounds,
+        hard_constraints: PIDHardConstraints | None = None,
+        objectives: PIDObjectiveConfig | None = None,
+        search_config: PIDSearchConfig | None = None,
+        evaluation: MetricEvaluationConfig | None = None,
+        model: FirstOrderModel | None = None,
+    ) -> PIDTuningResult:
+        """在通过 T06 门禁的已验证模型上自动搜索 PID 候选、同条件对照并记录可追溯结果。"""
+        result = tune_pid_candidates(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            model_validation=model_validation,
+            baseline_controller=baseline_controller,
+            scenario=scenario,
+            initial_state=initial_state,
+            search_bounds=search_bounds,
+            hard_constraints=hard_constraints,
+            objectives=objectives,
+            search_config=search_config,
+            evaluation=evaluation,
+            model=model,
+        )
+        self._pid_tunings.append(result)
         return result
 
 

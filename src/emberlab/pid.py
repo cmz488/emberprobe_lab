@@ -2335,57 +2335,24 @@ def _run_closed_loop_simulation(
     return (arrays, resolved_init, aw_active_count, overflow_step, diagnostics)
 
 
-def simulate_pid_baseline(
+def _execute_validated_pid_simulation(
     *,
     run_id: str,
     experiment_name: str,
-    model_validation: ModelGateInput,
+    prov: _ModelProvenance,
+    plant_model: FirstOrderModel,
     controller: PIDControllerDefinition,
     scenario: PIDScenario,
     initial_state: PIDInitialState,
-    evaluation: MetricEvaluationConfig | None = None,
-    model: FirstOrderModel | None = None,
+    eval_cfg: MetricEvaluationConfig,
+    timestamps: np.ndarray,
+    step_index: int,
+    effective_duration: float,
+    base_diagnostics: Sequence[str] = (),
 ) -> PIDSimulationResult:
-    """在通过 T06 留出验证的一阶对象模型上仿真离散并联 PID 基线并核算评价指标。"""
-    if not isinstance(controller, PIDControllerDefinition):
-        raise ValueError("controller 必须为 PIDControllerDefinition 实例")
-    if not isinstance(scenario, PIDScenario):
-        raise ValueError("scenario 必须为 PIDScenario 实例")
-    if not isinstance(initial_state, PIDInitialState):
-        raise ValueError("initial_state 必须为 PIDInitialState 实例")
-    eval_cfg = evaluation if evaluation is not None else MetricEvaluationConfig()
-    if not isinstance(eval_cfg, MetricEvaluationConfig):
-        raise ValueError("evaluation 必须为 MetricEvaluationConfig 实例")
-    if model is not None and not isinstance(model, FirstOrderModel):
-        raise ValueError("model 必须为 FirstOrderModel 或 None")
-
-    prov = _extract_provenance(model_validation)
-    plant_model, reasons, diagnostics, remediations = _check_t06_validation_gate(
-        model_validation, model
-    )
-    if plant_model is not None:
-        _check_units_and_direction(
-            plant_model, controller, scenario, initial_state, reasons, diagnostics, remediations
-        )
-
-    if reasons or plant_model is None:
-        return _make_blocked_result(
-            run_id=run_id,
-            experiment_name=experiment_name,
-            prov=prov,
-            controller=controller,
-            scenario=scenario,
-            initial_state=initial_state,
-            evaluation_config=eval_cfg,
-            reasons=reasons,
-            diagnostics=diagnostics,
-            remediations=remediations,
-        )
-
-    timestamps, step_index, effective_duration, grid_diags = _resolve_time_grid(
-        scenario, controller
-    )
-    diagnostics.extend(grid_diags)
+    """在已完成门禁与时间网格对齐的条件下执行离散并联 PID 闭环仿真并组装结果。"""
+    diagnostics = list(base_diagnostics)
+    remediations: list[str] = []
     effective_step_time = float(timestamps[step_index])
 
     arrays, resolved_init, aw_active_count, overflow_step, sim_diags = _run_closed_loop_simulation(
@@ -2582,4 +2549,71 @@ def simulate_pid_baseline(
         limitations=limitations,
         remediation_suggestions=tuple(remediations),
         created_at=_utc_now_iso(),
+    )
+
+
+def simulate_pid_baseline(
+    *,
+    run_id: str,
+    experiment_name: str,
+    model_validation: ModelGateInput,
+    controller: PIDControllerDefinition,
+    scenario: PIDScenario,
+    initial_state: PIDInitialState,
+    evaluation: MetricEvaluationConfig | None = None,
+    model: FirstOrderModel | None = None,
+) -> PIDSimulationResult:
+    """在通过 T06 留出验证的一阶对象模型上仿真离散并联 PID 基线并核算评价指标。"""
+    if not isinstance(controller, PIDControllerDefinition):
+        raise ValueError("controller 必须为 PIDControllerDefinition 实例")
+    if not isinstance(scenario, PIDScenario):
+        raise ValueError("scenario 必须为 PIDScenario 实例")
+    if not isinstance(initial_state, PIDInitialState):
+        raise ValueError("initial_state 必须为 PIDInitialState 实例")
+    eval_cfg = evaluation if evaluation is not None else MetricEvaluationConfig()
+    if not isinstance(eval_cfg, MetricEvaluationConfig):
+        raise ValueError("evaluation 必须为 MetricEvaluationConfig 实例")
+    if model is not None and not isinstance(model, FirstOrderModel):
+        raise ValueError("model 必须为 FirstOrderModel 或 None")
+
+    prov = _extract_provenance(model_validation)
+    plant_model, reasons, diagnostics, remediations = _check_t06_validation_gate(
+        model_validation, model
+    )
+    if plant_model is not None:
+        _check_units_and_direction(
+            plant_model, controller, scenario, initial_state, reasons, diagnostics, remediations
+        )
+
+    if reasons or plant_model is None:
+        return _make_blocked_result(
+            run_id=run_id,
+            experiment_name=experiment_name,
+            prov=prov,
+            controller=controller,
+            scenario=scenario,
+            initial_state=initial_state,
+            evaluation_config=eval_cfg,
+            reasons=reasons,
+            diagnostics=diagnostics,
+            remediations=remediations,
+        )
+
+    timestamps, step_index, effective_duration, grid_diags = _resolve_time_grid(
+        scenario, controller
+    )
+    diagnostics.extend(grid_diags)
+    return _execute_validated_pid_simulation(
+        run_id=run_id,
+        experiment_name=experiment_name,
+        prov=prov,
+        plant_model=plant_model,
+        controller=controller,
+        scenario=scenario,
+        initial_state=initial_state,
+        eval_cfg=eval_cfg,
+        timestamps=timestamps,
+        step_index=step_index,
+        effective_duration=effective_duration,
+        base_diagnostics=diagnostics,
     )
