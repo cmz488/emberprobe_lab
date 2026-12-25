@@ -99,8 +99,17 @@ def run_smoke() -> dict[str, object]:
     }
 
 
+def _configure_stdio_utf8() -> None:
+    """将标准输出与错误流切换为 UTF-8，确保 Windows 控制台可输出中文报告。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
     """运行跨平台冒烟测试并将结果写入 JSON 文件或标准输出。"""
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="运行 emberlab 安装与离线诊断冒烟测试")
     parser.add_argument("--output", type=Path, default=None, help="冒烟结果 JSON 输出路径")
     args = parser.parse_args()
