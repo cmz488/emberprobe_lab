@@ -19,7 +19,11 @@ from emberlab.damping import (
     estimate_free_decay_damping,
 )
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary, Source
-from emberlab.identification import FirstOrderIdentificationResult, identify_first_order_model
+from emberlab.identification import (
+    FirstOrderIdentificationResult,
+    FirstOrderModel,
+    identify_first_order_model,
+)
 from emberlab.io_validation import (
     AlignmentMethod,
     AnchorRole,
@@ -33,6 +37,15 @@ from emberlab.model_validation import (
     ModelValidationResult,
     ValidationThresholds,
     validate_holdout_model,
+)
+from emberlab.pid import (
+    MetricEvaluationConfig,
+    ModelGateInput,
+    PIDControllerDefinition,
+    PIDInitialState,
+    PIDScenario,
+    PIDSimulationResult,
+    simulate_pid_baseline,
 )
 from emberlab.window import (
     ChannelSeries,
@@ -425,6 +438,7 @@ class Run:
         self._first_order_identifications: list[FirstOrderIdentificationResult] = []
         self._damping_estimations: list[DampingEstimationResult] = []
         self._model_validations: list[ModelValidationResult] = []
+        self._pid_simulations: list[PIDSimulationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -486,6 +500,11 @@ class Run:
     def model_validations(self) -> tuple[ModelValidationResult, ...]:
         """返回本次运行产出的独立留出模型验证结果历史。"""
         return tuple(self._model_validations)
+
+    @property
+    def pid_simulations(self) -> tuple[PIDSimulationResult, ...]:
+        """返回本次运行产出的 PID 基线仿真结果历史。"""
+        return tuple(self._pid_simulations)
 
     @property
     def created_at(self) -> str:
@@ -762,6 +781,30 @@ class Run:
             initial_output=initial_output,
         )
         self._model_validations.append(result)
+        return result
+
+    def simulate_pid_baseline(
+        self,
+        model_validation: ModelGateInput,
+        *,
+        controller: PIDControllerDefinition,
+        scenario: PIDScenario,
+        initial_state: PIDInitialState,
+        evaluation: MetricEvaluationConfig | None = None,
+        model: FirstOrderModel | None = None,
+    ) -> PIDSimulationResult:
+        """在通过 T06 门禁的已验证模型上仿真 PID 基线响应并记录可追溯结果。"""
+        result = simulate_pid_baseline(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            model_validation=model_validation,
+            controller=controller,
+            scenario=scenario,
+            initial_state=initial_state,
+            evaluation=evaluation,
+            model=model,
+        )
+        self._pid_simulations.append(result)
         return result
 
 
