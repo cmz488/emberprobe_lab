@@ -1,5 +1,13 @@
 """EmberProbe Lab 公开包入口。"""
 
+from emberlab.channels import (
+    ChannelDeclaration,
+    ChannelMap,
+    ConfirmationStatus,
+    SignalRole,
+    load_channel_map,
+    parse_channel_map,
+)
 from emberlab.data import (
     Batch,
     Channel,
@@ -28,21 +36,41 @@ from emberlab.experiment import (
     Run,
     create_run,
 )
+from emberlab.io_validation import (
+    AlignmentMethod,
+    AlignmentReport,
+    AnchorRole,
+    IOStatus,
+    IOValidationResult,
+    LoopMode,
+    MissingInterval,
+    ValidatedSignal,
+)
 from emberlab.project import InitResult, init_project
 from emberlab.window import ChannelSeries, DataStream, Window
 
 __all__ = [
+    "AlignmentMethod",
+    "AlignmentReport",
     "AnalysisResult",
+    "AnchorRole",
     "Batch",
     "BridgeProbe",
     "Channel",
+    "ChannelDeclaration",
+    "ChannelMap",
     "ChannelSeries",
     "ChannelStatistics",
     "CheckResult",
+    "ConfirmationStatus",
     "DataStream",
     "DiagnosticReport",
     "Experiment",
+    "IOStatus",
+    "IOValidationResult",
     "InitResult",
+    "LoopMode",
+    "MissingInterval",
     "QualityFlag",
     "RecordedDataset",
     "RecordingSource",
@@ -52,11 +80,15 @@ __all__ = [
     "SampleValue",
     "Session",
     "SessionBoundary",
+    "SignalRole",
     "Source",
+    "ValidatedSignal",
     "Window",
     "create_run",
     "diagnose",
     "init_project",
+    "load_channel_map",
     "load_recording",
+    "parse_channel_map",
     "sample_recording_path",
 ]

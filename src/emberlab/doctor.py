@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from emberlab.channels import validate_channels_toml_data
 from emberlab.project import PROJECT_DIR_NAME, PROJECT_SUBDIRS
 
 CheckStatus = Literal["ok", "warn", "error"]
@@ -257,21 +258,8 @@ def _validate_lab_config(data: dict[str, object]) -> tuple[list[str], list[str]]
 
 
 def _validate_channels_config(data: dict[str, object]) -> tuple[list[str], list[str]]:
-    """校验 channels.toml 的 schema_version 与 [channels] 表类型。"""
-    missing: list[str] = []
-    errors: list[str] = []
-
-    schema_ver = data.get("schema_version")
-    if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_SCHEMA_VERSION:
-        missing.append("channels.toml:schema_version")
-        errors.append(f"channels.toml 的 schema_version 必须为 {SUPPORTED_SCHEMA_VERSION}")
-
-    channels_sec = data.get("channels")
-    if not isinstance(channels_sec, dict):
-        missing.append("channels.toml:channels")
-        errors.append("channels.toml 的 [channels] 必须为配置表")
-
-    return (missing, errors)
+    """校验 channels.toml 的 schema_version、[channels] 表类型及通道条目。"""
+    return validate_channels_toml_data(data)
 
 
 def _check_project_configs(project_dir: Path) -> tuple[list[str], list[str]]:

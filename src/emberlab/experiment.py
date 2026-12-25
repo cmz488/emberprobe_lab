@@ -10,7 +10,15 @@ from types import MappingProxyType
 
 import numpy as np
 
+from emberlab.channels import ChannelMap
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary, Source
+from emberlab.io_validation import (
+    AlignmentMethod,
+    AnchorRole,
+    IOValidationResult,
+    LoopMode,
+    validate_window_io,
+)
 from emberlab.window import (
     ChannelSeries,
     DataStream,
@@ -358,6 +366,7 @@ class Run:
         self._windows: list[Window] = []
         self._windows_by_id: dict[str, Window] = {}
         self._results: list[AnalysisResult] = []
+        self._io_validations: list[IOValidationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -399,6 +408,11 @@ class Run:
     def results(self) -> tuple[AnalysisResult, ...]:
         """返回本次运行产出的分析结果历史。"""
         return tuple(self._results)
+
+    @property
+    def io_validations(self) -> tuple[IOValidationResult, ...]:
+        """返回本次运行产出的 I/O 校验与对齐结果历史。"""
+        return tuple(self._io_validations)
 
     @property
     def created_at(self) -> str:
@@ -547,6 +561,44 @@ class Run:
             created_at=_utc_now_iso(),
         )
         self._results.append(result)
+        return result
+
+    def validate_io(
+        self,
+        window: Window,
+        *,
+        output_channel: str,
+        input_channel: str | None = None,
+        reference_channel: str | None = None,
+        channel_map: ChannelMap | None = None,
+        alignment: AlignmentMethod = "exact",
+        anchor: AnchorRole = "output",
+        tolerance: float | None = None,
+        max_gap: float | None = None,
+        loop_mode: LoopMode = "unknown",
+        operating_condition: Mapping[str, object] | None = None,
+    ) -> IOValidationResult:
+        """基于本运行冻结的窗口校验实际输入与测量输出、换算单位并对齐时间轴。"""
+        owned = self._windows_by_id.get(window.snapshot_id)
+        if owned is None or owned is not window:
+            raise ValueError(f"窗口快照 {window.snapshot_id} 不属于当前运行 {self._run_id}")
+
+        result = validate_window_io(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            window=window,
+            output_channel=output_channel,
+            input_channel=input_channel,
+            reference_channel=reference_channel,
+            channel_map=channel_map,
+            alignment=alignment,
+            anchor=anchor,
+            tolerance=tolerance,
+            max_gap=max_gap,
+            loop_mode=loop_mode,
+            operating_condition=operating_condition,
+        )
+        self._io_validations.append(result)
         return result
 
 
