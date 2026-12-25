@@ -134,12 +134,42 @@ function invalidCapability(errorCode = "INVALID_CAPABILITIES_RESPONSE") {
     };
 }
 
+function isPlainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionalStrField(obj, key) {
+    const val = obj[key];
+    if (val === undefined || val === null) return { ok: true, value: null };
+    if (typeof val !== "string") return { ok: false, value: null };
+    const trimmed = val.trim();
+    return { ok: true, value: trimmed ? trimmed : null };
+}
+
+function optionalNonNegIntField(obj, key) {
+    const val = obj[key];
+    if (val === undefined || val === null) return { ok: true, value: null };
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
+        return { ok: false, value: null };
+    }
+    return { ok: true, value: val };
+}
+
+function optionalFiniteNumberField(obj, key) {
+    const val = obj[key];
+    if (val === undefined || val === null) return { ok: true, value: null };
+    if (typeof val !== "number" || !Number.isFinite(val)) return { ok: false, value: null };
+    return { ok: true, value: val };
+}
+
 function classifyCapabilities(envelope) {
-    if (!envelope || typeof envelope !== "object") {
+    if (!isPlainObject(envelope)) {
         return invalidCapability();
     }
     if (envelope.ok !== true) {
-        const code = envelope?.error?.code || "INVALID_RESPONSE";
+        const err = isPlainObject(envelope.error) ? envelope.error : null;
+        const rawCode = err ? err.code : null;
+        const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : "INVALID_RESPONSE";
         const isMissing = code === "METHOD_NOT_FOUND";
         return {
             realtime_supported: false,
@@ -152,7 +182,7 @@ function classifyCapabilities(envelope) {
         };
     }
     const result = envelope.result;
-    if (!result || typeof result !== "object") {
+    if (!isPlainObject(result)) {
         return invalidCapability("INVALID_RESPONSE");
     }
     if (result.protocol !== undefined && result.protocol !== null && !Number.isInteger(result.protocol)) {
@@ -201,35 +231,69 @@ function invalidErrorOutcome(errorCode = "INVALID_ERROR_ENVELOPE") {
     };
 }
 
+const ERROR_STR_FIELDS = Object.freeze([
+    "session_id",
+    "subscription_id",
+    "requested_cursor",
+    "cursor",
+    "reason",
+    "method",
+    "clock_source",
+    "time_unit",
+    "time_source_role"
+]);
+
+function validateErrorDetailsFields(details) {
+    for (const field of ERROR_STR_FIELDS) {
+        if (!optionalStrField(details, field).ok) {
+            return { errorCode: "INVALID_ERROR_ENVELOPE", missingCount: null };
+        }
+    }
+    const clockSource = optionalStrField(details, "clock_source").value;
+    const timeUnit = optionalStrField(details, "time_unit").value;
+    const timeRole = optionalStrField(details, "time_source_role").value;
+    if (clockSource !== null && !checkClockContract(clockSource, timeRole, timeUnit)) {
+        return { errorCode: "CLOCK_CONTRACT_MISMATCH", missingCount: null };
+    }
+    const currRev = optionalNonNegIntField(details, "current_history_revision");
+    const histRev = optionalNonNegIntField(details, "history_revision");
+    const missing = optionalNonNegIntField(details, "missing_sample_count");
+    const clearedMs = optionalFiniteNumberField(details, "cleared_at_host_ms");
+    if (!currRev.ok || !histRev.ok || !missing.ok || !clearedMs.ok) {
+        return { errorCode: "INVALID_ERROR_ENVELOPE", missingCount: null };
+    }
+    return { errorCode: null, missingCount: missing.value };
+}
+
 function classifyBridgeError(envelope) {
-    if (!envelope || typeof envelope !== "object" || !envelope.error || typeof envelope.error !== "object") {
+    if (!isPlainObject(envelope) || !isPlainObject(envelope.error)) {
         return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
     }
     const err = envelope.error;
-    const code = typeof err.code === "string" && err.code.trim() ? err.code.trim() : "UNKNOWN_ERROR";
+    const codeField = optionalStrField(err, "code");
+    const msgField = optionalStrField(err, "message");
+    if (!codeField.ok || !msgField.ok) {
+        return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
+    }
+    const code = codeField.value || "UNKNOWN_ERROR";
     const rule = ERROR_CODE_RULES[code];
     if (!rule) {
         return invalidErrorOutcome(code);
     }
-    if (err.details !== undefined && err.details !== null && typeof err.details !== "object") {
+    if (err.details !== undefined && err.details !== null && !isPlainObject(err.details)) {
         return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
     }
-    const details = err.details && typeof err.details === "object" ? err.details : {};
-    if (details.clock_source !== undefined && details.clock_source !== null) {
-        if (!checkClockContract(details.clock_source, details.time_source_role, details.time_unit)) {
-            return invalidErrorOutcome("CLOCK_CONTRACT_MISMATCH");
-        }
-    }
-    const rawMissing = details.missing_sample_count;
-    if (rawMissing !== undefined && rawMissing !== null && (!Number.isInteger(rawMissing) || rawMissing < 0)) {
-        return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
+    const details = isPlainObject(err.details) ? err.details : {};
+    const checked = validateErrorDetailsFields(details);
+    if (checked.errorCode) {
+        return invalidErrorOutcome(checked.errorCode);
     }
     const [outcomeKind, retrySafe, needResub, needReconfirm, boundaryKind] = rule;
     return {
         ok: false,
         outcome_kind: outcomeKind,
         error_code: code,
-        missing_sample_count: outcomeKind === "timeout" ? null : (rawMissing ?? null),
+        missing_sample_count: outcomeKind === "timeout" ? null : checked.missingCount,
         retry_same_cursor_safe: retrySafe,
         requires_resubscribe: needResub,
         requires_user_reconfirm: needReconfirm,
@@ -336,7 +400,14 @@ class BridgeContinuationVerifier {
         if (res.session_id !== this.sessionId) {
             this.state = "reconfirm_required";
             this.boundaries.push({ kind: "session_changed" });
-            return { ok: false, outcome_kind: "session_changed", error_code: null, requires_user_reconfirm: true, can_masquerade_via_csv: false };
+            return {
+                ok: false,
+                outcome_kind: "session_changed",
+                error_code: null,
+                requires_resubscribe: true,
+                requires_user_reconfirm: true,
+                can_masquerade_via_csv: false
+            };
         }
         if (res.subscription_id !== this.subscriptionId) {
             return this._reject("SUBSCRIPTION_MISMATCH", "subscription_not_found");
@@ -344,7 +415,14 @@ class BridgeContinuationVerifier {
         if (res.history_revision !== this.historyRevision) {
             this.state = "reconfirm_required";
             this.boundaries.push({ kind: "history_cleared" });
-            return { ok: false, outcome_kind: "history_cleared", error_code: null, requires_user_reconfirm: true, can_masquerade_via_csv: false };
+            return {
+                ok: false,
+                outcome_kind: "history_cleared",
+                error_code: null,
+                requires_resubscribe: true,
+                requires_user_reconfirm: true,
+                can_masquerade_via_csv: false
+            };
         }
         const clockValid = checkClockContract(res.clock_source, res.time_source_role, res.time_unit);
         const clockMatches =

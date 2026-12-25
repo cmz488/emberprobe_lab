@@ -51,10 +51,13 @@ QualityFlag = Literal[
 
 
 def _validate_finite_number(value: object, label: str) -> float:
-    """校验非布尔有限数值并返回浮点数。"""
+    """校验非布尔有限数值并返回浮点数，溢出时抛出 ValueError。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label}必须为有限数值：{value}")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label}超出有限浮点范围") from exc
     if not math.isfinite(numeric):
         raise ValueError(f"{label}必须为有限数值：{value}")
     return numeric

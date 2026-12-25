@@ -439,13 +439,16 @@ def _optional_int(
 def _optional_float(
     mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
 ) -> float | None:
-    """读取可选非布尔有限数值并转为 float。"""
+    """读取可选非布尔有限数值并转为 float，超大整数溢出时 fail-closed 抛校验异常。"""
     value = mapping.get(key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ContractValidationError(code, f"{ctx}.{key} 必须为数值或 null")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ContractValidationError(code, f"{ctx}.{key} 超出有限浮点范围") from exc
     if not math.isfinite(numeric):
         raise ContractValidationError(code, f"{ctx}.{key} 必须为有限数值")
     return numeric
@@ -589,9 +592,10 @@ def evaluate_bridge_capabilities(envelope: Mapping[str, object]) -> BridgeRealti
 
     if envelope.get("ok") is not True:
         err = envelope.get("error")
+        raw_code = err.get("code") if isinstance(err, Mapping) else None
         code = (
-            str(err.get("code", "INVALID_RESPONSE"))
-            if isinstance(err, Mapping)
+            raw_code.strip()
+            if isinstance(raw_code, str) and raw_code.strip()
             else "INVALID_RESPONSE"
         )
         is_missing = code == "METHOD_NOT_FOUND"
@@ -672,16 +676,17 @@ def evaluate_bridge_capabilities(envelope: Mapping[str, object]) -> BridgeRealti
 def _extract_error_clock(
     details: Mapping[str, object],
 ) -> tuple[str | None, ClockSourceRole | None]:
-    """从错误详情中提取并校验可选时钟来源、角色与时间单位。"""
+    """从错误详情中提取并校验可选时钟来源、角色与时间单位，区分类型错误与取值错误。"""
     clock_source = _optional_str(
         details, "clock_source", "error.details", code="INVALID_ERROR_ENVELOPE"
     )
+    time_unit = _optional_str(details, "time_unit", "error.details", code="INVALID_ERROR_ENVELOPE")
+    role_raw = _optional_str(
+        details, "time_source_role", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
     if clock_source is None:
         return (None, None)
-    time_unit = _optional_str(details, "time_unit", "error.details", code="INVALID_ERROR_ENVELOPE")
-    role = _validate_clock_contract(
-        clock_source, details.get("time_source_role"), time_unit, "error.details"
-    )
+    role = _validate_clock_contract(clock_source, role_raw, time_unit, "error.details")
     return (clock_source, role)
 
 
@@ -734,15 +739,15 @@ def _parse_classified_error_details(
     if outcome_kind == "timeout":
         missing_count = None
 
+    received_ms = _optional_float(
+        details, "cleared_at_host_ms", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
+    reason_text = (
+        _optional_str(details, "reason", "error.details", code="INVALID_ERROR_ENVELOPE")
+        or message
+    )
     boundary = None
     if boundary_kind is not None:
-        received_ms = _optional_float(
-            details, "cleared_at_host_ms", "error.details", code="INVALID_ERROR_ENVELOPE"
-        )
-        reason_text = (
-            _optional_str(details, "reason", "error.details", code="INVALID_ERROR_ENVELOPE")
-            or message
-        )
         boundary = SessionBoundary(
             kind=boundary_kind, timestamp=None, received_at=received_ms, reason=reason_text
         )

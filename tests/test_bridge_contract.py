@@ -942,3 +942,186 @@ def test_float_digest_preserves_precision_beyond_2_pow_53_and_handles_huge_int()
     assert huge_retransmit.retransmitted_batch_seqs == (10,)
 
 
+def test_huge_int_overflow_in_error_pull_and_subscription_timestamps_fail_closed() -> None:
+    """错误详情、拉取时间与订阅通道数值出现 10**400 溢出时均须 fail-closed 不抛异常。"""
+    raw_rt = _load_raw_fixture("retransmit_and_same_timestamp.json")
+    sub = emberlab.parse_bridge_subscription(raw_rt["subscribe_response"])
+
+    # 1. 错误详情 cleared_at_host_ms=10**400 -> invalid_response / INVALID_ERROR_ENVELOPE，状态不变
+    err_huge = {
+        "ok": False,
+        "error": {
+            "code": "HISTORY_CLEARED",
+            "message": "overflow",
+            "details": {"cleared_at_host_ms": 10**400},
+        },
+    }
+    o_err = emberlab.classify_bridge_error(err_huge)
+    assert o_err.ok is False
+    assert o_err.outcome_kind == "invalid_response"
+    assert o_err.error_code == "INVALID_ERROR_ENVELOPE"
+
+    t_err = emberlab.BridgeContinuationTracker(sub)
+    o_t = t_err.apply_pull_envelope(err_huge)
+    assert o_t.ok is False and o_t.error_code == "INVALID_ERROR_ENVELOPE"
+    assert t_err.state == "active" and t_err.boundaries == ()
+
+    # 2. pull 样本 timestamp / host_received_at / probe_read_at 与批次 received_at 为 10**400
+    for field_target in ("timestamp", "host_received_at", "probe_read_at", "received_at"):
+        p_bad = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
+        if field_target == "received_at":
+            p_bad["result"]["batches"][0]["received_at"] = 10**400
+        else:
+            p_bad["result"]["batches"][0]["samples"][0][field_target] = 10**400
+        t_pull = emberlab.BridgeContinuationTracker(sub)
+        o_pull = t_pull.apply_pull_envelope(p_bad)
+        assert o_pull.ok is False
+        assert o_pull.outcome_kind == "invalid_response"
+        assert o_pull.error_code == "INVALID_PULL_RESPONSE"
+        assert t_pull.state == "active" and t_pull.accepted_batch_seqs == ()
+
+    # 3. 订阅通道 observed_since / expected_interval 为 10**400 -> ContractValidationError
+    for ch_field in ("observed_since", "expected_interval"):
+        bad_sub = copy.deepcopy(raw_rt["subscribe_response"])
+        bad_sub["result"]["channels"][0][ch_field] = 10**400
+        with pytest.raises(emberlab.ContractValidationError) as exc_info:
+            emberlab.parse_bridge_subscription(bad_sub)
+        assert exc_info.value.error_code == "INVALID_PULL_RESPONSE"
+
+
+def test_python_and_node_parity_on_malformed_error_and_capability_envelopes() -> None:
+    """Python 与 Node 对畸形错误体、能力错误信封及 ok-pull 状态切换返回一致分类与错误码。"""
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("当前环境未安装 node，跳过双侧畸形错误对等测试")
+
+    malformed_error_cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {
+                "ok": False,
+                "error": {
+                    "code": "HISTORY_CLEARED",
+                    "message": "x",
+                    "details": {"cleared_at_host_ms": "abc"},
+                },
+            },
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        (
+            {
+                "ok": False,
+                "error": {
+                    "code": "HISTORY_CLEARED",
+                    "message": "x",
+                    "details": {"current_history_revision": -1},
+                },
+            },
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        (
+            {
+                "ok": False,
+                "error": {
+                    "code": "CURSOR_EXPIRED",
+                    "message": "x",
+                    "details": {"requested_cursor": 5, "subscription_id": 5},
+                },
+            },
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        (
+            {
+                "ok": False,
+                "error": {"code": "HISTORY_CLEARED", "message": "x", "details": {"reason": 5}},
+            },
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        (
+            {"ok": False, "error": {"code": "CURSOR_EXPIRED", "message": 5}},
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        ({"ok": False, "error": {"code": 5, "message": "x"}}, "INVALID_ERROR_ENVELOPE"),
+        (
+            {"ok": False, "error": {"code": "HISTORY_CLEARED", "message": "x", "details": []}},
+            "INVALID_ERROR_ENVELOPE",
+        ),
+        (
+            {
+                "ok": False,
+                "error": {
+                    "code": "HISTORY_CLEARED",
+                    "message": "x",
+                    "details": {"clock_source": "host_wall", "time_unit": 5},
+                },
+            },
+            "INVALID_ERROR_ENVELOPE",
+        ),
+    ]
+
+    for payload, expected_code in malformed_error_cases:
+        py_out = emberlab.classify_bridge_error(payload)
+        assert py_out.ok is False
+        assert py_out.outcome_kind == "invalid_response"
+        assert py_out.error_code == expected_code
+
+    cap_error_cases = [
+        {"ok": False, "error": {"code": None, "message": "x"}},
+        {"ok": False, "error": {"code": "", "message": "x"}},
+        {"ok": False, "error": {"code": 5, "message": "x"}},
+    ]
+    for cap_env in cap_error_cases:
+        py_cap = emberlab.evaluate_bridge_capabilities(cap_env)
+        assert py_cap.realtime_supported is False
+        assert py_cap.outcome_kind == "invalid_response"
+        assert py_cap.error_code == "INVALID_RESPONSE"
+
+    script = emberlab.contract_fixture_dir() / "validate_contract.cjs"
+    node_input = json.dumps(
+        {
+            "errorCases": [
+                {"payload": payload, "expectedCode": code}
+                for payload, code in malformed_error_cases
+            ],
+            "capCases": cap_error_cases,
+        }
+    )
+    js_check = (
+        "const assert = require('assert');"
+        "const fs = require('fs');"
+        f"const c = require({json.dumps(str(script))});"
+        "const data = JSON.parse(fs.readFileSync(0, 'utf8'));"
+        "for (const item of data.errorCases) {"
+        "  const out = c.classifyBridgeError(item.payload);"
+        "  assert.strictEqual(out.ok, false);"
+        "  assert.strictEqual(out.outcome_kind, 'invalid_response');"
+        "  assert.strictEqual(out.error_code, item.expectedCode);"
+        "}"
+        "for (const capEnv of data.capCases) {"
+        "  const cap = c.classifyCapabilities(capEnv);"
+        "  assert.strictEqual(cap.realtime_supported, false);"
+        "  assert.strictEqual(cap.outcome_kind, 'invalid_response');"
+        "  assert.strictEqual(cap.error_code, 'INVALID_RESPONSE');"
+        "}"
+        "const b = c.loadContractBundle();"
+        "const sub = b.retransmitAndSameTimestamp.subscribe_response.result;"
+        "const p0 = b.retransmitAndSameTimestamp.pull_sequence[0].response;"
+        "const revJump = JSON.parse(JSON.stringify(p0)); revJump.result.history_revision = 2;"
+        "const r1 = new c.BridgeContinuationVerifier(sub).applyPull(revJump);"
+        "assert.strictEqual(r1.outcome_kind, 'history_cleared');"
+        "assert.strictEqual(r1.requires_resubscribe, true);"
+        "assert.strictEqual(r1.requires_user_reconfirm, true);"
+        "const sessJump = JSON.parse(JSON.stringify(p0));"
+        "sessJump.result.session_id = 'sess-rt-99';"
+        "sessJump.result.batches[0].session_id = 'sess-rt-99';"
+        "const r2 = new c.BridgeContinuationVerifier(sub).applyPull(sessJump);"
+        "assert.strictEqual(r2.outcome_kind, 'session_changed');"
+        "assert.strictEqual(r2.requires_resubscribe, true);"
+        "assert.strictEqual(r2.requires_user_reconfirm, true);"
+    )
+    subprocess.run(
+        [node_bin, "-e", js_check],
+        input=node_input,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
