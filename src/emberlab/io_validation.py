@@ -129,11 +129,11 @@ class MissingInterval:
 
 @dataclass(frozen=True)
 class AlignmentReport:
-    """记录跨通道时间对齐方式、有效参数与丢弃统计。
+    """记录跨通道时间对齐方式、有效参数与丢弃/插值统计。
 
     dropped_count 口径为未保留到对齐输出的主通道有效观测与因主行丢弃损失的观测总数；
-    dropped_row_count 为丢失的基准行数；auxiliary_unmatched_count 为辅助参考通道未落
-    在主时间轴上的额外有效样本数（不计入主数据丢失）。
+    dropped_row_count 为丢失的基准行数；interpolated_count 为主通道（output/actual_input）
+    插值点数；auxiliary_unmatched_count / auxiliary_interpolated_count 单独统计辅助参考通道。
     """
 
     method: AlignmentMethod
@@ -145,6 +145,7 @@ class AlignmentReport:
     interpolated_count: int
     dropped_row_count: int = 0
     auxiliary_unmatched_count: int = 0
+    auxiliary_interpolated_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的字典。"""
@@ -158,6 +159,7 @@ class AlignmentReport:
             "dropped_row_count": self.dropped_row_count,
             "auxiliary_unmatched_count": self.auxiliary_unmatched_count,
             "interpolated_count": self.interpolated_count,
+            "auxiliary_interpolated_count": self.auxiliary_interpolated_count,
         }
 
 
@@ -194,7 +196,11 @@ class ValidatedSignal:
 
 @dataclass(frozen=True)
 class IOValidationResult:
-    """实际输入与测量输出的校验、换算、对齐与降级诊断结果。"""
+    """实际输入与测量输出的校验、换算、对齐与降级诊断结果。
+
+    valid_fraction 表示窗口主通道的原始观测有效率；physical_valid_fraction 表示对齐并
+    完成物理换算后的主通道物理值可用率（反映换算溢出后的可用比例）。
+    """
 
     validation_id: str
     run_id: str
@@ -229,6 +235,7 @@ class IOValidationResult:
     degradation_reasons: tuple[str, ...]
     limitations: tuple[str, ...]
     created_at: str
+    physical_valid_fraction: float | None = None
 
     def __post_init__(self) -> None:
         """深度冻结工况、窗口选择、通道定义与序列字段。"""
@@ -289,6 +296,7 @@ class IOValidationResult:
             "alignment": self.alignment.to_dict(),
             "missing_intervals": [item.to_dict() for item in self.missing_intervals],
             "valid_fraction": self.valid_fraction,
+            "physical_valid_fraction": self.physical_valid_fraction,
             "coverage": self.coverage,
             "coverage_computable": self.coverage_computable,
             "quality_flags": list(self.quality_flags),
@@ -419,7 +427,7 @@ def _check_metadata_conflict(
 
 @dataclass(frozen=True)
 class _SegmentContext:
-    """封装窗口连续段编号、首末段范围、会话级断点时间戳与不可定位断点标记。"""
+    """封装窗口连续段编号、首末段范围、乱序标记、会话级断点时间戳与不可定位断点标记。"""
 
     seq_to_seg: Mapping[int, int]
     session_discont_ts: tuple[float, ...]
@@ -427,6 +435,7 @@ class _SegmentContext:
     unlocated_discontinuity: bool
     window_first_seg: int
     window_last_seg: int
+    out_of_order_batches: bool = False
 
 
 @dataclass(frozen=True)
@@ -475,20 +484,20 @@ class _ChannelPoints:
 
 
 def _build_segment_context(window: Window) -> _SegmentContext:
-    """构建连续段编号：批次断点由 segment_id 隔离，仅会话级无批次断点纳入时间屏障。"""
+    """按 batch_seq 升序划分连续段，确保乱序到达的断点批次仍正确隔离前后批次。"""
     discont_boundaries = [b for b in window.boundaries if b.kind == "discontinuous"]
     has_discontinuity = bool(discont_boundaries)
     discont_seqs = {b.batch_seq for b in discont_boundaries if b.batch_seq is not None}
 
-    timeline_seqs = window.spanned_batch_seqs if window.spanned_batch_seqs else window.batch_seqs
+    raw_timeline = window.spanned_batch_seqs if window.spanned_batch_seqs else window.batch_seqs
+    out_of_order = any(
+        prev > nxt for prev, nxt in zip(raw_timeline, raw_timeline[1:], strict=False)
+    )
+    ordered_seqs = sorted(set(raw_timeline) | set(window.batch_seqs))
+
     seq_to_seg: dict[int, int] = {}
     seg_id = 0
-    for seq in timeline_seqs:
-        seg_id += int(seq in discont_seqs)
-        seq_to_seg[seq] = seg_id
-    for seq in window.batch_seqs:
-        if seq in seq_to_seg:
-            continue
+    for seq in ordered_seqs:
         seg_id += int(seq in discont_seqs)
         seq_to_seg[seq] = seg_id
 
@@ -514,6 +523,7 @@ def _build_segment_context(window: Window) -> _SegmentContext:
         unlocated_discontinuity=unlocated,
         window_first_seg=window_first_seg,
         window_last_seg=window_last_seg,
+        out_of_order_batches=out_of_order,
     )
 
 
@@ -958,7 +968,7 @@ def _collect_unconsumed_non_anchor(
 
 @dataclass(frozen=True)
 class _AlignmentBundle:
-    """封装对齐结果、丢弃统计、按段查找失败/保留区间及换算溢出标记。"""
+    """封装对齐结果、丢弃统计、按段查找失败/保留区间及主/辅换算溢出标记。"""
 
     timestamps: np.ndarray
     signals: Mapping[str, ValidatedSignal]
@@ -966,7 +976,8 @@ class _AlignmentBundle:
     lookup_failures: list[_ScopedInterval]
     primary_lookup_failure_count: int
     preserved_intervals: list[MissingInterval]
-    has_scaling_overflow: bool
+    has_primary_overflow: bool
+    has_auxiliary_overflow: bool
 
 
 def _align_signals(
@@ -982,7 +993,7 @@ def _align_signals(
     max_gap: float | None,
     seg_ctx: _SegmentContext,
 ) -> _AlignmentBundle:
-    """仅按主通道决定保留行，参考通道作为可选辅助对齐且缺样不截断主数据。"""
+    """仅按主通道决定保留行，参考通道作为可选辅助对齐，溢出与插值分别统计。"""
     all_cids = tuple(
         dict.fromkeys((*primary_cids, *((auxiliary_ref_cid,) if auxiliary_ref_cid else ())))
     )
@@ -998,8 +1009,10 @@ def _align_signals(
     row_dropped_intervals: list[MissingInterval] = []
     dropped_obs_count = 0
     dropped_row_count = 0
-    interpolated_count = 0
-    has_overflow = False
+    primary_interpolated_count = 0
+    auxiliary_interpolated_count = 0
+    has_primary_overflow = False
+    has_auxiliary_overflow = False
 
     for anchor_pt in anchor_points:
         row_picks, failures = _align_primary_row(
@@ -1014,7 +1027,9 @@ def _align_signals(
             seg_ctx=seg_ctx,
         )
         if failures:
-            has_overflow = has_overflow or any(r == "scaling_overflow" for _, r in failures)
+            has_primary_overflow = has_primary_overflow or any(
+                r == "scaling_overflow" for _, r in failures
+            )
             primary_lookup_failure_count += len(failures)
             dropped_row_count += 1
             dropped_obs_count += _record_dropped_row(
@@ -1038,8 +1053,8 @@ def _align_signals(
         for cid, pick in row_picks.items():
             picks_by_cid[cid].append(pick)
             consumed_by_cid[cid].update(pick.used_indices)
-            interpolated_count += int(pick.interpolated)
-            has_overflow = has_overflow or pick.scaling_overflow
+            primary_interpolated_count += int(pick.interpolated)
+            has_primary_overflow = has_primary_overflow or pick.scaling_overflow
 
         if auxiliary_ref_cid is None:
             continue
@@ -1055,10 +1070,10 @@ def _align_signals(
         if ref_pick is not None:
             picks_by_cid[auxiliary_ref_cid].append(ref_pick)
             consumed_by_cid[auxiliary_ref_cid].update(ref_pick.used_indices)
-            interpolated_count += int(ref_pick.interpolated)
-            has_overflow = has_overflow or ref_pick.scaling_overflow
+            auxiliary_interpolated_count += int(ref_pick.interpolated)
+            has_auxiliary_overflow = has_auxiliary_overflow or ref_pick.scaling_overflow
             continue
-        has_overflow = has_overflow or ref_err == "scaling_overflow"
+        has_auxiliary_overflow = has_auxiliary_overflow or ref_err == "scaling_overflow"
         picks_by_cid[auxiliary_ref_cid].append(
             _AlignedPick(
                 raw_value=None,
@@ -1111,9 +1126,10 @@ def _align_signals(
         max_gap=max_gap if method == "linear" else None,
         matched_count=len(aligned_ts),
         dropped_count=dropped_obs_count,
-        interpolated_count=interpolated_count,
+        interpolated_count=primary_interpolated_count,
         dropped_row_count=dropped_row_count,
         auxiliary_unmatched_count=aux_extra_count,
+        auxiliary_interpolated_count=auxiliary_interpolated_count,
     )
     return _AlignmentBundle(
         timestamps=_readonly_array(aligned_ts, np.float64),
@@ -1122,7 +1138,8 @@ def _align_signals(
         lookup_failures=lookup_failures,
         primary_lookup_failure_count=primary_lookup_failure_count,
         preserved_intervals=[*row_dropped_intervals, *primary_unconsumed],
-        has_scaling_overflow=has_overflow,
+        has_primary_overflow=has_primary_overflow,
+        has_auxiliary_overflow=has_auxiliary_overflow,
     )
 
 
@@ -1205,7 +1222,8 @@ def _segment_leading_gap(
     assert eff_start is not None
     if first_ts <= eff_start:
         return None
-    origin = observed_since if observed_since is not None else eff_start
+    # 与 sampling_grid_bounds 对齐：未声明 observed_since 时以首样本时间为网格相位原点。
+    origin = observed_since if observed_since is not None else first_ts
     tol = interval * 1e-6 + 1e-12
     k_min = math.ceil((eff_start - origin - tol) / interval)
     if observed_since is not None:
@@ -1674,6 +1692,10 @@ def _bind_input_role(
             f"通道 {input_cid} 声明为参考指令（reference_command），"
             "已拒绝冒充对象实际输入并从输入对齐中剔除。"
         )
+        if loop_mode == "closed_loop":
+            limitations.append(
+                "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
+            )
         return (None, True)
 
     _append_unique(reasons, "invalid_input_role")
@@ -1682,7 +1704,17 @@ def _bind_input_role(
         f"输入通道 {input_cid} 声明角色为 {input_decl.role}（需为 plant_input），"
         "已拒绝作为对象实际输入并从对齐中剔除。"
     )
-    return (None, effective_ref_cid is not None)
+    if effective_ref_cid is None:
+        return (None, False)
+    _append_unique(reasons, "reference_only_input")
+    limitations.append(
+        f"输入通道被拒绝后仅剩参考指令通道 {effective_ref_cid}，不能将其冒充对象实际输入。"
+    )
+    if loop_mode == "closed_loop":
+        limitations.append(
+            "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
+        )
+    return (None, True)
 
 
 def _extract_window_bounds(window: Window) -> tuple[float | None, float | None, int | None]:
@@ -1705,24 +1737,30 @@ def _append_reference_metadata_limitations(
     reasons: list[str],
     limitations: list[str],
 ) -> None:
-    """记录辅助参考通道的单位与确认状态提示，仅在 reference_only 时写入降级原因。"""
+    """记录参考通道的单位与确认状态诊断，仅在存在实际输入时按辅助通道提示不阻断就绪。"""
     if reference_signal is None or reference_signal.channel_id in seen_cids:
         return
+    cid = reference_signal.channel_id
     if reference_signal.unit is None:
         if reference_only:
             _append_unique(reasons, "unknown_unit")
-        limitations.append(
-            f"辅助参考通道 {reference_signal.channel_id} 缺少已知单位（unit=None），"
-            "未阻断主输入输出就绪判定。"
-        )
+            limitations.append(f"参考通道 {cid} 缺少已知单位（unit=None），未凭变量名推断量纲。")
+        else:
+            limitations.append(
+                f"辅助参考通道 {cid} 缺少已知单位（unit=None），未阻断主输入输出就绪判定。"
+            )
     if reference_signal.declaration.confirmation_status != "confirmed":
+        status_label = reference_signal.declaration.confirmation_status
         if reference_only:
             _append_unique(reasons, "unconfirmed_channel_declaration")
-        limitations.append(
-            f"辅助参考通道 {reference_signal.channel_id} 的映射确认状态为 "
-            f"{reference_signal.declaration.confirmation_status}（未确认），"
-            "未阻断主输入输出就绪判定。"
-        )
+            limitations.append(
+                f"参考通道 {cid} 的映射确认状态为 {status_label}（未确认），物理换算存在限制。"
+            )
+        else:
+            limitations.append(
+                f"辅助参考通道 {cid} 的映射确认状态为 {status_label}（未确认），"
+                "未阻断主输入输出就绪判定。"
+            )
 
 
 def _append_signal_and_quality_limitations(
@@ -1736,14 +1774,16 @@ def _append_signal_and_quality_limitations(
     raw_max_gap: float | None,
     seg_ctx: _SegmentContext,
     align_report: AlignmentReport,
-    has_scaling_overflow: bool,
+    has_primary_overflow: bool,
+    has_auxiliary_overflow: bool,
     valid_fraction: float | None,
+    physical_valid_fraction: float | None,
     coverage: float | None,
     coverage_computable: bool,
     reasons: list[str],
     limitations: list[str],
 ) -> None:
-    """汇总主/辅通道单位、确认状态、回路、断点、样本量、溢出与额外辅助样本提示。"""
+    """汇总主/辅通道单位、确认状态、回路、断点、乱序、样本量、溢出与插值提示。"""
     seen_cids: set[str] = set()
     for sig in primary_signals:
         if sig.channel_id in seen_cids:
@@ -1780,9 +1820,29 @@ def _append_signal_and_quality_limitations(
     if seg_ctx.unlocated_discontinuity:
         _append_unique(reasons, "unlocated_discontinuity")
         limitations.append("存在无法定位批次或时间戳的采样断点，已保守禁止跨点匹配与插值。")
-    if has_scaling_overflow:
+    if seg_ctx.out_of_order_batches:
+        limitations.append("批次按乱序到达，已按 batch_seq 升序划分连续段以隔离断点前后样本。")
+    if has_primary_overflow:
         _append_unique(reasons, "scaling_overflow")
-        limitations.append("部分原始样本换算超出有限浮点范围，已保留原值并在物理值中标为无效。")
+        phys_text = (
+            f"{physical_valid_fraction:.3f}" if physical_valid_fraction is not None else "未知"
+        )
+        limitations.append(
+            "主通道部分原始样本换算超出有限浮点范围，已保留原值并在物理值中标为无效"
+            f"（对齐后物理值有效率 {phys_text}，quality_flags 已标记 invalid）。"
+        )
+    if has_auxiliary_overflow and reference_signal is not None:
+        if reference_only:
+            _append_unique(reasons, "scaling_overflow")
+            limitations.append(
+                f"仅参考输入模式下，参考通道 {reference_signal.channel_id} 存在换算溢出，"
+                "已保留原值并在物理值中标为无效。"
+            )
+        else:
+            limitations.append(
+                f"辅助参考通道 {reference_signal.channel_id} 存在换算溢出，已在参考信号 "
+                "valid_mask 中标为无效，未阻断主输入输出就绪判定。"
+            )
     if align_report.matched_count < 2:
         _append_unique(reasons, "insufficient_aligned_samples")
         limitations.append(
@@ -1792,12 +1852,15 @@ def _append_signal_and_quality_limitations(
         limitations.append(f"对齐方式 {alignment} 不使用 tolerance 参数，已在报告中忽略。")
     if alignment != "linear" and raw_max_gap is not None:
         limitations.append(f"对齐方式 {alignment} 不使用 max_gap 参数，已在报告中忽略。")
-    if alignment == "linear" and raw_max_gap is None and align_report.interpolated_count > 0:
+    any_interp = (
+        align_report.interpolated_count > 0 or align_report.auxiliary_interpolated_count > 0
+    )
+    if alignment == "linear" and raw_max_gap is None and any_interp:
         limitations.append("线性对齐未指定 max_gap 上限，仅受采样断点与显式缺失/无效样本隔离。")
     if not coverage_computable and not seg_ctx.has_discontinuity:
         limitations.append("部分主通道未声明期望采样间隔，无法计算主数据网格覆盖率与未记录缺口。")
     if valid_fraction is not None and valid_fraction < 1.0:
-        limitations.append(f"主通道观测有效率为 {valid_fraction:.3f}，下游辨识须核对质量阈值。")
+        limitations.append(f"主通道原始观测有效率为 {valid_fraction:.3f}，下游辨识须核对质量阈值。")
     if coverage is not None and coverage < 1.0:
         limitations.append(f"主通道网格采样覆盖率为 {coverage:.3f}，下游辨识须核对缺失影响。")
     if align_report.dropped_count > 0:
@@ -1813,8 +1876,14 @@ def _append_signal_and_quality_limitations(
         )
     if align_report.interpolated_count > 0:
         limitations.append(
-            f"线性对齐生成了 {align_report.interpolated_count} 个插值点，"
+            f"线性对齐在主通道生成了 {align_report.interpolated_count} 个插值点，"
             "已通过 interpolated_mask 与原始测量区分。"
+        )
+    if align_report.auxiliary_interpolated_count > 0 and reference_signal is not None:
+        limitations.append(
+            f"线性对齐在辅助参考通道 {reference_signal.channel_id} 生成了 "
+            f"{align_report.auxiliary_interpolated_count} 个插值点，"
+            "已通过参考通道 interpolated_mask 与原始测量区分。"
         )
 
 
@@ -1977,6 +2046,9 @@ def validate_window_io(
     if has_primary_loss and "missing" not in flags:
         flags = [f for f in flags if f != "valid"]
         flags.append("missing")
+    if bundle.has_primary_overflow and "invalid" not in flags:
+        flags = [f for f in flags if f != "valid"]
+        flags.append("invalid")
     if bundle.report.matched_count < 2 and "insufficient" not in flags:
         flags = [f for f in flags if f != "valid"]
         flags.append("insufficient")
@@ -1987,6 +2059,9 @@ def validate_window_io(
     )
     reference = bundle.signals[binding.reference_cid] if binding.reference_cid is not None else None
     primary_signals = [sig for sig in (output_signal, actual_input) if sig is not None]
+    total_phys = sum(int(sig.valid_mask.size) for sig in primary_signals)
+    valid_phys = sum(int(np.count_nonzero(sig.valid_mask)) for sig in primary_signals)
+    physical_valid_fraction = (valid_phys / total_phys) if total_phys > 0 else None
 
     _append_signal_and_quality_limitations(
         primary_signals=primary_signals,
@@ -1998,8 +2073,10 @@ def validate_window_io(
         raw_max_gap=validated_gap,
         seg_ctx=seg_ctx,
         align_report=bundle.report,
-        has_scaling_overflow=bundle.has_scaling_overflow,
+        has_primary_overflow=bundle.has_primary_overflow,
+        has_auxiliary_overflow=bundle.has_auxiliary_overflow,
         valid_fraction=valid_fraction,
+        physical_valid_fraction=physical_valid_fraction,
         coverage=coverage,
         coverage_computable=coverage_computable,
         reasons=reasons,
@@ -2038,6 +2115,7 @@ def validate_window_io(
         alignment=bundle.report,
         missing_intervals=missing_intervals,
         valid_fraction=valid_fraction,
+        physical_valid_fraction=physical_valid_fraction,
         coverage=coverage,
         coverage_computable=coverage_computable,
         quality_flags=tuple(flags),

@@ -294,3 +294,94 @@ def test_compute_statistics_rejects_cloned_window_with_forged_snapshot_id() -> N
         run.compute_statistics(forged_window)
 
 
+@pytest.mark.parametrize("value_type", ["float64", "int64"])
+def test_compute_statistics_handles_huge_int_overflow_for_mixed_and_all_unconvertible(
+    value_type: str,
+) -> None:
+    """float64/int64 通道含超大整数样本时，统计接口不抛 OverflowError 且数量、诊断与原值一致。"""
+    session = emberlab.Session(
+        session_id=f"sess-huge-{value_type}",
+        source_id="recording://huge",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch = emberlab.Channel(
+        channel_id="x",
+        name="大整数通道",
+        variable="demo.huge",
+        value_type=value_type,
+        unit="V",
+    )
+
+    # 场景 1：混合样本 [10**400, 2] -> 原值保留，1 条参与浮点统计，均值=2.0，无 std
+    ds_mixed = emberlab.RecordedDataset(
+        dataset_id=f"huge-mixed-{value_type}",
+        source_ref="memory://huge-mixed",
+        session=session,
+        channels={"x": ch},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id=session.session_id,
+                samples=(
+                    emberlab.Sample(channel_id="x", timestamp=0.0, value=10**400),
+                    emberlab.Sample(channel_id="x", timestamp=0.1, value=2),
+                ),
+            ),
+        ),
+    )
+    run_mixed = emberlab.create_run(emberlab.RecordingSource(ds_mixed), name="huge-mixed")
+    win_mixed = run_mixed.freeze_window()
+    assert win_mixed.series["x"].raw_values == (10**400, 2)
+
+    res_mixed = run_mixed.compute_statistics(win_mixed)
+    stat_mixed = res_mixed.statistics["x"]
+    assert stat_mixed.count == 2
+    assert stat_mixed.valid_count == 1
+    assert stat_mixed.invalid_count == 1
+    assert stat_mixed.mean == pytest.approx(2.0)
+    assert stat_mixed.min == pytest.approx(2.0)
+    assert stat_mixed.max == pytest.approx(2.0)
+    assert stat_mixed.std is None
+    assert stat_mixed.valid_fraction == pytest.approx(0.5)
+    assert "invalid" in stat_mixed.quality_flags
+    assert "valid" not in stat_mixed.quality_flags
+    assert res_mixed.valid_count == 1
+    assert res_mixed.valid_fraction == pytest.approx(0.5)
+    assert "invalid" in res_mixed.quality_flags
+    assert any("float64" in msg or "溢出" in msg or "超出" in msg for msg in stat_mixed.diagnostics)
+    assert any("标准差" in msg for msg in stat_mixed.diagnostics)
+
+    # 场景 2：全部不可换算 [10**400] -> valid_count=0，统计量为 None，标记 insufficient/invalid
+    ds_all = emberlab.RecordedDataset(
+        dataset_id=f"huge-all-{value_type}",
+        source_ref="memory://huge-all",
+        session=session,
+        channels={"x": ch},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id=session.session_id,
+                samples=(emberlab.Sample(channel_id="x", timestamp=0.0, value=10**400),),
+            ),
+        ),
+    )
+    run_all = emberlab.create_run(emberlab.RecordingSource(ds_all), name="huge-all")
+    res_all = run_all.compute_statistics(run_all.freeze_window())
+    stat_all = res_all.statistics["x"]
+    assert stat_all.count == 1
+    assert stat_all.valid_count == 0
+    assert stat_all.invalid_count == 1
+    assert stat_all.mean is None
+    assert stat_all.std is None
+    assert stat_all.min is None
+    assert stat_all.max is None
+    assert "invalid" in stat_all.quality_flags
+    assert "insufficient" in stat_all.quality_flags
+    assert "invalid" in res_all.quality_flags
+    assert "insufficient" in res_all.quality_flags
+
+

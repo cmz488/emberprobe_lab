@@ -2552,6 +2552,593 @@ def test_validate_io_huge_int_on_float64_channel_freezes_and_degrades_gracefully
     )
     assert res.status == "degraded"
     assert "scaling_overflow" in res.degradation_reasons
+    assert "invalid" in res.quality_flags
+    assert "valid" not in res.quality_flags
+    assert res.valid_fraction == pytest.approx(1.0)
+    assert res.physical_valid_fraction == pytest.approx(0.75)
     assert res.actual_input is not None
     assert res.actual_input.raw_values[0] == 10**400
     assert res.actual_input.valid_mask.tolist() == [False, True]
+
+
+def test_validate_io_auxiliary_reference_overflow_and_interpolation_are_isolated_from_primary(
+    tmp_path: Path,
+) -> None:
+    """辅助参考的直接溢出与线性插值溢出不阻断主 I/O；仅参考模式溢出仍降级；插值计数分主辅。"""
+    session = emberlab.Session(
+        session_id="sess-aux-ovf",
+        source_id="recording://aux-ovf",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    channels = {
+        "u": emberlab.Channel(
+            channel_id="u",
+            name="输入",
+            variable="ctrl.u",
+            value_type="float64",
+            unit="V",
+            quantity="voltage",
+            observed_since=0.0,
+            expected_interval=0.1,
+        ),
+        "y": emberlab.Channel(
+            channel_id="y",
+            name="输出",
+            variable="sensor.y",
+            value_type="float64",
+            unit="rad/s",
+            quantity="angular_velocity",
+            observed_since=0.0,
+            expected_interval=0.1,
+        ),
+        "r": emberlab.Channel(
+            channel_id="r",
+            name="参考",
+            variable="ctrl.ref",
+            value_type="float64",
+            unit="rad/s",
+            quantity="angular_velocity",
+        ),
+    }
+    toml_path = tmp_path / "ref_scale2.toml"
+    toml_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'quantity = "voltage"\n'
+            'unit = "V"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n\n'
+            "[channels.r]\n"
+            'variable = "ctrl.ref"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            "scale = 2.0\n"
+            'confirmation_status = "confirmed"\n'
+            'role = "reference_command"\n'
+        ),
+        encoding="utf-8",
+    )
+    cmap = emberlab.load_channel_map(toml_path)
+
+    # 场景 1：直接匹配时 r@0.0 = 1e308 * 2.0 溢出 -> 主 I/O 仍 ready，r 标无效并记录限制
+    ds_direct = emberlab.RecordedDataset(
+        dataset_id="aux-direct-ovf",
+        source_ref="memory://aux-direct-ovf",
+        session=session,
+        channels=channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-aux-ovf",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=1e308),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.1, value=5.0),
+                ),
+            ),
+        ),
+    )
+    run_d = emberlab.create_run(emberlab.RecordingSource(ds_direct), name="aux-direct-ovf")
+    win_d = run_d.freeze_window()
+    res_d = run_d.validate_io(
+        win_d,
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    assert res_d.status == "ready"
+    assert res_d.plant_io_ready is True
+    assert res_d.degradation_reasons == ()
+    assert res_d.quality_flags == ("valid",)
+    assert res_d.reference is not None
+    assert res_d.reference.valid_mask.tolist() == [False, True]
+    assert res_d.reference.raw_values == (1e308, 5.0)
+    assert any("参考" in msg and "溢出" in msg for msg in res_d.limitations)
+
+    # 仅参考输入模式下同样数据仍降级并含 scaling_overflow
+    res_ref_only = run_d.validate_io(
+        win_d,
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    assert res_ref_only.status == "degraded"
+    assert "scaling_overflow" in res_ref_only.degradation_reasons
+
+    # 场景 2：线性插值时 r 左端点 1e308 * 2.0 溢出 -> 主 I/O 仍 ready
+    ds_lin_ovf = emberlab.RecordedDataset(
+        dataset_id="aux-lin-ovf",
+        source_ref="memory://aux-lin-ovf",
+        session=session,
+        channels=channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-aux-ovf",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=1e308),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.2, value=3.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=30.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.2, value=5.0),
+                ),
+            ),
+        ),
+    )
+    run_lo = emberlab.create_run(emberlab.RecordingSource(ds_lin_ovf), name="aux-lin-ovf")
+    res_lo = run_lo.validate_io(
+        run_lo.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert res_lo.status == "ready"
+    assert res_lo.plant_io_ready is True
+    assert res_lo.reference is not None
+    assert res_lo.reference.valid_mask.tolist() == [False, False, True]
+    assert any(
+        m.reason == "scaling_overflow" and m.channel_ids == ("r",)
+        for m in res_lo.missing_intervals
+    )
+
+    # 场景 3：仅辅助参考通道线性插值 -> interpolated_count==0，auxiliary_interpolated_count==1
+    ds_lin_ref = emberlab.RecordedDataset(
+        dataset_id="aux-lin-interp",
+        source_ref="memory://aux-lin-interp",
+        session=session,
+        channels=channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-aux-ovf",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=20.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.2, value=3.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=30.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.2, value=7.0),
+                ),
+            ),
+        ),
+    )
+    run_li = emberlab.create_run(emberlab.RecordingSource(ds_lin_ref), name="aux-lin-interp")
+    res_li = run_li.validate_io(
+        run_li.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=_confirmed_ior_map(tmp_path),
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert res_li.alignment.interpolated_count == 0
+    assert res_li.alignment.auxiliary_interpolated_count == 1
+    assert res_li.output.interpolated_mask.tolist() == [False, False, False]
+    assert res_li.actual_input is not None
+    assert res_li.actual_input.interpolated_mask.tolist() == [False, False, False]
+    assert res_li.reference is not None
+    assert res_li.reference.interpolated_mask.tolist() == [False, True, False]
+    assert any("辅助参考通道" in msg and "插值点" in msg for msg in res_li.limitations)
+
+
+def test_validate_io_discontinuous_leading_gap_matches_grid_phase_without_observed_since(
+    tmp_path: Path,
+) -> None:
+    """observed_since=None 时，断点窗口前导缺口网格相位须与无断点路径完全一致。"""
+    session = emberlab.Session(
+        session_id="sess-phase",
+        source_id="recording://phase",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    # 场景 1：start_time=0.0，interval=0.2，首样本 0.35/0.55，obs=None -> 仅缺 1 槽（0.15->0.35）
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        observed_since=None,
+        expected_interval=0.2,
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        observed_since=None,
+        expected_interval=0.2,
+    )
+    b1 = emberlab.Batch(
+        batch_seq=1,
+        session_id="sess-phase",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=0.35, value=1.0),
+            emberlab.Sample(channel_id="y", timestamp=0.35, value=1.0),
+            emberlab.Sample(channel_id="u", timestamp=0.55, value=2.0),
+            emberlab.Sample(channel_id="y", timestamp=0.55, value=2.0),
+        ),
+    )
+    b2 = emberlab.Batch(
+        batch_seq=2,
+        session_id="sess-phase",
+        discontinuous=True,
+        boundary_reason="reset",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=3.0, value=3.0),
+            emberlab.Sample(channel_id="y", timestamp=3.0, value=3.0),
+            emberlab.Sample(channel_id="u", timestamp=3.2, value=4.0),
+            emberlab.Sample(channel_id="y", timestamp=3.2, value=4.0),
+        ),
+    )
+    ds_disc = emberlab.RecordedDataset(
+        dataset_id="phase-disc",
+        source_ref="memory://phase-disc",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(b1, b2),
+    )
+    run_disc = emberlab.create_run(emberlab.RecordingSource(ds_disc), name="phase-disc")
+    res_disc = run_disc.validate_io(
+        run_disc.freeze_window(start_time=0.0, end_time=3.3),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    u_gaps = [
+        (m.start_time, m.end_time, m.missing_count)
+        for m in res_disc.missing_intervals
+        if m.reason == "timestamp_gap" and m.channel_ids == ("u",)
+    ]
+    assert u_gaps == [(pytest.approx(0.15), pytest.approx(0.35), 1)]
+
+    # 无断点对照：相同首段样本的前导缺口完全一致
+    ds_nodisc = emberlab.RecordedDataset(
+        dataset_id="phase-nodisc",
+        source_ref="memory://phase-nodisc",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(b1,),
+    )
+    run_nd = emberlab.create_run(emberlab.RecordingSource(ds_nodisc), name="phase-nodisc")
+    res_nd = run_nd.validate_io(
+        run_nd.freeze_window(start_time=0.0, end_time=0.55),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    u_gaps_nd = [
+        (m.start_time, m.end_time, m.missing_count)
+        for m in res_nd.missing_intervals
+        if m.reason == "timestamp_gap" and m.channel_ids == ("u",)
+    ]
+    assert u_gaps_nd == u_gaps
+
+    # 场景 2：不应报前导缺口（start_time=0.0，interval=0.5，首样本 0.3，obs=None）
+    ch_u5 = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        observed_since=None,
+        expected_interval=0.5,
+    )
+    ch_y5 = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        observed_since=None,
+        expected_interval=0.5,
+    )
+    ds_nolead = emberlab.RecordedDataset(
+        dataset_id="phase-nolead",
+        source_ref="memory://phase-nolead",
+        session=session,
+        channels={"u": ch_u5, "y": ch_y5},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-phase",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.3, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.3, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.3, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.3, value=2.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-phase",
+                discontinuous=True,
+                boundary_reason="reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=5.0, value=3.0),
+                    emberlab.Sample(channel_id="y", timestamp=5.0, value=3.0),
+                    emberlab.Sample(channel_id="u", timestamp=5.5, value=4.0),
+                    emberlab.Sample(channel_id="y", timestamp=5.5, value=4.0),
+                ),
+            ),
+        ),
+    )
+    run_nl = emberlab.create_run(emberlab.RecordingSource(ds_nolead), name="phase-nolead")
+    res_nl = run_nl.validate_io(
+        run_nl.freeze_window(start_time=0.0, end_time=6.0),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    u_gaps_nl = [
+        (m.start_time, m.end_time, m.missing_count)
+        for m in res_nl.missing_intervals
+        if m.reason == "timestamp_gap" and m.channel_ids == ("u",)
+    ]
+    # 无前导缺口，仅中段 0.3->1.3 (1) 与末段尾缺口 5.5->6.0 (1)
+    assert u_gaps_nl == [
+        (pytest.approx(0.3), pytest.approx(1.3), 1),
+        (pytest.approx(5.5), pytest.approx(6.0), 1),
+    ]
+
+
+def test_validate_io_out_of_order_batches_reference_only_diagnostics_and_cross_seg_invalid(
+    tmp_path: Path,
+) -> None:
+    """乱序到达断点批次不跨段误报缺口；仅参考/非法输入+参考诊断一致；跨段 invalid 与端点保真。"""
+    session = emberlab.Session(
+        session_id="sess-r4-misc",
+        source_id="recording://r4-misc",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        observed_since=0.0,
+        expected_interval=0.1,
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        observed_since=0.0,
+        expected_interval=0.1,
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    # 1. 乱序到达批次 [2(discontinuous), 1] 不得归入同段产生 998 槽伪缺口
+    ds_ooo = emberlab.RecordedDataset(
+        dataset_id="ooo-batches",
+        source_ref="memory://ooo-batches",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-r4-misc",
+                discontinuous=True,
+                boundary_reason="reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=100.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=100.0, value=10.0),
+                    emberlab.Sample(channel_id="u", timestamp=100.1, value=11.0),
+                    emberlab.Sample(channel_id="y", timestamp=100.1, value=11.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-r4-misc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=2.0),
+                ),
+            ),
+        ),
+    )
+    run_ooo = emberlab.create_run(emberlab.RecordingSource(ds_ooo), name="ooo-batches")
+    res_ooo = run_ooo.validate_io(
+        run_ooo.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    assert [m for m in res_ooo.missing_intervals if m.reason == "timestamp_gap"] == []
+    assert any("乱序" in msg for msg in res_ooo.limitations)
+
+    # 2. 仅参考输入且参考未确认/未知单位时，limitations 不得自相矛盾地写“未阻断主输入输出就绪判定”
+    ch_r = emberlab.Channel(
+        channel_id="r", name="参考", variable="ctrl.ref", value_type="float64", unit=None
+    )
+    ds_ref = emberlab.RecordedDataset(
+        dataset_id="ref-diag",
+        source_ref="memory://ref-diag",
+        session=session,
+        channels={"u": ch_u, "y": ch_y, "r": ch_r},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-r4-misc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.1, value=5.0),
+                ),
+            ),
+        ),
+    )
+    ref_toml = tmp_path / "ref_unconf.toml"
+    ref_toml.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'unit = "V"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "unknown"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n\n'
+            "[channels.r]\n"
+            'variable = "ctrl.ref"\n'
+            'confirmation_status = "unconfirmed"\n'
+            'role = "reference_command"\n'
+        ),
+        encoding="utf-8",
+    )
+    cmap_ref = emberlab.load_channel_map(ref_toml)
+    run_ref = emberlab.create_run(emberlab.RecordingSource(ds_ref), name="ref-diag")
+    win_ref = run_ref.freeze_window()
+
+    res_ro = run_ref.validate_io(
+        win_ref,
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap_ref,
+        loop_mode="closed_loop",
+    )
+    assert "unknown_unit" in res_ro.degradation_reasons
+    assert "unconfirmed_channel_declaration" in res_ro.degradation_reasons
+    assert all("未阻断" not in msg for msg in res_ro.limitations)
+
+    # 非法输入角色 + 合法参考通道在闭环下须包含 reference_only_input 与闭环提示
+    res_inv_u = run_ref.validate_io(
+        win_ref,
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap_ref,
+        loop_mode="closed_loop",
+    )
+    assert res_inv_u.reference_only is True
+    assert "invalid_input_role" in res_inv_u.degradation_reasons
+    assert "reference_only_input" in res_inv_u.degradation_reasons
+    assert any("闭环" in msg for msg in res_inv_u.limitations)
+
+    # 3. 跨段 invalid_sample 与断点路径段内缺口端点重复时间戳均不得被吞掉
+    ds_inv_cross = emberlab.RecordedDataset(
+        dataset_id="inv-cross",
+        source_ref="memory://inv-cross",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-r4-misc",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.5),
+                    emberlab.Sample(channel_id="u", timestamp=0.2, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=5.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-r4-misc",
+                discontinuous=True,
+                boundary_reason="reset",
+                samples=(
+                    emberlab.Sample(
+                        channel_id="u", timestamp=0.5, value=-1.0, valid=False, missing=False
+                    ),
+                ),
+            ),
+        ),
+    )
+    run_ic = emberlab.create_run(emberlab.RecordingSource(ds_inv_cross), name="inv-cross")
+    res_ic = run_ic.validate_io(
+        run_ic.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    u_unmatched = [
+        m.start_time
+        for m in res_ic.missing_intervals
+        if m.reason == "unmatched_alignment" and m.channel_ids == ("u",)
+    ]
+    assert pytest.approx(0.0) in u_unmatched
+    assert pytest.approx(0.5) in u_unmatched
+    assert any(
+        m.reason == "invalid_sample"
+        and m.channel_ids == ("u",)
+        and m.start_time == pytest.approx(0.5)
+        for m in res_ic.missing_intervals
+    )
