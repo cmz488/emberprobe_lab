@@ -133,7 +133,15 @@ def _build_values_array(
             return _readonly_array(raw_values, np.int64)
         return _readonly_array(list(raw_values), object)
 
-    floats = [np.nan if v is None else float(v) for v in raw_values]
+    floats: list[float] = []
+    for v in raw_values:
+        if v is None:
+            floats.append(np.nan)
+            continue
+        try:
+            floats.append(float(v))
+        except OverflowError:
+            return _readonly_array(list(raw_values), object)
     return _readonly_array(floats, np.float64)
 
 
