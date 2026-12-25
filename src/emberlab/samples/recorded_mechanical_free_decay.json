@@ -1,0 +1,2957 @@
+{
+  "schema_version": 1,
+  "dataset_id": "sample-mechanical-free-decay-v1",
+  "session": {
+    "session_id": "rec-mech-decay-001",
+    "source_id": "recording://samples/recorded_mechanical_free_decay",
+    "source_kind": "recording",
+    "version": "1",
+    "clock_source": "device_monotonic",
+    "time_unit": "s",
+    "firmware": "stm32f4-spring-mass-bench-sim@0.1.0",
+    "status": "closed",
+    "boundaries": []
+  },
+  "channels": [
+    {
+      "channel_id": "slider_disp_enc",
+      "name": "弹簧质量滑块编码器计数",
+      "variable": "rig.slider_encoder_cnt",
+      "value_type": "int32",
+      "unit": null,
+      "quantity": "displacement",
+      "observed_since": 0.0,
+      "expected_interval": 0.01
+    }
+  ],
+  "batches": [
+    {
+      "batch_seq": 1,
+      "session_id": "rec-mech-decay-001",
+      "received_at": 0.9,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.0,
+          "value": 3619,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.005
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.01,
+          "value": 3569,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.015
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.02,
+          "value": 3489,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.025
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.03,
+          "value": 3358,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.035
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.04,
+          "value": 3115,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.045
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.05,
+          "value": 2888,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.055
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.06,
+          "value": 2564,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.065
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.07,
+          "value": 2231,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.075
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.08,
+          "value": 1806,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.085
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.09,
+          "value": 1415,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.095
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.1,
+          "value": 981,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.105
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.11,
+          "value": 529,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.115
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.12,
+          "value": 99,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.125
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.13,
+          "value": -329,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.135
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.14,
+          "value": -765,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.145
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.15,
+          "value": -1162,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.155
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.16,
+          "value": -1545,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.165
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.17,
+          "value": -1896,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.175
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.18,
+          "value": -2201,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.185
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.19,
+          "value": -2458,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.195
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.2,
+          "value": -2668,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.205
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.21,
+          "value": -2824,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.215
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.22,
+          "value": -2922,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.225
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.23,
+          "value": -2988,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.235
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.24,
+          "value": -2956,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.245
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.25,
+          "value": -2894,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.255
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.26,
+          "value": -2768,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.265
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.27,
+          "value": -2578,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.275
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.28,
+          "value": -2379,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.285
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.29,
+          "value": -2105,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.295
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.3,
+          "value": -1812,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.305
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.31,
+          "value": -1459,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.315
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.32,
+          "value": -1130,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.325
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.33,
+          "value": -769,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.335
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.34,
+          "value": -359,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.345
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.35,
+          "value": 9,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.355
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.36,
+          "value": 410,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.365
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.37,
+          "value": 811,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.375
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.38,
+          "value": 1166,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.385
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.39,
+          "value": 1513,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.395
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.4,
+          "value": 1826,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.405
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.41,
+          "value": 2109,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.415
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.42,
+          "value": 2327,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.425
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.43,
+          "value": 2530,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.435
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.44,
+          "value": 2688,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.445
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.45,
+          "value": 2804,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.455
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.46,
+          "value": 2845,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.465
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.47,
+          "value": 2843,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.475
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.48,
+          "value": 2805,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.485
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.49,
+          "value": 2699,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.495
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.5,
+          "value": 2569,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.505
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.51,
+          "value": 2374,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.515
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.52,
+          "value": 2149,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.525
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.53,
+          "value": 1913,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.535
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.54,
+          "value": 1608,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.545
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.55,
+          "value": 1323,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.555
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.56,
+          "value": 1000,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.565
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.57,
+          "value": 656,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.575
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.58,
+          "value": 290,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.585
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.59,
+          "value": -59,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.595
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.6,
+          "value": -364,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.605
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.61,
+          "value": -723,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.615
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.62,
+          "value": -1046,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.625
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.63,
+          "value": -1309,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.635
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.64,
+          "value": -1565,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.645
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.65,
+          "value": -1775,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.655
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.66,
+          "value": -1948,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.665
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.67,
+          "value": -2099,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.675
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.68,
+          "value": -2201,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.685
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.69,
+          "value": -2252,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.695
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.7,
+          "value": -2286,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.705
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.71,
+          "value": -2264,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.715
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.72,
+          "value": -2184,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.725
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.73,
+          "value": -2078,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.735
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.74,
+          "value": -1919,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.745
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.75,
+          "value": -1725,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.755
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.76,
+          "value": -1498,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.765
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.77,
+          "value": -1266,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.775
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.78,
+          "value": -1006,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.785
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.79,
+          "value": -712,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.795
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.8,
+          "value": -418,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.805
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.81,
+          "value": -114,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.815
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.82,
+          "value": 213,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.825
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.83,
+          "value": 477,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.835
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.84,
+          "value": 780,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.845
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.85,
+          "value": 1056,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.855
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.86,
+          "value": 1301,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.865
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.87,
+          "value": 1536,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.875
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.88,
+          "value": 1742,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.885
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.89,
+          "value": 1926,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.895
+        }
+      ]
+    },
+    {
+      "batch_seq": 2,
+      "session_id": "rec-mech-decay-001",
+      "received_at": 1.8,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.9,
+          "value": 2060,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.905
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.91,
+          "value": 2140,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.915
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.92,
+          "value": 2218,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.925
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.93,
+          "value": 2239,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.935
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.94,
+          "value": 2216,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.945
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.95,
+          "value": 2170,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.955
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.96,
+          "value": 2092,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.965
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.97,
+          "value": 1965,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.975
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.98,
+          "value": 1804,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.985
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 0.99,
+          "value": 1616,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 0.995
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.0,
+          "value": 1401,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.005
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.01,
+          "value": 1171,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.015
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.02,
+          "value": 921,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.025
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.03,
+          "value": 694,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.035
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.04,
+          "value": 421,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.045
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.05,
+          "value": 147,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.055
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.06,
+          "value": -130,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.065
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.07,
+          "value": -373,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.075
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.08,
+          "value": -620,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.085
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.09,
+          "value": -836,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.095
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.1,
+          "value": -1066,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.105
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.11,
+          "value": -1230,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.115
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.12,
+          "value": -1382,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.125
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.13,
+          "value": -1519,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.135
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.14,
+          "value": -1611,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.145
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.15,
+          "value": -1673,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.155
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.16,
+          "value": -1694,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.165
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.17,
+          "value": -1682,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.175
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.18,
+          "value": -1676,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.185
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.19,
+          "value": -1605,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.195
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.2,
+          "value": -1489,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.205
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.21,
+          "value": -1384,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.215
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.22,
+          "value": -1206,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.225
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.23,
+          "value": -1056,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.235
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.24,
+          "value": -830,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.245
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.25,
+          "value": -610,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.255
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.26,
+          "value": -387,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.265
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.27,
+          "value": -173,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.275
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.28,
+          "value": 54,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.285
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.29,
+          "value": 285,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.295
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.3,
+          "value": 490,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.305
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.31,
+          "value": 706,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.315
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.32,
+          "value": 919,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.325
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.33,
+          "value": 1119,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.335
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.34,
+          "value": 1280,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.345
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.35,
+          "value": 1420,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.355
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.36,
+          "value": 1538,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.365
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.37,
+          "value": 1641,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.375
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.38,
+          "value": 1707,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.385
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.39,
+          "value": 1709,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.395
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.4,
+          "value": 1705,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.405
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.41,
+          "value": 1706,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.415
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.42,
+          "value": 1644,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.425
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.43,
+          "value": 1553,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.435
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.44,
+          "value": 1472,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.445
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.45,
+          "value": 1355,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.455
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.46,
+          "value": 1161,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.465
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.47,
+          "value": 1025,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.475
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.48,
+          "value": 832,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.485
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.49,
+          "value": 651,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.495
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.5,
+          "value": 469,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.505
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.51,
+          "value": 253,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.515
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.52,
+          "value": 72,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.525
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.53,
+          "value": -118,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.535
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.54,
+          "value": -345,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.545
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.55,
+          "value": -480,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.555
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.56,
+          "value": -666,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.565
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.57,
+          "value": -807,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.575
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.58,
+          "value": -941,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.585
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.59,
+          "value": -1050,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.595
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.6,
+          "value": -1143,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.605
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.61,
+          "value": -1213,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.615
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.62,
+          "value": -1217,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.625
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.63,
+          "value": -1237,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.635
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.64,
+          "value": -1225,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.645
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.65,
+          "value": -1187,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.655
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.66,
+          "value": -1098,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.665
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.67,
+          "value": -1044,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.675
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.68,
+          "value": -930,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.685
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.69,
+          "value": -815,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.695
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.7,
+          "value": -662,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.705
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.71,
+          "value": -513,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.715
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.72,
+          "value": -329,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.725
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.73,
+          "value": -209,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.735
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.74,
+          "value": -15,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.745
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.75,
+          "value": 154,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.755
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.76,
+          "value": 318,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.765
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.77,
+          "value": 486,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.775
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.78,
+          "value": 616,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.785
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.79,
+          "value": 783,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.795
+        }
+      ]
+    },
+    {
+      "batch_seq": 3,
+      "session_id": "rec-mech-decay-001",
+      "received_at": 2.7,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.8,
+          "value": 923,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.805
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.81,
+          "value": 999,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.815
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.82,
+          "value": 1131,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.825
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.83,
+          "value": 1194,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.835
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.84,
+          "value": 1273,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.845
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.85,
+          "value": 1304,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.855
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.86,
+          "value": 1279,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.865
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.87,
+          "value": 1292,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.875
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.88,
+          "value": 1283,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.885
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.89,
+          "value": 1238,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.895
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.9,
+          "value": 1141,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.905
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.91,
+          "value": 1078,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.915
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.92,
+          "value": 1009,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.925
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.93,
+          "value": 884,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.935
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.94,
+          "value": 751,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.945
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.95,
+          "value": 610,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.955
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.96,
+          "value": 461,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.965
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.97,
+          "value": 330,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.975
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.98,
+          "value": 185,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.985
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 1.99,
+          "value": 27,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 1.995
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.0,
+          "value": -116,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.005
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.01,
+          "value": -249,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.015
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.02,
+          "value": -384,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.025
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.03,
+          "value": -495,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.035
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.04,
+          "value": -595,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.045
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.05,
+          "value": -667,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.055
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.06,
+          "value": -753,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.065
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.07,
+          "value": -803,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.075
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.08,
+          "value": -847,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.085
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.09,
+          "value": -865,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.095
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.1,
+          "value": -862,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.105
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.11,
+          "value": -815,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.115
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.12,
+          "value": -820,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.125
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.13,
+          "value": -748,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.135
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.14,
+          "value": -678,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.145
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.15,
+          "value": -605,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.155
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.16,
+          "value": -486,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.165
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.17,
+          "value": -409,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.175
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.18,
+          "value": -295,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.185
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.19,
+          "value": -169,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.195
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.2,
+          "value": -32,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.205
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.21,
+          "value": 71,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.215
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.22,
+          "value": 193,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.225
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.23,
+          "value": 325,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.235
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.24,
+          "value": 399,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.245
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.25,
+          "value": 542,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.255
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.26,
+          "value": 636,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.265
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.27,
+          "value": 713,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.275
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.28,
+          "value": 802,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.285
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.29,
+          "value": 866,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.295
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.3,
+          "value": 894,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.305
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.31,
+          "value": 963,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.315
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.32,
+          "value": 973,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.325
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.33,
+          "value": 959,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.335
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.34,
+          "value": 969,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.345
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.35,
+          "value": 913,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.355
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.36,
+          "value": 876,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.365
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.37,
+          "value": 847,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.375
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.38,
+          "value": 783,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.385
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.39,
+          "value": 693,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.395
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.4,
+          "value": 613,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.405
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.41,
+          "value": 533,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.415
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.42,
+          "value": 439,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.425
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.43,
+          "value": 338,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.435
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.44,
+          "value": 236,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.445
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.45,
+          "value": 147,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.455
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.46,
+          "value": 24,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.465
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.47,
+          "value": -64,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.475
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.48,
+          "value": -171,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.485
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.49,
+          "value": -242,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.495
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.5,
+          "value": -334,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.505
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.51,
+          "value": -379,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.515
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.52,
+          "value": -448,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.525
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.53,
+          "value": -510,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.535
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.54,
+          "value": -513,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.545
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.55,
+          "value": -522,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.555
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.56,
+          "value": -536,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.565
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.57,
+          "value": -532,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.575
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.58,
+          "value": -519,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.585
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.59,
+          "value": -496,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.595
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.6,
+          "value": -456,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.605
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.61,
+          "value": -408,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.615
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.62,
+          "value": -345,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.625
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.63,
+          "value": -270,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.635
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.64,
+          "value": -191,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.645
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.65,
+          "value": -120,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.655
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.66,
+          "value": -22,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.665
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.67,
+          "value": 40,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.675
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.68,
+          "value": 121,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.685
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.69,
+          "value": 234,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.695
+        }
+      ]
+    },
+    {
+      "batch_seq": 4,
+      "session_id": "rec-mech-decay-001",
+      "received_at": 3.6,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.7,
+          "value": 284,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.705
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.71,
+          "value": 380,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.715
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.72,
+          "value": 418,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.725
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.73,
+          "value": 498,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.735
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.74,
+          "value": 562,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.745
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.75,
+          "value": 614,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.755
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.76,
+          "value": 658,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.765
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.77,
+          "value": 656,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.775
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.78,
+          "value": 696,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.785
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.79,
+          "value": 663,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.795
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.8,
+          "value": 691,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.805
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.81,
+          "value": 677,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.815
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.82,
+          "value": 655,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.825
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.83,
+          "value": 613,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.835
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.84,
+          "value": 606,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.845
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.85,
+          "value": 524,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.855
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.86,
+          "value": 493,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.865
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.87,
+          "value": 433,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.875
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.88,
+          "value": 383,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.885
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.89,
+          "value": 294,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.895
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.9,
+          "value": 277,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.905
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.91,
+          "value": 192,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.915
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.92,
+          "value": 137,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.925
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.93,
+          "value": 57,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.935
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.94,
+          "value": 0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.945
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.95,
+          "value": -61,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.955
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.96,
+          "value": -105,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.965
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.97,
+          "value": -159,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.975
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.98,
+          "value": -200,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.985
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 2.99,
+          "value": -229,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 2.995
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.0,
+          "value": -264,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.005
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.01,
+          "value": -275,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.015
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.02,
+          "value": -262,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.025
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.03,
+          "value": -297,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.035
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.04,
+          "value": -285,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.045
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.05,
+          "value": -269,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.055
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.06,
+          "value": -246,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.065
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.07,
+          "value": -206,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.075
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.08,
+          "value": -195,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.085
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.09,
+          "value": -143,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.095
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.1,
+          "value": -121,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.105
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.11,
+          "value": -58,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.115
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.12,
+          "value": 8,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.125
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.13,
+          "value": 35,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.135
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.14,
+          "value": 98,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.145
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.15,
+          "value": 157,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.155
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.16,
+          "value": 181,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.165
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.17,
+          "value": 260,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.175
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.18,
+          "value": 280,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.185
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.19,
+          "value": 331,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.195
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.2,
+          "value": 368,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.205
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.21,
+          "value": 398,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.215
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.22,
+          "value": 434,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.225
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.23,
+          "value": 440,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.235
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.24,
+          "value": 452,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.245
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.25,
+          "value": 468,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.255
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.26,
+          "value": 462,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.265
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.27,
+          "value": 457,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.275
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.28,
+          "value": 465,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.285
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.29,
+          "value": 438,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.295
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.3,
+          "value": 439,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.305
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.31,
+          "value": 402,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.315
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.32,
+          "value": 365,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.325
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.33,
+          "value": 335,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.335
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.34,
+          "value": 314,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.345
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.35,
+          "value": 285,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.355
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.36,
+          "value": 245,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.365
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.37,
+          "value": 186,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.375
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.38,
+          "value": 159,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.385
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.39,
+          "value": 125,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.395
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.4,
+          "value": 104,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.405
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.41,
+          "value": 49,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.415
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.42,
+          "value": 42,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.425
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.43,
+          "value": 4,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.435
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.44,
+          "value": -19,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.445
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.45,
+          "value": -34,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.455
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.46,
+          "value": -44,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.465
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.47,
+          "value": -78,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.475
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.48,
+          "value": -69,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.485
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.49,
+          "value": -72,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.495
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.5,
+          "value": -74,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.505
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.51,
+          "value": -75,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.515
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.52,
+          "value": -55,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.525
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.53,
+          "value": -58,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.535
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.54,
+          "value": -33,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.545
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.55,
+          "value": -10,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.555
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.56,
+          "value": 0,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.565
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.57,
+          "value": -1,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.575
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.58,
+          "value": 68,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.585
+        },
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.59,
+          "value": 68,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.595
+        }
+      ]
+    },
+    {
+      "batch_seq": 5,
+      "session_id": "rec-mech-decay-001",
+      "received_at": 3.61,
+      "discontinuous": false,
+      "samples": [
+        {
+          "channel_id": "slider_disp_enc",
+          "timestamp": 3.6,
+          "value": 97,
+          "valid": true,
+          "missing": false,
+          "host_received_at": 3.605
+        }
+      ]
+    }
+  ]
+}

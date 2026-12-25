@@ -323,6 +323,12 @@ def sample_recording_path() -> Path:
     return Path(str(resource)).resolve()
 
 
+def sample_mechanical_decay_recording_path() -> Path:
+    """返回内置机械教学台自由衰减仿真录制样例文件的绝对路径（不替代真实硬件台架实测）。"""
+    resource = resources.files("emberlab.samples").joinpath("recorded_mechanical_free_decay.json")
+    return Path(str(resource)).resolve()
+
+
 def _require_non_empty_str(mapping: Mapping[str, object], key: str, context: str) -> str:
     """校验并返回字典中的非空字符串字段。"""
     value = mapping.get(key)
