@@ -1,0 +1,467 @@
+{
+  "schema_version": 1,
+  "contract_id": "emberprobe-bridge-stream-contract-v1",
+  "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+  "interface_status": "proposed",
+  "description": "共享重传幂等与同时间戳保留样例：依次交付批次 10、11、11（重传）、12，验证重传仅计一次、合法同时间戳样本均保留、不断言原子同步，并附带同序号内容冲突反例",
+  "subscribe_response": {
+    "ok": true,
+    "result": {
+      "interface_status": "proposed",
+      "subscription_id": "sub-rt-001",
+      "consumer_id": "emberlab-contract-verifier",
+      "history_revision": 0,
+      "initial_cursor": "cur:sess-rt-01:rev0:seq9",
+      "independent_of_chart_ui": true,
+      "session": {
+        "session_id": "sess-rt-01",
+        "source_id": "emberprobe://contract/retransmit-demo",
+        "source_kind": "bridge_live",
+        "version": "1",
+        "clock_source": "device_monotonic",
+        "time_source_role": "device_sampling",
+        "time_unit": "s",
+        "status": "active",
+        "firmware": "stm32f4-contract-fixture@0.1.0",
+        "boundaries": []
+      },
+      "channels": [
+        {
+          "channel_id": "motor_current",
+          "name": "电机相电流",
+          "variable": "motor.ia",
+          "value_type": "float64",
+          "unit": "A",
+          "quantity": "current",
+          "observed_since": 1.0,
+          "expected_interval": null,
+          "chart_visible": false,
+          "available": true
+        },
+        {
+          "channel_id": "bus_voltage",
+          "name": "母线电压",
+          "variable": "power.vbus",
+          "value_type": "float64",
+          "unit": "V",
+          "quantity": "voltage",
+          "observed_since": 1.0,
+          "expected_interval": null,
+          "chart_visible": true,
+          "available": true
+        }
+      ],
+      "rejected_channels": []
+    }
+  },
+  "pull_sequence": [
+    {
+      "step_id": "pull-seq-10",
+      "description": "交付批次 10：包含同通道同时间戳（1.0s）的两条合法样本，以及另一通道同时间戳（1.0s）样本且不断言原子同步",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq9",
+          "max_batches": 1,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq9",
+          "next_cursor": "cur:sess-rt-01:rev0:seq10",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": true,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 10,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq10",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 100.12,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.0,
+                  "value": 1.25,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.001,
+                  "host_received_at": 100.12
+                },
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.0,
+                  "value": 1.5,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.002,
+                  "host_received_at": 100.12
+                },
+                {
+                  "channel_id": "bus_voltage",
+                  "timestamp": 1.0,
+                  "value": 24.0,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.003,
+                  "host_received_at": 100.12
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "step_id": "pull-seq-11-first",
+      "description": "首次交付批次 11（含同时间戳 1.1s 的两条合法样本）",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq10",
+          "max_batches": 1,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq10",
+          "next_cursor": "cur:sess-rt-01:rev0:seq11",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": true,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 11,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq11",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 101.2,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.6,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.101,
+                  "host_received_at": 101.2
+                },
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.65,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.102,
+                  "host_received_at": 101.2
+                },
+                {
+                  "channel_id": "bus_voltage",
+                  "timestamp": 1.1,
+                  "value": 23.95,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.103,
+                  "host_received_at": 101.2
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "step_id": "pull-seq-11-retransmit",
+      "description": "使用旧游标重传批次 11（样本载荷一致，仅宿主传输接收时间延后，应幂等去重且计一次重传）",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq10",
+          "max_batches": 1,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq10",
+          "next_cursor": "cur:sess-rt-01:rev0:seq11",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": true,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 11,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq11",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 101.85,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.6,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.101,
+                  "host_received_at": 101.85
+                },
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.65,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.102,
+                  "host_received_at": 101.85
+                },
+                {
+                  "channel_id": "bus_voltage",
+                  "timestamp": 1.1,
+                  "value": 23.95,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.103,
+                  "host_received_at": 101.85
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "step_id": "pull-seq-12",
+      "description": "续读交付批次 12，验证重传后游标与批次序列保持连贯",
+      "request": {
+        "method": "lab.pull",
+        "params": {
+          "subscription_id": "sub-rt-001",
+          "cursor": "cur:sess-rt-01:rev0:seq11",
+          "max_batches": 1,
+          "timeout_ms": 1500
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq11",
+          "next_cursor": "cur:sess-rt-01:rev0:seq12",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": false,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 12,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq12",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 102.15,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.2,
+                  "value": 1.7,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.201,
+                  "host_received_at": 102.15
+                },
+                {
+                  "channel_id": "bus_voltage",
+                  "timestamp": 1.2,
+                  "value": 24.05,
+                  "valid": true,
+                  "missing": false,
+                  "probe_read_at": 1.202,
+                  "host_received_at": 102.15
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "conflicting_retransmit_case": {
+    "step_id": "pull-seq-11-conflict",
+    "description": "同会话同订阅同序号 11 但样本值被篡改的反例，必须判为 conflict 且不污染已接受数据",
+    "request": {
+      "method": "lab.pull",
+      "params": {
+        "subscription_id": "sub-rt-001",
+        "cursor": "cur:sess-rt-01:rev0:seq10",
+        "max_batches": 1,
+        "timeout_ms": 1500
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "interface_status": "proposed",
+        "session_id": "sess-rt-01",
+        "subscription_id": "sub-rt-001",
+        "history_revision": 0,
+        "cursor": "cur:sess-rt-01:rev0:seq10",
+        "next_cursor": "cur:sess-rt-01:rev0:seq11",
+        "poll_status": "batches",
+        "timed_out": false,
+        "has_more": false,
+        "clock_source": "device_monotonic",
+        "time_source_role": "device_sampling",
+        "time_unit": "s",
+        "atomic_sync_guaranteed": false,
+        "missing_sample_count": null,
+        "batches": [
+          {
+            "batch_seq": 11,
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "cursor": "cur:sess-rt-01:rev0:seq11",
+            "clock_source": "device_monotonic",
+            "time_source_role": "device_sampling",
+            "time_unit": "s",
+            "received_at": 103.0,
+            "discontinuous": false,
+            "boundary_reason": null,
+            "atomic_sync_guaranteed": false,
+            "samples": [
+              {
+                "channel_id": "motor_current",
+                "timestamp": 1.1,
+                "value": 99.0,
+                "valid": true,
+                "missing": false,
+                "probe_read_at": 1.101,
+                "host_received_at": 103.0
+              },
+              {
+                "channel_id": "motor_current",
+                "timestamp": 1.1,
+                "value": 1.65,
+                "valid": true,
+                "missing": false,
+                "probe_read_at": 1.102,
+                "host_received_at": 103.0
+              },
+              {
+                "channel_id": "bus_voltage",
+                "timestamp": 1.1,
+                "value": 23.95,
+                "valid": true,
+                "missing": false,
+                "probe_read_at": 1.103,
+                "host_received_at": 103.0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "expected": {
+      "ok": false,
+      "outcome_kind": "conflict"
+    }
+  },
+  "expected": {
+    "accepted_batch_seqs": [
+      10,
+      11,
+      12
+    ],
+    "retransmitted_batch_seqs": [
+      11
+    ],
+    "retransmit_count": 1,
+    "final_cursor": "cur:sess-rt-01:rev0:seq12",
+    "total_sample_count": 8,
+    "channel_sample_counts": {
+      "motor_current": 5,
+      "bus_voltage": 3
+    },
+    "motor_current_timestamps": [
+      1.0,
+      1.0,
+      1.1,
+      1.1,
+      1.2
+    ],
+    "motor_current_values": [
+      1.25,
+      1.5,
+      1.6,
+      1.65,
+      1.7
+    ],
+    "same_timestamp_preserved": true,
+    "atomic_sync_guaranteed": false
+  }
+}

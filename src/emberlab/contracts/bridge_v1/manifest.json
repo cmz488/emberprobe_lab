@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "contract_id": "emberprobe-bridge-stream-contract-v1",
+  "description": "EmberProbe Agent Bridge 增量订阅、续读游标、重传去重与错误语义的跨语言共享契约样例（显式区分基线 48c61bce 现状与 T11/T12 拟议扩展）",
+  "upstream_baseline": {
+    "repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+    "commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+    "interface_status": "baseline_48c61bce",
+    "bridge_endpoint": "POST http://127.0.0.1:<port>/v1/call",
+    "bridge_protocol": 2,
+    "min_client_protocol": 1,
+    "max_request_body_bytes": 65536,
+    "method_name_regex": "^[a-z][a-zA-Z0-9.]*$",
+    "unknown_method_error_code": "METHOD_NOT_FOUND",
+    "transport_timeout_error_code": "BRIDGE_TIMEOUT",
+    "verified_existing_methods": [
+      "capabilities",
+      "config.get",
+      "variables.list",
+      "variables.read",
+      "variables.write",
+      "variables.sample",
+      "variables.exportCsv",
+      "watch.add",
+      "watch.list",
+      "watch.remove",
+      "chart.panels.list",
+      "chart.history.status",
+      "chart.history.clear",
+      "sampling.status",
+      "sampling.configure",
+      "sampling.start",
+      "sampling.stop"
+    ],
+    "verified_realtime_stream_methods": [],
+    "baseline_time_source_note": "基线 48c61bce 的采样 Worker 使用 performance.timeOrigin + performance.now() 生成小数毫秒时间戳，属于宿主接收/对齐时间（host_monotonic_aligned / host_received），不等同于 MCU 设备硬件采样时钟。"
+  },
+  "proposed_extension": {
+    "interface_status": "proposed",
+    "target_tickets": [
+      "T11",
+      "T12"
+    ],
+    "implemented_in_baseline": false,
+    "methods": [
+      {
+        "name": "lab.subscribe",
+        "interface_status": "proposed",
+        "purpose": "创建独立数据消费者订阅，声明会话、通道、观测起点、历史代次与初始续读游标；不改变 Live Watch 图表布局，关闭图表不撤销订阅"
+      },
+      {
+        "name": "lab.pull",
+        "interface_status": "proposed",
+        "purpose": "按 subscription_id 与 cursor 长轮询拉取有界原始增量批次；返回 next_cursor、poll_status 与时间来源，长轮询超时返回空批且游标不变"
+      },
+      {
+        "name": "lab.history.query",
+        "interface_status": "proposed",
+        "purpose": "按会话或订阅与时间/游标边界查询可用归档历史，供后续补读使用，不改变实时续读游标且不能替代实时订阅"
+      },
+      {
+        "name": "lab.unsubscribe",
+        "interface_status": "proposed",
+        "purpose": "释放当前 Lab 消费者的独立订阅，不影响上游原有采样或其他消费者"
+      }
+    ],
+    "error_codes": [
+      {
+        "code": "BRIDGE_TIMEOUT",
+        "interface_status": "baseline_48c61bce",
+        "outcome_kind": "timeout",
+        "meaning": "客户端在传输预算内未收到 Bridge 响应；不得凭空推断缺失样本数"
+      },
+      {
+        "code": "METHOD_NOT_FOUND",
+        "interface_status": "baseline_48c61bce",
+        "outcome_kind": "capability_missing",
+        "meaning": "旧版 Bridge（含基线 48c61bce）未实现拟议实时接口；禁止静默退化为反复导出 CSV 或有限采样伪装实时订阅"
+      },
+      {
+        "code": "CURSOR_EXPIRED",
+        "interface_status": "proposed",
+        "outcome_kind": "cursor_expired",
+        "meaning": "请求游标已被上游缓存或归档淘汰，无法连续续读；缺失数量未知时必须保留 null"
+      },
+      {
+        "code": "HISTORY_CLEARED",
+        "interface_status": "proposed",
+        "outcome_kind": "history_cleared",
+        "meaning": "上游历史已被清空（history_revision 递增），原游标失效并记录边界，需核对后重新订阅"
+      },
+      {
+        "code": "SESSION_CHANGED",
+        "interface_status": "proposed",
+        "outcome_kind": "session_changed",
+        "meaning": "设备断连重连、固件切换或观测会话变更，禁止静默拼接新旧段"
+      },
+      {
+        "code": "SUBSCRIPTION_NOT_FOUND",
+        "interface_status": "proposed",
+        "outcome_kind": "subscription_not_found",
+        "meaning": "目标订阅不存在或已释放，需显式重建订阅"
+      },
+      {
+        "code": "SUBSCRIPTION_CAPACITY_EXCEEDED",
+        "interface_status": "proposed",
+        "outcome_kind": "capacity_exceeded",
+        "meaning": "订阅消费者数或通道数超出上游容量上限，需缩减通道或释放空闲订阅"
+      },
+      {
+        "code": "UNKNOWN_CURSOR",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "拉取响应的 requested_cursor 不属于本订阅已签发游标链，原子拒绝且不推进游标"
+      },
+      {
+        "code": "INVALID_CURSOR_TRANSITION",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "新批次未产生新游标、旧游标未桥接当前游标直接交付新批、纯重传发明未知游标或空页无故漂移游标，原子拒绝"
+      },
+      {
+        "code": "INVALID_BATCH_CURSOR",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "批次游标与页尾 next_cursor 不一致、新批复用旧游标、重传批游标篡改或页内批次游标乱序，原子拒绝"
+      },
+      {
+        "code": "INVALID_SAMPLE_VALUE_TYPE",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "样本值类型与通道声明 value_type 不匹配（如 bool 冒作数值、整数通道收到小数或非法类型），原子拒绝"
+      },
+      {
+        "code": "CHART_DEPENDENT_SUBSCRIPTION_REJECTED",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "订阅握手声明 independent_of_chart_ui=false，违反独立订阅原则，fail-closed 拒绝"
+      },
+      {
+        "code": "SUBSCRIPTION_MISMATCH",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "拉取或错误详情携带的 subscription_id 与当前订阅不匹配，拒绝串入且不改变状态与边界"
+      },
+      {
+        "code": "SESSION_IDENTITY_MISMATCH",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "错误详情携带的 session_id 与当前订阅会话不匹配，拒绝串入且不改变状态与边界"
+      },
+      {
+        "code": "INVALID_ERROR_ENVELOPE",
+        "interface_status": "baseline_48c61bce",
+        "outcome_kind": "invalid_response",
+        "meaning": "错误响应或 details 字段类型畸形（如 missing_sample_count 非整数），fail-closed 归类为 invalid_response"
+      },
+      {
+        "code": "INVALID_CAPABILITIES_RESPONSE",
+        "interface_status": "baseline_48c61bce",
+        "outcome_kind": "invalid_response",
+        "meaning": "capabilities 响应字段畸形（如 protocol 非整数或 methods 非字符串数组），fail-closed 归类为 invalid_response"
+      },
+      {
+        "code": "BATCH_SEQ_GAP",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "新批次序号发生未声明的跳跃（例如 10 直接跳至 12），原子拒绝"
+      },
+      {
+        "code": "BATCH_SEQ_REGRESSION",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "未见过的新批次序号小于等于已接收最大序号，原子拒绝"
+      },
+      {
+        "code": "CLOCK_CONTRACT_MISMATCH",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "页级或批级 clock_source / time_source_role / time_unit 与订阅声明或允许单位集不匹配，原子拒绝"
+      },
+      {
+        "code": "UNSUPPORTED_ATOMIC_SYNC_CLAIM",
+        "interface_status": "proposed",
+        "outcome_kind": "invalid_response",
+        "meaning": "页级或批级错误断言 atomic_sync_guaranteed=true，按 fail-closed 原则原子拒绝"
+      },
+      {
+        "code": "BATCH_PAYLOAD_CONFLICT",
+        "interface_status": "proposed",
+        "outcome_kind": "conflict",
+        "meaning": "同会话同订阅同 batch_seq 的样本载荷与已接收记录（或同页前序批次）冲突，原子拒绝"
+      }
+    ]
+  },
+  "time_sources": [
+    {
+      "clock_source": "device_monotonic",
+      "time_source_role": "device_sampling",
+      "allowed_units": [
+        "s",
+        "ms",
+        "us"
+      ],
+      "description": "MCU 设备侧单调时钟记录的原始采样时刻"
+    },
+    {
+      "clock_source": "probe_monotonic",
+      "time_source_role": "probe_read",
+      "allowed_units": [
+        "s",
+        "ms",
+        "us"
+      ],
+      "description": "调试探针硬件记录的读取时刻"
+    },
+    {
+      "clock_source": "host_monotonic_aligned",
+      "time_source_role": "host_received",
+      "allowed_units": [
+        "ms",
+        "s"
+      ],
+      "description": "宿主 Worker 按 performance.timeOrigin + performance.now() 对齐的接收时间（基线 48c61bce 现状）"
+    },
+    {
+      "clock_source": "host_wall",
+      "time_source_role": "host_received",
+      "allowed_units": [
+        "ms",
+        "s"
+      ],
+      "description": "宿主系统墙钟接收时间，不可伪装为设备采样时钟"
+    }
+  ],
+  "legacy_guardrails": {
+    "forbid_csv_polling_as_realtime": true,
+    "forbid_finite_sample_as_realtime": true,
+    "allow_offline_recording_replay": true
+  },
+  "fixtures": [
+    "subscription_and_pull.json",
+    "retransmit_and_same_timestamp.json",
+    "errors_and_legacy.json",
+    "negative_contract_cases.json"
+  ]
+}
