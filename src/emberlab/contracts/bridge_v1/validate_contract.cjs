@@ -28,6 +28,13 @@ const CLOCK_SOURCE_ALLOWED_UNITS = Object.freeze({
     host_monotonic_aligned: new Set(["ms", "s"]),
     host_wall: new Set(["ms", "s"])
 });
+const FLOAT_VALUE_TYPES = new Set(["float", "float32", "float64", "f32", "f64"]);
+const INTEGER_VALUE_TYPES = new Set([
+    "int", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"
+]);
+const BOOL_VALUE_TYPES = new Set(["bool"]);
 
 function readJsonFile(filePath) {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -58,14 +65,31 @@ function assertClockContract(clockSource, timeSourceRole, timeUnit, contextLabel
     );
 }
 
-function sampleValueTag(value) {
-    if (value === null) return "null";
-    if (typeof value === "boolean") return "bool";
-    if (typeof value === "number") return Number.isInteger(value) ? "int" : "float";
-    return typeof value;
+function isValidSampleValueForChannel(value, valueType) {
+    if (value === null) return true;
+    if (BOOL_VALUE_TYPES.has(valueType)) return typeof value === "boolean";
+    if (FLOAT_VALUE_TYPES.has(valueType)) return typeof value === "number" && Number.isFinite(value);
+    if (INTEGER_VALUE_TYPES.has(valueType)) {
+        return typeof value === "number" && Number.isSafeInteger(value);
+    }
+    return typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value));
 }
 
-function batchPayloadSignature(batch) {
+function canonicalDigestValue(value, valueType) {
+    if (value === null) return ["null", "null"];
+    if (typeof value === "boolean") return ["bool", value ? "true" : "false"];
+    if (FLOAT_VALUE_TYPES.has(valueType) && typeof value === "number" && Number.isFinite(value)) {
+        const normalized = Object.is(value, -0) ? 0 : value;
+        return ["float", String(normalized)];
+    }
+    if (INTEGER_VALUE_TYPES.has(valueType) && typeof value === "number" && Number.isSafeInteger(value)) {
+        const normalized = Object.is(value, -0) ? 0 : value;
+        return ["int", String(normalized)];
+    }
+    return [typeof value, String(value)];
+}
+
+function batchPayloadSignature(batch, channelMap = null) {
     const hasher = crypto.createHash("sha256");
     const header = JSON.stringify([
         batch.session_id,
@@ -79,14 +103,18 @@ function batchPayloadSignature(batch) {
     ]);
     hasher.update(header, "utf8");
     for (const sample of batch.samples) {
+        const ch = channelMap ? channelMap.get(sample.channel_id) : null;
+        const [typeTag, normVal] = canonicalDigestValue(sample.value, ch ? ch.value_type : null);
+        const ts = Object.is(sample.timestamp, -0) ? 0 : sample.timestamp;
+        const probeTs = sample.probe_read_at == null ? null : (Object.is(sample.probe_read_at, -0) ? 0 : sample.probe_read_at);
         const row = JSON.stringify([
             sample.channel_id,
-            sample.timestamp,
-            sampleValueTag(sample.value),
-            sample.value,
+            ts,
+            typeTag,
+            normVal,
             Boolean(sample.valid),
             Boolean(sample.missing),
-            sample.probe_read_at ?? null
+            probeTs
         ]);
         hasher.update("\n", "utf8");
         hasher.update(row, "utf8");
@@ -94,8 +122,23 @@ function batchPayloadSignature(batch) {
     return hasher.digest("hex");
 }
 
+function invalidCapability(errorCode = "INVALID_CAPABILITIES_RESPONSE") {
+    return {
+        realtime_supported: false,
+        outcome_kind: "invalid_response",
+        error_code: errorCode,
+        missing_realtime_methods: [...PROPOSED_REALTIME_METHODS],
+        legacy_snapshot_methods: [],
+        can_masquerade_via_csv: false,
+        offline_recording_allowed: true
+    };
+}
+
 function classifyCapabilities(envelope) {
-    if (!envelope || envelope.ok !== true) {
+    if (!envelope || typeof envelope !== "object") {
+        return invalidCapability();
+    }
+    if (envelope.ok !== true) {
         const code = envelope?.error?.code || "INVALID_RESPONSE";
         const isMissing = code === "METHOD_NOT_FOUND";
         return {
@@ -108,9 +151,17 @@ function classifyCapabilities(envelope) {
             offline_recording_allowed: true
         };
     }
-    const result = envelope.result || {};
-    const methods = Array.isArray(result.methods) ? result.methods : [];
-    const methodSet = new Set(methods);
+    const result = envelope.result;
+    if (!result || typeof result !== "object") {
+        return invalidCapability("INVALID_RESPONSE");
+    }
+    if (result.protocol !== undefined && result.protocol !== null && !Number.isInteger(result.protocol)) {
+        return invalidCapability("INVALID_CAPABILITIES_RESPONSE");
+    }
+    if (!Array.isArray(result.methods) || result.methods.some((m) => typeof m !== "string" || !m.trim())) {
+        return invalidCapability("INVALID_CAPABILITIES_RESPONSE");
+    }
+    const methodSet = new Set(result.methods.map((m) => m.trim()));
     const missing = PROPOSED_REALTIME_METHODS.filter((name) => !methodSet.has(name));
     const legacySnapshots = LEGACY_SNAPSHOT_METHODS.filter((name) => methodSet.has(name));
     const supported = missing.length === 0;
@@ -135,32 +186,50 @@ const ERROR_CODE_RULES = Object.freeze({
     SUBSCRIPTION_CAPACITY_EXCEEDED: ["capacity_exceeded", false, false, false, null]
 });
 
+function invalidErrorOutcome(errorCode = "INVALID_ERROR_ENVELOPE") {
+    return {
+        ok: false,
+        outcome_kind: "invalid_response",
+        error_code: errorCode,
+        missing_sample_count: null,
+        retry_same_cursor_safe: false,
+        requires_resubscribe: false,
+        requires_user_reconfirm: false,
+        boundary_kind: null,
+        can_masquerade_via_csv: false,
+        offline_recording_allowed: true
+    };
+}
+
 function classifyBridgeError(envelope) {
-    const err = envelope?.error || {};
-    const code = String(err.code || "");
-    const details = err.details && typeof err.details === "object" ? err.details : {};
+    if (!envelope || typeof envelope !== "object" || !envelope.error || typeof envelope.error !== "object") {
+        return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
+    }
+    const err = envelope.error;
+    const code = typeof err.code === "string" && err.code.trim() ? err.code.trim() : "UNKNOWN_ERROR";
     const rule = ERROR_CODE_RULES[code];
     if (!rule) {
-        return {
-            ok: false,
-            outcome_kind: "invalid_response",
-            error_code: code || "UNKNOWN_ERROR",
-            missing_sample_count: null,
-            retry_same_cursor_safe: false,
-            requires_resubscribe: false,
-            requires_user_reconfirm: false,
-            boundary_kind: null,
-            can_masquerade_via_csv: false,
-            offline_recording_allowed: true
-        };
+        return invalidErrorOutcome(code);
+    }
+    if (err.details !== undefined && err.details !== null && typeof err.details !== "object") {
+        return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
+    }
+    const details = err.details && typeof err.details === "object" ? err.details : {};
+    if (details.clock_source !== undefined && details.clock_source !== null) {
+        if (!checkClockContract(details.clock_source, details.time_source_role, details.time_unit)) {
+            return invalidErrorOutcome("CLOCK_CONTRACT_MISMATCH");
+        }
+    }
+    const rawMissing = details.missing_sample_count;
+    if (rawMissing !== undefined && rawMissing !== null && (!Number.isInteger(rawMissing) || rawMissing < 0)) {
+        return invalidErrorOutcome("INVALID_ERROR_ENVELOPE");
     }
     const [outcomeKind, retrySafe, needResub, needReconfirm, boundaryKind] = rule;
-    const missingCount = outcomeKind === "timeout" ? null : (details.missing_sample_count ?? null);
     return {
         ok: false,
         outcome_kind: outcomeKind,
         error_code: code,
-        missing_sample_count: missingCount,
+        missing_sample_count: outcomeKind === "timeout" ? null : (rawMissing ?? null),
         retry_same_cursor_safe: retrySafe,
         requires_resubscribe: needResub,
         requires_user_reconfirm: needReconfirm,
@@ -172,17 +241,25 @@ function classifyBridgeError(envelope) {
 
 class BridgeContinuationVerifier {
     constructor(subscribeResult) {
+        if (subscribeResult.independent_of_chart_ui !== true) {
+            throw Object.assign(new Error("独立订阅必须声明 independent_of_chart_ui=true"), {
+                code: "CHART_DEPENDENT_SUBSCRIPTION_REJECTED"
+            });
+        }
         this.subscriptionId = subscribeResult.subscription_id;
         this.sessionId = subscribeResult.session.session_id;
         this.clockSource = subscribeResult.session.clock_source;
         this.timeSourceRole = subscribeResult.session.time_source_role;
         this.timeUnit = subscribeResult.session.time_unit;
         assertClockContract(this.clockSource, this.timeSourceRole, this.timeUnit, "subscribe.session");
+        this.channels = new Map(subscribeResult.channels.map((ch) => [ch.channel_id, ch]));
         this.currentCursor = subscribeResult.initial_cursor;
         this.cursorRanks = new Map([[subscribeResult.initial_cursor, 0]]);
+        this.batchCursors = new Map();
         this.highestAcceptedSeq = null;
         this.historyRevision = subscribeResult.history_revision;
         this.state = "active";
+        this.boundaries = [];
         this.seenDigests = new Map();
         this.acceptedBatchSeqs = [];
         this.retransmittedBatchSeqs = [];
@@ -197,6 +274,28 @@ class BridgeContinuationVerifier {
             current_cursor: this.currentCursor,
             can_masquerade_via_csv: false
         };
+    }
+
+    _applyError(envelope) {
+        const outcome = classifyBridgeError(envelope);
+        if (outcome.outcome_kind === "invalid_response") {
+            return outcome;
+        }
+        const details = envelope?.error?.details;
+        if (details && typeof details === "object") {
+            if (details.subscription_id !== undefined && details.subscription_id !== null && details.subscription_id !== this.subscriptionId) {
+                return this._reject("SUBSCRIPTION_MISMATCH");
+            }
+            if (details.session_id !== undefined && details.session_id !== null && details.session_id !== this.sessionId) {
+                return this._reject("SESSION_IDENTITY_MISMATCH");
+            }
+        }
+        if (outcome.boundary_kind) {
+            this.boundaries.push({ kind: outcome.boundary_kind });
+        }
+        if (outcome.requires_user_reconfirm) this.state = "reconfirm_required";
+        else if (outcome.requires_resubscribe) this.state = "resubscribe_required";
+        return outcome;
     }
 
     _checkPollInvariants(res) {
@@ -236,6 +335,7 @@ class BridgeContinuationVerifier {
     _checkIdentityAndClock(res) {
         if (res.session_id !== this.sessionId) {
             this.state = "reconfirm_required";
+            this.boundaries.push({ kind: "session_changed" });
             return { ok: false, outcome_kind: "session_changed", error_code: null, requires_user_reconfirm: true, can_masquerade_via_csv: false };
         }
         if (res.subscription_id !== this.subscriptionId) {
@@ -243,6 +343,7 @@ class BridgeContinuationVerifier {
         }
         if (res.history_revision !== this.historyRevision) {
             this.state = "reconfirm_required";
+            this.boundaries.push({ kind: "history_cleared" });
             return { ok: false, outcome_kind: "history_cleared", error_code: null, requires_user_reconfirm: true, can_masquerade_via_csv: false };
         }
         const clockValid = checkClockContract(res.clock_source, res.time_source_role, res.time_unit);
@@ -259,11 +360,35 @@ class BridgeContinuationVerifier {
         return null;
     }
 
+    _validateBatchSamples(batch) {
+        for (const sample of batch.samples) {
+            if (!sample || typeof sample !== "object") return this._reject("INVALID_PULL_RESPONSE");
+            const ch = this.channels.get(sample.channel_id);
+            if (!ch) return this._reject("INVALID_PULL_RESPONSE");
+            if (typeof sample.timestamp !== "number" || !Number.isFinite(sample.timestamp)) {
+                return this._reject("INVALID_PULL_RESPONSE");
+            }
+            if (typeof sample.valid !== "boolean" || typeof sample.missing !== "boolean") {
+                return this._reject("INVALID_PULL_RESPONSE");
+            }
+            if ((sample.missing && sample.valid) || (sample.valid && sample.value === null)) {
+                return this._reject("INVALID_PULL_RESPONSE");
+            }
+            if (!isValidSampleValueForChannel(sample.value, ch.value_type)) {
+                return this._reject("INVALID_SAMPLE_VALUE_TYPE");
+            }
+        }
+        return null;
+    }
+
     _validateBatchHeader(batch, res) {
         if (!batch || typeof batch !== "object" || !Array.isArray(batch.samples)) {
             return this._reject("INVALID_PULL_RESPONSE");
         }
         if (batch.session_id !== res.session_id || batch.subscription_id !== res.subscription_id) {
+            return this._reject("INVALID_PULL_RESPONSE");
+        }
+        if (typeof batch.cursor !== "string" || !batch.cursor.trim()) {
             return this._reject("INVALID_PULL_RESPONSE");
         }
         if (typeof batch.atomic_sync_guaranteed !== "boolean") {
@@ -280,28 +405,12 @@ class BridgeContinuationVerifier {
         if (!validClock || !matchesSub) {
             return this._reject("CLOCK_CONTRACT_MISMATCH");
         }
-        return null;
-    }
-
-    _validateNextCursor(res, hasNew) {
-        if (hasNew && this.cursorRanks.has(res.next_cursor)) {
-            return this._reject("INVALID_CURSOR_TRANSITION");
-        }
-        if (!hasNew && !this.cursorRanks.has(res.next_cursor)) {
-            return this._reject("INVALID_CURSOR_TRANSITION");
-        }
-        if (!hasNew && res.batches.length === 0 && res.next_cursor !== res.cursor) {
-            return this._reject("INVALID_CURSOR_TRANSITION");
-        }
-        return null;
+        return this._validateBatchSamples(batch);
     }
 
     applyPull(envelope) {
         if (!envelope || envelope.ok !== true) {
-            const outcome = classifyBridgeError(envelope);
-            if (outcome.requires_user_reconfirm) this.state = "reconfirm_required";
-            else if (outcome.requires_resubscribe) this.state = "resubscribe_required";
-            return outcome;
+            return this._applyError(envelope);
         }
         if (this.state !== "active") {
             return {
@@ -333,49 +442,79 @@ class BridgeContinuationVerifier {
         return this._commitBatches(res);
     }
 
-    _commitBatches(res) {
-        const stagedDigests = new Map(this.seenDigests);
-        let stagedHighest = this.highestAcceptedSeq;
-        const pendingNew = [];
-        const pendingRetransmits = [];
+    _stageBatch(batch, res, state) {
+        const headerErr = this._validateBatchHeader(batch, res);
+        if (headerErr) return headerErr;
+        const key = `${batch.session_id}|${batch.subscription_id}|${batch.batch_seq}`;
+        const digest = batchPayloadSignature(batch, this.channels);
+        const existing = state.stagedDigests.get(key);
+        if (existing !== undefined) {
+            if (existing !== digest) return this._reject("BATCH_PAYLOAD_CONFLICT", "conflict");
+            if (state.stagedBatchCursors.get(key) !== batch.cursor) return this._reject("INVALID_BATCH_CURSOR");
+            const rank = state.stagedRanks.get(batch.cursor);
+            if (rank <= state.reqRank || rank < state.prevRank) return this._reject("INVALID_BATCH_CURSOR");
+            if (batch.cursor === this.currentCursor) state.reachedCurrent = true;
+            state.prevRank = rank;
+            state.pendingRetransmits.push(batch.batch_seq);
+            return null;
+        }
+        if (!state.reachedCurrent) return this._reject("INVALID_CURSOR_TRANSITION");
+        if (state.stagedHighest !== null && batch.batch_seq <= state.stagedHighest) {
+            return this._reject("BATCH_SEQ_REGRESSION");
+        }
+        if (state.stagedHighest !== null && batch.batch_seq > state.stagedHighest + 1) {
+            return this._reject("BATCH_SEQ_GAP");
+        }
+        if (state.stagedRanks.has(batch.cursor)) return this._reject("INVALID_BATCH_CURSOR");
+        const newRank = state.stagedRanks.size;
+        state.stagedRanks.set(batch.cursor, newRank);
+        state.stagedBatchCursors.set(key, batch.cursor);
+        state.stagedHighest = batch.batch_seq;
+        state.stagedDigests.set(key, digest);
+        state.prevRank = newRank;
+        state.reachedCurrent = true;
+        state.pendingNew.push({ key, digest, batch });
+        return null;
+    }
 
-        for (const batch of res.batches) {
-            const headerErr = this._validateBatchHeader(batch, res);
-            if (headerErr) return headerErr;
-            const key = `${batch.session_id}|${batch.subscription_id}|${batch.batch_seq}`;
-            const digest = batchPayloadSignature(batch);
-            const existing = stagedDigests.get(key);
-            if (existing !== undefined && existing !== digest) {
-                return this._reject("BATCH_PAYLOAD_CONFLICT", "conflict");
-            }
-            if (existing === digest) {
-                pendingRetransmits.push(batch.batch_seq);
-                continue;
-            }
-            if (stagedHighest !== null && batch.batch_seq <= stagedHighest) {
-                return this._reject("BATCH_SEQ_REGRESSION");
-            }
-            if (stagedHighest !== null && batch.batch_seq > stagedHighest + 1) {
-                return this._reject("BATCH_SEQ_GAP");
-            }
-            stagedHighest = batch.batch_seq;
-            stagedDigests.set(key, digest);
-            pendingNew.push({ key, digest, batch });
+    _commitBatches(res) {
+        if (res.batches.length === 0) {
+            if (res.next_cursor !== res.cursor) return this._reject("INVALID_CURSOR_TRANSITION");
+            const ended = res.poll_status === "session_ended";
+            if (ended) this.state = "ended";
+            return { ok: true, outcome_kind: ended ? "session_ended" : "batches", error_code: null, accepted_batch_seqs: [], retransmitted_batch_seqs: [], can_masquerade_via_csv: false };
+        }
+        if (res.batches[res.batches.length - 1].cursor !== res.next_cursor) {
+            return this._reject("INVALID_BATCH_CURSOR");
         }
 
-        const cursorErr = this._validateNextCursor(res, pendingNew.length > 0);
-        if (cursorErr) return cursorErr;
+        const state = {
+            stagedDigests: new Map(this.seenDigests),
+            stagedRanks: new Map(this.cursorRanks),
+            stagedBatchCursors: new Map(this.batchCursors),
+            stagedHighest: this.highestAcceptedSeq,
+            reqRank: this.cursorRanks.get(res.cursor),
+            prevRank: this.cursorRanks.get(res.cursor),
+            reachedCurrent: res.cursor === this.currentCursor,
+            pendingNew: [],
+            pendingRetransmits: []
+        };
+        for (const batch of res.batches) {
+            const err = this._stageBatch(batch, res, state);
+            if (err) return err;
+        }
 
-        for (const item of pendingNew) {
+        for (const item of state.pendingNew) {
             this.seenDigests.set(item.key, item.digest);
             this.acceptedBatchSeqs.push(item.batch.batch_seq);
             this.acceptedSamples.push(...item.batch.samples);
         }
-        this.retransmittedBatchSeqs.push(...pendingRetransmits);
-        this.highestAcceptedSeq = stagedHighest;
+        this.retransmittedBatchSeqs.push(...state.pendingRetransmits);
+        this.cursorRanks = state.stagedRanks;
+        this.batchCursors = state.stagedBatchCursors;
+        this.highestAcceptedSeq = state.stagedHighest;
         // 仅当包含新批次时推进游标，纯重传不得将 currentCursor 向后倒退
-        if (pendingNew.length > 0) {
-            this.cursorRanks.set(res.next_cursor, this.cursorRanks.size);
+        if (state.pendingNew.length > 0) {
             this.currentCursor = res.next_cursor;
         }
 
@@ -385,8 +524,8 @@ class BridgeContinuationVerifier {
             ok: true,
             outcome_kind: ended ? "session_ended" : "batches",
             error_code: null,
-            accepted_batch_seqs: pendingNew.map((item) => item.batch.batch_seq),
-            retransmitted_batch_seqs: pendingRetransmits,
+            accepted_batch_seqs: state.pendingNew.map((item) => item.batch.batch_seq),
+            retransmitted_batch_seqs: state.pendingRetransmits,
             can_masquerade_via_csv: false
         };
     }
@@ -409,6 +548,7 @@ function validateSubscriptionFixture(fixture) {
     assert.strictEqual(fixture.upstream_baseline_commit, UPSTREAM_BASELINE_COMMIT);
     assert.strictEqual(fixture.interface_status, "proposed");
     const sub = fixture.subscribe.response.result;
+    assert.strictEqual(sub.independent_of_chart_ui, true, "独立订阅必须 independent_of_chart_ui=true");
     assertClockContract(sub.session.clock_source, sub.session.time_source_role, sub.session.time_unit, "subscribe.session");
     assert.ok(sub.channels.some((ch) => ch.chart_visible === true), "应包含图表可见通道");
     assert.ok(sub.channels.some((ch) => ch.chart_visible === false), "应包含隐藏通道");
@@ -487,6 +627,7 @@ function validateErrorCase(entry, subResult, stepsById, allStepIds) {
         assert.strictEqual(cap.outcome_kind, exp.outcome_kind, entry.case_id);
         assert.strictEqual(cap.can_masquerade_via_csv, false, entry.case_id);
         assert.strictEqual(cap.offline_recording_allowed, true, entry.case_id);
+        if (exp.error_code !== undefined) assert.strictEqual(cap.error_code, exp.error_code, entry.case_id);
         if (exp.missing_realtime_methods) {
             assert.deepStrictEqual(cap.missing_realtime_methods, exp.missing_realtime_methods, entry.case_id);
         }
@@ -506,12 +647,8 @@ function validateErrorCase(entry, subResult, stepsById, allStepIds) {
     assert.strictEqual(outcome.requires_resubscribe, exp.requires_resubscribe, entry.case_id);
     assert.strictEqual(outcome.requires_user_reconfirm, exp.requires_user_reconfirm, entry.case_id);
     assert.strictEqual(outcome.can_masquerade_via_csv, false, entry.case_id);
-    if (exp.boundary_kind) {
-        assert.strictEqual(outcome.boundary_kind, exp.boundary_kind, entry.case_id);
-    }
-    if (exp.cursor_unchanged) {
-        assert.strictEqual(verifier.currentCursor, beforeCursor, entry.case_id);
-    }
+    if (exp.boundary_kind) assert.strictEqual(outcome.boundary_kind, exp.boundary_kind, entry.case_id);
+    if (exp.cursor_unchanged) assert.strictEqual(verifier.currentCursor, beforeCursor, entry.case_id);
     return entry.case_id;
 }
 
@@ -527,9 +664,8 @@ function validateNegativeCase(entry, subResult, stepsById) {
     assert.strictEqual(verifier.currentCursor, exp.current_cursor, entry.case_id);
     assert.deepStrictEqual(verifier.acceptedBatchSeqs, exp.accepted_batch_seqs, entry.case_id);
     assert.strictEqual(verifier.retransmittedBatchSeqs.length, exp.retransmit_count, entry.case_id);
-    if (exp.state) {
-        assert.strictEqual(verifier.state, exp.state, entry.case_id);
-    }
+    if (exp.state) assert.strictEqual(verifier.state, exp.state, entry.case_id);
+    if (exp.boundary_count !== undefined) assert.strictEqual(verifier.boundaries.length, exp.boundary_count, entry.case_id);
     return entry.case_id;
 }
 

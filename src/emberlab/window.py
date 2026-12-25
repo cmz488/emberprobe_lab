@@ -741,7 +741,7 @@ class DataStream:
                 f"{self._evicted_seq_watermark}，无法判定重传或冲突，已拒绝重复计入"
             )
 
-        digest = batch_payload_signature(batch)
+        digest = batch_payload_signature(batch, self._channels)
         existing_digest = self._batch_digests_by_seq.get(batch.batch_seq)
         if existing_digest is not None:
             if existing_digest == digest:

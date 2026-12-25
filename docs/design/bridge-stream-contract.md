@@ -28,7 +28,7 @@
 | `subscription_and_pull.json` | 拟议独立订阅（同时含图表可见通道与隐藏通道、拒绝通道说明）、常规增量拉取、历史查询与独立释放 | Python `parse_bridge_subscription()` / `parse_bridge_pull_response()` |
 | `retransmit_and_same_timestamp.json` | 批次 `10`、`11`、`11`（重传）、`12` 续读序列、同通道及跨通道同时间戳合法样本保留、`atomic_sync_guaranteed: false` 与同序号内容冲突反例 | Python `BridgeContinuationTracker` / Node `BridgeContinuationVerifier` |
 | `errors_and_legacy.json` | 长轮询超时、传输超时、游标过期、历史清空、会话变更、容量超限及 `48c61bce` 缺失实时能力的 10 组对照用例 | Python `classify_bridge_error()` / `evaluate_bridge_capabilities()` / Node `validateContractBundle()` |
-| `negative_contract_cases.json` | 游标链非法跳转、迟到重传不倒退游标、页/批时钟与单位串用、`session_ended` 尾批提交与非法 `has_more`、`batches+timed_out` 冲突、`atomic_sync_guaranteed=true` fail-closed 拒绝、同页同序号冲突与跨订阅批串入的 13 组双侧共享用例 | Python `validate_bridge_contract_bundle()` / Node `validateContractBundle()` |
+| `negative_contract_cases.json` | 游标链非法跳转、迟到重传不倒退游标、无关 `batch.cursor`、旧游标未桥接、页/批时钟与单位串用、`session_ended` 尾批提交与非法 `has_more`、`batches+timed_out` 冲突、`atomic_sync_guaranteed=true` 拒绝、样本类型错配、同页冲突、跨订阅批/错误串入及畸形错误体的 19 组双侧共享用例 | Python `validate_bridge_contract_bundle()` / Node `validateContractBundle()` |
 | `validate_contract.cjs` | 零依赖 CommonJS 消费者与 CLI 校验脚本，上游 JS 可直接 `require` 或执行 `node validate_contract.cjs` | 上游 EmberProbe T11 测试复用 |
 
 ## 3. 核心契约语义
@@ -42,20 +42,26 @@
    - `host_monotonic_aligned` / `host_wall` -> `host_received`，允许单位 `{ms, s}`
 3. **页级与批级双层绑定**：响应页（`lab.pull.result`）与每个内层 `batch` 的 `clock_source`、`time_source_role`、`time_unit` 均须与订阅声明完全一致，任何偏差按 `CLOCK_CONTRACT_MISMATCH` 原子拒绝，绝不将宿主时间或不同单位混入订阅流。
 4. **原子同步 fail-closed**：响应页与每个内层 `batch` 均须显式声明 `atomic_sync_guaranteed: false`；若断言 `true`，按 `UNSUPPORTED_ATOMIC_SYNC_CLAIM` 原子拒绝。单条样本分别保留 `timestamp`、`probe_read_at` 与 `host_received_at`。
-5. **游标链与序号单调性**：
-   - `requested_cursor` 必须属于本订阅已签发的游标链（初始 `initial_cursor` 及后续成功接收新批次所签发的 `next_cursor`）；未知游标按 `UNKNOWN_CURSOR` 原子拒绝。
-   - 新批次序号须相对本订阅已接收最大序号严格连续递增（跳号按 `BATCH_SEQ_GAP` 拒绝，新批序号倒退按 `BATCH_SEQ_REGRESSION` 拒绝），且必须签发尚未出现过的新游标（否则 `INVALID_CURSOR_TRANSITION`）。
-   - 纯重传页（含迟到重传，例如接收 `10, 11, 11, 12` 游标至 `seq12` 后再次收到迟到批次 `10`）：计入幂等重传计数，但 `current_cursor` **严禁倒退**（继续保持 `seq12`），且纯重传页不得发明未知游标。
+5. **逐批游标链与序号单调性**：
+   - 订阅握手必须显式声明 `independent_of_chart_ui: true`（否则按 `CHART_DEPENDENT_SUBSCRIPTION_REJECTED` fail-closed 拒绝）。
+   - `requested_cursor` 必须属于本订阅已签发的游标链（初始 `initial_cursor` 及每个新批次顺序登记的 `batch.cursor`）；未知游标按 `UNKNOWN_CURSOR` 原子拒绝。
+   - 非空批次响应的末批游标必须满足 `batches[-1].cursor == next_cursor`；每个新批次的 `batch.cursor` 必须尚未出现并按顺序登记进本订阅游标链（多批合并页的中间批游标同样入链，供后续重传续读）；重传批次的 `batch.cursor` 必须精确匹配原签发游标且顺序不倒退，否则按 `INVALID_BATCH_CURSOR` 原子拒绝。
+   - 新批次序号须相对本订阅已接收最大序号严格连续递增（跳号按 `BATCH_SEQ_GAP` 拒绝，新批序号倒退按 `BATCH_SEQ_REGRESSION` 拒绝）；以旧游标拉取时必须先经重传批桥接至 `current_cursor` 才允许交付新批，否则按 `INVALID_CURSOR_TRANSITION` 拒绝。
+   - 纯重传页（含迟到重传，例如接收 `10, 11, 11, 12` 游标至 `seq12` 后再次收到迟到批次 `10`）：计入幂等重传计数，但 `current_cursor` **严禁倒退**（继续保持 `seq12`）。
 
-### 3.2 重传幂等、跨订阅隔离与 `poll_status` 一致性
+### 3.2 重传幂等、跨语言数值规范化、样本类型校验与 `poll_status` 一致性
 
-1. 去重键为 `(session_id, subscription_id, batch_seq)` 配合规范化载荷摘要（排除传输接收时间 `received_at` / `host_received_at`）。不同会话或不同订阅可各自独立使用相同 `batch_seq`，互不共享去重状态；跨订阅响应或内层批次会被原子拒绝。
+1. **按通道 `value_type` 校验与跨语言摘要规范化**：
+   - 解析 wire sample 时严格按订阅通道 `value_type` 校验真实类型：`bool` 通道仅接受布尔值；浮点通道（`float`/`float32`/`float64`/`f32`/`f64`）仅接受非布尔有限数值（拒绝 `true`/`false`）；整数通道（`int*`/`uint*`/`i*`/`u*`）拒绝布尔与小数；校验不通过原子判 `INVALID_SAMPLE_VALUE_TYPE`，同时保留原始 `Sample.value` 不做破坏性改写。
+   - 幂等摘要键为 `(session_id, subscription_id, batch_seq)` 配合按通道 `value_type` 规范化的载荷摘要（排除传输时间 `received_at` / `host_received_at`）：浮点通道仅对浮点值与 `|v| <= 2^53` 的可精确往返整数归一为浮点摘要（含 `-0.0 -> 0.0`，解决 Node `JSON.stringify` 将 `24.0` 变为 `24` 的跨语言等价重传）；超出 `2^53` 的不精确整数或超大整数保留精确整数摘要 `("int", str(value))`（不调用 `float()` 防止 `OverflowError` 及 `2^53` 与 `2^53+1` 误判相等）；整数通道对精确整数及 `|v| <= 2^53` 的整值浮点归一为整数摘要。Node 侧使用 IEEE-754 `Number` 并通过 `Number.isSafeInteger` 约束整数安全范围，真实类型冲突与值篡改均判拒绝/冲突。
+   - 不同会话或不同订阅可各自独立使用相同 `batch_seq`，互不共享去重状态；跨订阅响应、跨订阅内层批次与指向其他订阅/会话的错误详情均被原子拒绝（`SUBSCRIPTION_MISMATCH` / `SESSION_IDENTITY_MISMATCH`），且不改变当前订阅状态与边界。
 2. 依次交付 `10`、`11`、`11`（重传）、`12` 时：第二次 `11` 仅记一次重传（`retransmit_count = 1`），不重复写入样本；批内合法的同时间戳样本全部按序保留。
 3. 同页内或跨页出现同 `(session_id, subscription_id, batch_seq)` 但样本载荷不同时，整页原子拒绝并归类为 `conflict`（`BATCH_PAYLOAD_CONFLICT`），不推进游标也不污染已接受数据。
 4. `poll_status`、`timed_out`、`has_more` 与 `batches` 强一致约束：
    - `batches`：要求 `timed_out = false`。
    - `timeout`：要求 `timed_out = true`、`has_more = false`、`batches = []`、`next_cursor == cursor`、`missing_sample_count = null`。
    - `session_ended`：要求 `timed_out = false`、`has_more = false`；若携带尾批（`batches` 非空），**先执行完整原子校验/去重并提交尾批再置终态 `ended`**，严禁静默丢样；若为空批则 `next_cursor == cursor`。
+5. **畸形错误/能力响应 fail-closed**：`classify_bridge_error`、`evaluate_bridge_capabilities` 与 `BridgeContinuationTracker.apply_pull_envelope` 对畸形错误详情（如非法时钟角色、非整数 `missing_sample_count`）或畸形 `capabilities`（如非整数 `protocol`）一律 fail-closed 返回 `invalid_response`（`CLOCK_CONTRACT_MISMATCH` / `INVALID_ERROR_ENVELOPE` / `INVALID_CAPABILITIES_RESPONSE`），不抛出未捕获异常，也不改变当前续读状态与边界。
 
 ### 3.3 错误与拒绝分类矩阵
 
@@ -68,9 +74,12 @@
 | 会话切换 | `SESSION_CHANGED` 或 `session_id` 不匹配 | `session_changed` | 作废 | `null` | 禁止静默拼接，须人工/调用方确认后重建 |
 | 容量不足 | `SUBSCRIPTION_CAPACITY_EXCEEDED` | `capacity_exceeded` | 不变 | `null` | 缩减通道或释放空闲订阅，不影响既有采样 |
 | 旧版缺失能力 | `METHOD_NOT_FOUND` 或 `capabilities` 缺失拟议方法 | `capability_missing` | 不适用 | `null` | 显式不可用；**禁止**用 `variables.exportCsv` / `variables.sample` 伪装实时订阅，允许离线录制回放 |
-| 未知游标 / 跳号 / 序号倒退 / 非法游标转移 | `UNKNOWN_CURSOR` / `BATCH_SEQ_GAP` / `BATCH_SEQ_REGRESSION` / `INVALID_CURSOR_TRANSITION` | `invalid_response` | 原子拒绝不变 | `null` | 排查上游游标链或显式重建订阅，禁止盲目推进游标 |
+| 未知游标 / 跳号 / 序号倒退 / 非法游标转移 / 非法批游标 | `UNKNOWN_CURSOR` / `BATCH_SEQ_GAP` / `BATCH_SEQ_REGRESSION` / `INVALID_CURSOR_TRANSITION` / `INVALID_BATCH_CURSOR` | `invalid_response` | 原子拒绝不变 | `null` | 排查上游游标链或显式重建订阅，禁止盲目推进游标 |
 | 页/批时钟、角色或单位不匹配 | `CLOCK_CONTRACT_MISMATCH` | `invalid_response` | 原子拒绝不变 | `null` | 拒绝混用时钟/单位，核对上游时钟契约 |
-| 错误断言原子同步 | `UNSUPPORTED_ATOMIC_SYNC_CLAIM` | `invalid_response` | 原子拒绝不变 | `null` | fail-closed 拒绝，要求显式 `atomic_sync_guaranteed: false` |
+| 样本值类型与通道声明不匹配 | `INVALID_SAMPLE_VALUE_TYPE` | `invalid_response` | 原子拒绝不变 | `null` | 拒绝 bool 冒作数值或整数通道小数，核对上游通道编码 |
+| 错误断言原子同步 / 依赖图表 UI | `UNSUPPORTED_ATOMIC_SYNC_CLAIM` / `CHART_DEPENDENT_SUBSCRIPTION_REJECTED` | `invalid_response` | 原子拒绝不变 | `null` | fail-closed 拒绝，要求 `atomic_sync_guaranteed: false` 且 `independent_of_chart_ui: true` |
+| 跨订阅/跨会话错误或响应串入 | `SUBSCRIPTION_MISMATCH` / `SESSION_IDENTITY_MISMATCH` | `invalid_response` / `subscription_not_found` | 原子拒绝不变 | `null` | 忽略串入消息，保持当前订阅状态与边界不变 |
+| 畸形错误体或 capabilities 响应 | `INVALID_ERROR_ENVELOPE` / `INVALID_CAPABILITIES_RESPONSE` | `invalid_response` | 原子拒绝不变 | `null` | fail-closed 拒绝且不抛未捕获异常，保留当前状态 |
 | 同序号载荷冲突（跨页或同页） | `BATCH_PAYLOAD_CONFLICT` | `conflict` | 原子拒绝不变 | `null` | 保留原已接收数据，上报冲突并人工核查 |
 | 失效后继续拉取 | `CONTINUATION_INVALIDATED` | `cursor_expired` / `session_ended` | 保持不变 | `null` | 按当前状态重建订阅或重新确认后开启新流 |
 

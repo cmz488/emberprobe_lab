@@ -722,6 +722,291 @@
         "accepted_batch_seqs": [],
         "retransmit_count": 0
       }
+    },
+    {
+      "case_id": "unrelated_batch_cursor",
+      "interface_status": "proposed",
+      "description": "新批次 batch.cursor 被改为与 next_cursor 不一致的无关字符串，必须原子拒绝",
+      "setup_step_ids": [
+        "pull-seq-10"
+      ],
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq10",
+          "next_cursor": "cur:sess-rt-01:rev0:seq11",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": false,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 11,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "unrelated",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 101.2,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.6,
+                  "valid": true,
+                  "missing": false
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "INVALID_BATCH_CURSOR",
+        "current_cursor": "cur:sess-rt-01:rev0:seq10",
+        "accepted_batch_seqs": [
+          10
+        ],
+        "retransmit_count": 0
+      }
+    },
+    {
+      "case_id": "old_cursor_new_batch_without_bridge",
+      "interface_status": "proposed",
+      "description": "已推进至 seq10 后，以旧游标 seq9 直接交付未桥接当前游标的新批次 11，必须原子拒绝",
+      "setup_step_ids": [
+        "pull-seq-10"
+      ],
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq9",
+          "next_cursor": "cur:sess-rt-01:rev0:seq11",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": false,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 11,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq11",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 101.2,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.1,
+                  "value": 1.6,
+                  "valid": true,
+                  "missing": false
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "INVALID_CURSOR_TRANSITION",
+        "current_cursor": "cur:sess-rt-01:rev0:seq10",
+        "accepted_batch_seqs": [
+          10
+        ],
+        "retransmit_count": 0
+      }
+    },
+    {
+      "case_id": "bool_value_for_float_channel",
+      "interface_status": "proposed",
+      "description": "float64 通道收到布尔值 true，必须按通道 value_type 原子拒绝，不能把 bool 当数值接受",
+      "setup_step_ids": [],
+      "response": {
+        "ok": true,
+        "result": {
+          "interface_status": "proposed",
+          "session_id": "sess-rt-01",
+          "subscription_id": "sub-rt-001",
+          "history_revision": 0,
+          "cursor": "cur:sess-rt-01:rev0:seq9",
+          "next_cursor": "cur:sess-rt-01:rev0:seq10",
+          "poll_status": "batches",
+          "timed_out": false,
+          "has_more": false,
+          "clock_source": "device_monotonic",
+          "time_source_role": "device_sampling",
+          "time_unit": "s",
+          "atomic_sync_guaranteed": false,
+          "missing_sample_count": null,
+          "batches": [
+            {
+              "batch_seq": 10,
+              "session_id": "sess-rt-01",
+              "subscription_id": "sub-rt-001",
+              "cursor": "cur:sess-rt-01:rev0:seq10",
+              "clock_source": "device_monotonic",
+              "time_source_role": "device_sampling",
+              "time_unit": "s",
+              "received_at": 100.12,
+              "discontinuous": false,
+              "boundary_reason": null,
+              "atomic_sync_guaranteed": false,
+              "samples": [
+                {
+                  "channel_id": "motor_current",
+                  "timestamp": 1.0,
+                  "value": true,
+                  "valid": true,
+                  "missing": false
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "INVALID_SAMPLE_VALUE_TYPE",
+        "current_cursor": "cur:sess-rt-01:rev0:seq9",
+        "accepted_batch_seqs": [],
+        "retransmit_count": 0
+      }
+    },
+    {
+      "case_id": "error_wrong_subscription_id",
+      "interface_status": "proposed",
+      "description": "HISTORY_CLEARED 错误详情指向其他订阅 sub-other，必须判 SUBSCRIPTION_MISMATCH 且不改变当前订阅状态与边界",
+      "setup_step_ids": [
+        "pull-seq-10"
+      ],
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "HISTORY_CLEARED",
+          "message": "History cleared for another subscription",
+          "details": {
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-other",
+            "requested_cursor": "cur:sess-rt-01:rev0:seq10",
+            "previous_history_revision": 0,
+            "current_history_revision": 1,
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "host_received",
+            "time_unit": "ms",
+            "missing_sample_count": null
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "SUBSCRIPTION_MISMATCH",
+        "current_cursor": "cur:sess-rt-01:rev0:seq10",
+        "accepted_batch_seqs": [
+          10
+        ],
+        "retransmit_count": 0,
+        "state": "active",
+        "boundary_count": 0
+      }
+    },
+    {
+      "case_id": "error_malformed_clock_role",
+      "interface_status": "proposed",
+      "description": "错误详情中把 host_monotonic_aligned 标成 device_sampling，必须 fail-closed 返回 CLOCK_CONTRACT_MISMATCH 且不抛未捕获异常、不改变状态",
+      "setup_step_ids": [
+        "pull-seq-10"
+      ],
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "HISTORY_CLEARED",
+          "message": "Malformed error clock",
+          "details": {
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "device_sampling",
+            "time_unit": "ms",
+            "missing_sample_count": null
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "CLOCK_CONTRACT_MISMATCH",
+        "current_cursor": "cur:sess-rt-01:rev0:seq10",
+        "accepted_batch_seqs": [
+          10
+        ],
+        "retransmit_count": 0,
+        "state": "active",
+        "boundary_count": 0
+      }
+    },
+    {
+      "case_id": "error_malformed_missing_sample_count",
+      "interface_status": "proposed",
+      "description": "错误详情中 missing_sample_count 为字符串而非整数或 null，必须 fail-closed 返回 INVALID_ERROR_ENVELOPE 且不抛异常",
+      "setup_step_ids": [
+        "pull-seq-10"
+      ],
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "CURSOR_EXPIRED",
+          "message": "Malformed missing count",
+          "details": {
+            "session_id": "sess-rt-01",
+            "subscription_id": "sub-rt-001",
+            "requested_cursor": "cur:sess-rt-01:rev0:seq10",
+            "missing_sample_count": "many"
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "outcome_kind": "invalid_response",
+        "error_code": "INVALID_ERROR_ENVELOPE",
+        "current_cursor": "cur:sess-rt-01:rev0:seq10",
+        "accepted_batch_seqs": [
+          10
+        ],
+        "retransmit_count": 0,
+        "state": "active",
+        "boundary_count": 0
+      }
     }
   ]
 }

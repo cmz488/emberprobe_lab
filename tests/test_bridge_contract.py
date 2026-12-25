@@ -271,12 +271,21 @@ def test_late_retransmit_keeps_cursor_and_unknown_or_skipped_cursors_are_rejecte
     assert reg_out.error_code == "BATCH_SEQ_REGRESSION"
     assert gap_tracker.accepted_batch_seqs == (10,)
 
-    # 包含新批次 11 但 next_cursor 倒退为旧游标 seq9：必须判 INVALID_CURSOR_TRANSITION
+    # 包含新批次 11 但批游标与 next_cursor 倒退为旧游标 seq9：必须判 INVALID_BATCH_CURSOR
     cur_reg_pull = copy.deepcopy(raw_rt["pull_sequence"][1]["response"])
     cur_reg_pull["result"]["next_cursor"] = sub.initial_cursor
+    cur_reg_pull["result"]["batches"][0]["cursor"] = sub.initial_cursor
     cur_reg_out = gap_tracker.apply_pull_envelope(cur_reg_pull)
     assert cur_reg_out.ok is False
-    assert cur_reg_out.error_code == "INVALID_CURSOR_TRANSITION"
+    assert cur_reg_out.error_code == "INVALID_BATCH_CURSOR"
+    assert gap_tracker.current_cursor == "cur:sess-rt-01:rev0:seq10"
+
+    # 旧游标 seq9 未桥接当前游标 seq10 即交付新批 11：必须判 INVALID_CURSOR_TRANSITION
+    old_cur_pull = copy.deepcopy(raw_rt["pull_sequence"][1]["response"])
+    old_cur_pull["result"]["cursor"] = sub.initial_cursor
+    old_cur_out = gap_tracker.apply_pull_envelope(old_cur_pull)
+    assert old_cur_out.ok is False
+    assert old_cur_out.error_code == "INVALID_CURSOR_TRANSITION"
     assert gap_tracker.current_cursor == "cur:sess-rt-01:rev0:seq10"
 
 
@@ -409,6 +418,7 @@ def test_cross_session_and_cross_subscription_same_batch_seq_are_isolated() -> N
     pull_b["result"]["cursor"] = "cur:sess-rt-01:sub2:seq9"
     pull_b["result"]["next_cursor"] = "cur:sess-rt-01:sub2:seq10"
     pull_b["result"]["batches"][0]["subscription_id"] = "sub-rt-002"
+    pull_b["result"]["batches"][0]["cursor"] = "cur:sess-rt-01:sub2:seq10"
     pull_b["result"]["batches"][0]["samples"][0]["value"] = 5.5
 
     pull_c = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
@@ -416,6 +426,7 @@ def test_cross_session_and_cross_subscription_same_batch_seq_are_isolated() -> N
     pull_c["result"]["cursor"] = "cur:sess-rt-02:rev0:seq9"
     pull_c["result"]["next_cursor"] = "cur:sess-rt-02:rev0:seq10"
     pull_c["result"]["batches"][0]["session_id"] = "sess-rt-02"
+    pull_c["result"]["batches"][0]["cursor"] = "cur:sess-rt-02:rev0:seq10"
     pull_c["result"]["batches"][0]["samples"][0]["value"] = 8.8
 
     assert tracker_a.apply_pull_envelope(pull_a).ok is True
@@ -699,7 +710,7 @@ def test_nodejs_consumer_validates_all_shared_fixtures_and_negative_cases() -> N
     assert "long_poll_timeout" in summary["verified_error_and_legacy_cases"]
     assert "transport_timeout" in summary["verified_error_and_legacy_cases"]
 
-    # 同时验证 Node 端 BridgeContinuationVerifier 的跨订阅/跨会话同序号隔离与迟到重传不倒退
+    # 同时验证 Node 端跨订阅隔离、合并页中间游标重传、畸形 capabilities 与 UI 独立性
     js_parity = (
         "const assert = require('assert');"
         f"const c = require({json.dumps(str(script))});"
@@ -716,11 +727,218 @@ def test_nodejs_consumer_validates_all_shared_fixtures_and_negative_cases() -> N
         "pB.result.cursor = 'cur:sess-rt-01:sub2:seq9';"
         "pB.result.next_cursor = 'cur:sess-rt-01:sub2:seq10';"
         "pB.result.batches[0].subscription_id = 'sub-rt-002';"
+        "pB.result.batches[0].cursor = 'cur:sess-rt-01:sub2:seq10';"
         "pB.result.batches[0].samples[0].value = 5.5;"
         "assert.strictEqual(va.applyPull(pA).ok, true);"
         "assert.strictEqual(vb.applyPull(pB).ok, true);"
         "assert.strictEqual(va.applyPull(pB).outcome_kind, 'subscription_not_found');"
         "assert.strictEqual(va.retransmittedBatchSeqs.length, 0);"
         "assert.strictEqual(vb.retransmittedBatchSeqs.length, 0);"
+        "const vc = new c.BridgeContinuationVerifier(subA);"
+        "const comb = JSON.parse(JSON.stringify(pA));"
+        "comb.result.batches = rt.pull_sequence.map((s) => s.response.result.batches[0]);"
+        "comb.result.next_cursor = rt.expected.final_cursor;"
+        "assert.strictEqual(vc.applyPull(comb).ok, true);"
+        "const mid = vc.applyPull(rt.pull_sequence[2].response);"
+        "assert.strictEqual(mid.ok, true);"
+        "assert.strictEqual(vc.currentCursor, rt.expected.final_cursor);"
+        "assert.strictEqual(vc.retransmittedBatchSeqs.length, 2);"
+        "const badCap = c.classifyCapabilities({ok: true, result: {protocol: '2', methods: []}});"
+        "assert.strictEqual(badCap.outcome_kind, 'invalid_response');"
+        "const badSub = JSON.parse(JSON.stringify(subA)); badSub.independent_of_chart_ui = false;"
+        "const expErr = {code: 'CHART_DEPENDENT_SUBSCRIPTION_REJECTED'};"
+        "assert.throws(() => new c.BridgeContinuationVerifier(badSub), expErr);"
     )
     subprocess.run([node_bin, "-e", js_parity], check=True, capture_output=True, text=True)
+
+
+def test_node_json_roundtrip_retransmit_and_intermediate_cursor_after_combined_page() -> None:
+    """Node JSON 往返（24.0 -> 24）重传必须幂等，且合并页中间批游标入链可供重传且不倒退游标。"""
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("当前环境未安装 node，跳过 Node JSON 往返回归测试")
+
+    raw_rt = _load_raw_fixture("retransmit_and_same_timestamp.json")
+    sub = emberlab.parse_bridge_subscription(raw_rt["subscribe_response"])
+    p0 = raw_rt["pull_sequence"][0]["response"]
+
+    # 真实经 Node JSON.parse/JSON.stringify 往返，使 24.0 变为整数 24
+    rt_bytes = subprocess.check_output(
+        [
+            node_bin,
+            "-e",
+            "const fs=require('fs');"
+            "process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0,'utf8'))));",
+        ],
+        input=json.dumps(p0).encode("utf-8"),
+    )
+    node_roundtripped = json.loads(rt_bytes.decode("utf-8"))
+    assert type(node_roundtripped["result"]["batches"][0]["samples"][2]["value"]) is int
+
+    t_rt = emberlab.BridgeContinuationTracker(sub)
+    assert t_rt.apply_pull_envelope(p0).ok is True
+    o_rt = t_rt.apply_pull_envelope(node_roundtripped)
+    assert o_rt.ok is True
+    assert o_rt.outcome_kind == "batches"
+    assert o_rt.retransmitted_batch_seqs == (10,)
+    assert t_rt.retransmit_count == 1
+    assert t_rt.current_cursor == "cur:sess-rt-01:rev0:seq10"
+    assert t_rt.to_data_stream().freeze_window().sample_count == 3
+
+    # 合并页一次交付 10/11/11/12 后，seq10 与 seq11 均已登记在游标链内
+    combined = copy.deepcopy(p0)
+    combined["result"]["batches"] = [
+        step["response"]["result"]["batches"][0] for step in raw_rt["pull_sequence"]
+    ]
+    combined["result"]["next_cursor"] = raw_rt["expected"]["final_cursor"]
+    t_comb = emberlab.BridgeContinuationTracker(sub)
+    assert t_comb.apply_pull_envelope(combined).ok is True
+    assert "cur:sess-rt-01:rev0:seq10" in t_comb.known_cursors
+    assert "cur:sess-rt-01:rev0:seq11" in t_comb.known_cursors
+
+    # 用中间游标 seq10 重传批次 11：必须幂等接受且 current_cursor 停在 seq12 不倒退
+    mid_retry = t_comb.apply_pull_envelope(raw_rt["pull_sequence"][2]["response"])
+    assert mid_retry.ok is True
+    assert mid_retry.outcome_kind == "batches"
+    assert mid_retry.retransmitted_batch_seqs == (11,)
+    assert t_comb.current_cursor == "cur:sess-rt-01:rev0:seq12"
+    assert t_comb.retransmit_count == 2
+
+
+def test_batch_cursor_contract_channel_value_types_and_malformed_envelopes_fail_closed() -> None:
+    """无关批游标、通道值类型错配、畸形错误/能力响应、跨订阅错误与 UI 依赖订阅均须 fail-closed。"""
+    raw_rt = _load_raw_fixture("retransmit_and_same_timestamp.json")
+    sub = emberlab.parse_bridge_subscription(raw_rt["subscribe_response"])
+
+    # 1. batch.cursor 改为 unrelated 且与 next_cursor 不一致 -> INVALID_BATCH_CURSOR
+    t_cur = emberlab.BridgeContinuationTracker(sub)
+    assert t_cur.apply_pull_envelope(raw_rt["pull_sequence"][0]["response"]).ok is True
+    bad_cur = copy.deepcopy(raw_rt["pull_sequence"][1]["response"])
+    bad_cur["result"]["batches"][0]["cursor"] = "unrelated"
+    out_cur = t_cur.apply_pull_envelope(bad_cur)
+    assert out_cur.ok is False and out_cur.error_code == "INVALID_BATCH_CURSOR"
+    assert t_cur.accepted_batch_seqs == (10,)
+
+    # 2. float64 通道收到 bool、int64 通道收到小数、bool 通道收到 int -> INVALID_SAMPLE_VALUE_TYPE
+    bool_in_float = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
+    bool_in_float["result"]["batches"][0]["samples"][0]["value"] = True
+    out_bf = emberlab.BridgeContinuationTracker(sub).apply_pull_envelope(bool_in_float)
+    assert out_bf.ok is False and out_bf.error_code == "INVALID_SAMPLE_VALUE_TYPE"
+
+    typed_sub_env = copy.deepcopy(raw_rt["subscribe_response"])
+    typed_sub_env["result"]["channels"] = [
+        {
+            "channel_id": "ticks",
+            "name": "脉冲",
+            "variable": "enc.ticks",
+            "value_type": "int64",
+            "unit": "tick",
+            "quantity": "count",
+            "observed_since": 1.0,
+            "expected_interval": None,
+            "chart_visible": True,
+            "available": True,
+        },
+        {
+            "channel_id": "enabled",
+            "name": "使能",
+            "variable": "ctrl.en",
+            "value_type": "bool",
+            "unit": None,
+            "quantity": None,
+            "observed_since": 1.0,
+            "expected_interval": None,
+            "chart_visible": False,
+            "available": True,
+        },
+    ]
+    typed_sub = emberlab.parse_bridge_subscription(typed_sub_env)
+    typed_pull = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
+    typed_pull["result"]["batches"][0]["samples"] = [
+        {"channel_id": "ticks", "timestamp": 1.0, "value": 12.5, "valid": True, "missing": False}
+    ]
+    out_if = emberlab.BridgeContinuationTracker(typed_sub).apply_pull_envelope(typed_pull)
+    assert out_if.ok is False and out_if.error_code == "INVALID_SAMPLE_VALUE_TYPE"
+
+    typed_pull["result"]["batches"][0]["samples"] = [
+        {"channel_id": "enabled", "timestamp": 1.0, "value": 1, "valid": True, "missing": False}
+    ]
+    out_bi = emberlab.BridgeContinuationTracker(typed_sub).apply_pull_envelope(typed_pull)
+    assert out_bi.ok is False and out_bi.error_code == "INVALID_SAMPLE_VALUE_TYPE"
+
+    # 3. 畸形错误详情（时钟角色错误 / missing_sample_count 非整数）不抛异常、不改状态
+    errs = {
+        c["case_id"]: c for c in _load_raw_fixture("errors_and_legacy.json")["cases"]
+    }
+    bad_err_clock = copy.deepcopy(errs["history_cleared"]["response"])
+    bad_err_clock["error"]["details"]["time_source_role"] = "device_sampling"
+    t_ec = emberlab.BridgeContinuationTracker(sub)
+    o_ec = t_ec.apply_pull_envelope(bad_err_clock)
+    assert o_ec.ok is False and o_ec.outcome_kind == "invalid_response"
+    assert o_ec.error_code == "CLOCK_CONTRACT_MISMATCH"
+    assert t_ec.state == "active" and t_ec.boundaries == ()
+
+    bad_err_missing = copy.deepcopy(errs["cursor_expired"]["response"])
+    bad_err_missing["error"]["details"]["missing_sample_count"] = "many"
+    t_em = emberlab.BridgeContinuationTracker(sub)
+    o_em = t_em.apply_pull_envelope(bad_err_missing)
+    assert o_em.ok is False and o_em.outcome_kind == "invalid_response"
+    assert o_em.error_code == "INVALID_ERROR_ENVELOPE"
+    assert t_em.state == "active" and t_em.boundaries == ()
+
+    # 4. 错误详情归属其他订阅时不得污染当前订阅状态与边界
+    wrong_sub_err = copy.deepcopy(errs["history_cleared"]["response"])
+    wrong_sub_err["error"]["details"]["subscription_id"] = "sub-other"
+    t_ws = emberlab.BridgeContinuationTracker(sub)
+    o_ws = t_ws.apply_pull_envelope(wrong_sub_err)
+    assert o_ws.ok is False and o_ws.outcome_kind == "invalid_response"
+    assert o_ws.error_code == "SUBSCRIPTION_MISMATCH"
+    assert t_ws.state == "active" and t_ws.boundaries == ()
+
+    # 5. 畸形 capabilities（protocol 为字符串）fail-closed 返回 invalid_response 不抛异常
+    bad_cap = emberlab.evaluate_bridge_capabilities(
+        {
+            "ok": True,
+            "result": {"protocol": "2", "methods": list(emberlab.PROPOSED_REALTIME_METHODS)},
+        }
+    )
+    assert bad_cap.realtime_supported is False
+    assert bad_cap.outcome_kind == "invalid_response"
+    assert bad_cap.error_code == "INVALID_CAPABILITIES_RESPONSE"
+    assert bad_cap.can_masquerade_via_csv is False
+
+    # 6. independent_of_chart_ui=false 必须 fail-closed 拒绝
+    chart_dep_sub = copy.deepcopy(raw_rt["subscribe_response"])
+    chart_dep_sub["result"]["independent_of_chart_ui"] = False
+    with pytest.raises(emberlab.ContractValidationError) as exc_info:
+        emberlab.parse_bridge_subscription(chart_dep_sub)
+    assert exc_info.value.error_code == "CHART_DEPENDENT_SUBSCRIPTION_REJECTED"
+
+
+def test_float_digest_preserves_precision_beyond_2_pow_53_and_handles_huge_int() -> None:
+    """浮点通道摘要仅归一化 |v|<=2^53 整数，2^53 与 2^53+1 判冲突，10^400 不触发 OverflowError。"""
+    raw_rt = _load_raw_fixture("retransmit_and_same_timestamp.json")
+    sub = emberlab.parse_bridge_subscription(raw_rt["subscribe_response"])
+
+    p_exact = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
+    p_exact["result"]["batches"][0]["samples"][0]["value"] = 2**53
+    p_plus_one = copy.deepcopy(p_exact)
+    p_plus_one["result"]["batches"][0]["samples"][0]["value"] = 2**53 + 1
+
+    tracker = emberlab.BridgeContinuationTracker(sub)
+    assert tracker.apply_pull_envelope(p_exact).ok is True
+    conflict = tracker.apply_pull_envelope(p_plus_one)
+    assert conflict.ok is False
+    assert conflict.outcome_kind == "conflict"
+    assert conflict.error_code == "BATCH_PAYLOAD_CONFLICT"
+
+    # 超大整数 10**400 写入浮点通道时不得触发 OverflowError，同值重传保持幂等
+    p_huge = copy.deepcopy(raw_rt["pull_sequence"][0]["response"])
+    p_huge["result"]["batches"][0]["samples"][0]["value"] = 10**400
+    t_huge = emberlab.BridgeContinuationTracker(sub)
+    assert t_huge.apply_pull_envelope(p_huge).ok is True
+    huge_retransmit = t_huge.apply_pull_envelope(copy.deepcopy(p_huge))
+    assert huge_retransmit.ok is True
+    assert huge_retransmit.retransmitted_batch_seqs == (10,)
+
+

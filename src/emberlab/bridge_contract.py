@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,9 @@ from typing import Any, Literal
 
 from emberlab.bridge import DEFAULT_PROBE_TIMEOUT_S, BridgeDescriptor
 from emberlab.data import (
+    BOOL_VALUE_TYPES,
+    FLOAT_VALUE_TYPES,
+    INTEGER_VALUE_TYPES,
     Batch,
     Channel,
     RecordedDataset,
@@ -97,6 +101,13 @@ CLOCK_SOURCE_ALLOWED_UNITS: Mapping[str, frozenset[str]] = MappingProxyType(
 
 _ErrorRule = tuple[BridgeOutcomeKind, InterfaceStatus, bool, bool, bool, str | None]
 _StagedBatch = tuple[tuple[str, str, int], str, Batch]
+_StagedCommit = tuple[
+    list[_StagedBatch],
+    list[int],
+    dict[str, int],
+    dict[tuple[str, str, int], str],
+    int | None,
+]
 
 _ERROR_CODE_RULES: Mapping[str, _ErrorRule] = MappingProxyType(
     {
@@ -251,7 +262,12 @@ class BridgeSubscription:
     interface_status: InterfaceStatus = "proposed"
 
     def __post_init__(self) -> None:
-        """冻结订阅内的通道映射与拒绝列表。"""
+        """冻结订阅内的通道映射与拒绝列表，并强制要求独立于图表 UI。"""
+        if self.independent_of_chart_ui is not True:
+            raise ContractValidationError(
+                "CHART_DEPENDENT_SUBSCRIPTION_REJECTED",
+                "独立订阅必须声明 independent_of_chart_ui=true。",
+            )
         object.__setattr__(self, "channels", MappingProxyType(dict(self.channels)))
         object.__setattr__(self, "channel_descriptors", tuple(self.channel_descriptors))
         frozen_rejected = tuple(freeze_value(dict(item)) for item in self.rejected_channels)
@@ -375,58 +391,73 @@ def load_bridge_contract_bundle(fixture_dir: Path | str | None = None) -> Bridge
     )
 
 
-def _require_str(mapping: Mapping[str, object], key: str, ctx: str) -> str:
+def _require_str(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> str:
     """读取并校验非空字符串字段。"""
     value = mapping.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx} 缺少非空字符串字段：{key}")
+        raise ContractValidationError(code, f"{ctx} 缺少非空字符串字段：{key}")
     return value.strip()
 
 
-def _optional_str(mapping: Mapping[str, object], key: str, ctx: str) -> str | None:
+def _optional_str(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> str | None:
     """读取可选字符串字段，空白或 None 归一为 None。"""
     value = mapping.get(key)
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx}.{key} 必须为字符串或 null")
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为字符串或 null")
     cleaned = value.strip()
     return cleaned if cleaned else None
 
 
-def _require_int(mapping: Mapping[str, object], key: str, ctx: str) -> int:
+def _require_int(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> int:
     """读取并校验非布尔整数。"""
     value = mapping.get(key)
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx}.{key} 必须为整数")
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为整数")
     return value
 
 
-def _optional_int(mapping: Mapping[str, object], key: str, ctx: str) -> int | None:
+def _optional_int(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> int | None:
     """读取可选非布尔整数。"""
     value = mapping.get(key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx}.{key} 必须为整数或 null")
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为整数或 null")
     return value
 
 
-def _optional_float(mapping: Mapping[str, object], key: str, ctx: str) -> float | None:
-    """读取可选非布尔数值并转为 float。"""
+def _optional_float(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> float | None:
+    """读取可选非布尔有限数值并转为 float。"""
     value = mapping.get(key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx}.{key} 必须为数值或 null")
-    return float(value)
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为数值或 null")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为有限数值")
+    return numeric
 
 
-def _require_bool(mapping: Mapping[str, object], key: str, ctx: str) -> bool:
+def _require_bool(
+    mapping: Mapping[str, object], key: str, ctx: str, *, code: str = "INVALID_PULL_RESPONSE"
+) -> bool:
     """读取并校验布尔字段。"""
     value = mapping.get(key)
     if not isinstance(value, bool):
-        raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx}.{key} 必须为布尔值")
+        raise ContractValidationError(code, f"{ctx}.{key} 必须为布尔值")
     return value
 
 
@@ -479,6 +510,50 @@ def _require_no_atomic_sync_claim(mapping: Mapping[str, object], ctx: str) -> bo
     return False
 
 
+def _validate_sample_value_for_channel(value: object, channel: Channel, ctx: str) -> None:
+    """按通道声明的 value_type 校验原始样本值类型，拒绝 bool 冒充数值或整数通道小数。"""
+    if value is None:
+        return
+    vtype = channel.value_type
+    if vtype in BOOL_VALUE_TYPES:
+        if not isinstance(value, bool):
+            raise ContractValidationError(
+                "INVALID_SAMPLE_VALUE_TYPE",
+                f"{ctx} 的布尔通道 {channel.channel_id} 不接受非布尔值：{value!r}",
+            )
+        return
+    if vtype in FLOAT_VALUE_TYPES:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ContractValidationError(
+                "INVALID_SAMPLE_VALUE_TYPE",
+                f"{ctx} 的浮点通道 {channel.channel_id} 不接受 {type(value).__name__}：{value!r}",
+            )
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ContractValidationError(
+                "INVALID_SAMPLE_VALUE_TYPE", f"{ctx} 的浮点值必须有限：{value!r}"
+            )
+        return
+    if vtype in INTEGER_VALUE_TYPES:
+        if isinstance(value, bool):
+            raise ContractValidationError(
+                "INVALID_SAMPLE_VALUE_TYPE",
+                f"{ctx} 的整数通道 {channel.channel_id} 不接受布尔值：{value!r}",
+            )
+        if isinstance(value, int):
+            return
+        exact_int_float = (
+            isinstance(value, float)
+            and math.isfinite(value)
+            and abs(value) <= 2**53
+            and value.is_integer()
+        )
+        if not exact_int_float:
+            raise ContractValidationError(
+                "INVALID_SAMPLE_VALUE_TYPE",
+                f"{ctx} 的整数通道 {channel.channel_id} 不接受非整数值：{value!r}",
+            )
+
+
 def assert_not_legacy_realtime_masquerade(method: str) -> None:
     """拒绝将旧版快照方法（variables.exportCsv / variables.sample）伪装为实时订阅流。"""
     if method in LEGACY_SNAPSHOT_METHODS:
@@ -488,8 +563,30 @@ def assert_not_legacy_realtime_masquerade(method: str) -> None:
         )
 
 
+def _invalid_capability(reason: str, *, error_code: str = "INVALID_CAPABILITIES_RESPONSE") -> (
+    BridgeRealtimeCapability
+):
+    """构造畸形 capabilities 响应的 fail-closed 降级结果。"""
+    return BridgeRealtimeCapability(
+        realtime_supported=False,
+        interface_status="baseline_48c61bce",
+        outcome_kind="invalid_response",
+        bridge_protocol=None,
+        present_methods=(),
+        missing_realtime_methods=PROPOSED_REALTIME_METHODS,
+        legacy_snapshot_methods=(),
+        error_code=error_code,
+        can_masquerade_via_csv=False,
+        offline_recording_allowed=True,
+        reason=reason,
+    )
+
+
 def evaluate_bridge_capabilities(envelope: Mapping[str, object]) -> BridgeRealtimeCapability:
-    """根据 Bridge capabilities 响应判断是否支持完整拟议实时订阅能力。"""
+    """根据 Bridge capabilities 响应判断是否支持完整拟议实时订阅能力，畸形载荷 fail-closed。"""
+    if not isinstance(envelope, Mapping):
+        return _invalid_capability("capabilities 响应必须为 JSON 对象。")
+
     if envelope.get("ok") is not True:
         err = envelope.get("error")
         code = (
@@ -517,35 +614,33 @@ def evaluate_bridge_capabilities(envelope: Mapping[str, object]) -> BridgeRealti
 
     result = envelope.get("result")
     if not isinstance(result, Mapping):
-        return BridgeRealtimeCapability(
-            realtime_supported=False,
-            interface_status="baseline_48c61bce",
-            outcome_kind="invalid_response",
-            bridge_protocol=None,
-            present_methods=(),
-            missing_realtime_methods=PROPOSED_REALTIME_METHODS,
-            legacy_snapshot_methods=(),
-            error_code="INVALID_RESPONSE",
-            reason="capabilities 响应缺少 result 对象。",
+        return _invalid_capability(
+            "capabilities 响应缺少 result 对象。", error_code="INVALID_RESPONSE"
         )
 
-    raw_methods = result.get("methods")
-    methods = (
-        tuple(item for item in raw_methods if isinstance(item, str) and item.strip())
-        if isinstance(raw_methods, (list, tuple))
-        else ()
+    raw_protocol = result.get("protocol")
+    bad_protocol = raw_protocol is not None and (
+        isinstance(raw_protocol, bool) or not isinstance(raw_protocol, int)
     )
+    if bad_protocol:
+        return _invalid_capability("capabilities.result.protocol 必须为整数或 null。")
+    raw_methods = result.get("methods")
+    if not isinstance(raw_methods, (list, tuple)):
+        return _invalid_capability("capabilities.result.methods 必须为字符串数组。")
+    if any(not isinstance(item, str) or not item.strip() for item in raw_methods):
+        return _invalid_capability("capabilities.result.methods 包含非字符串或空方法名。")
+
+    methods = tuple(item.strip() for item in raw_methods)
     method_set = set(methods)
     missing = tuple(name for name in PROPOSED_REALTIME_METHODS if name not in method_set)
     legacy_snapshots = tuple(name for name in LEGACY_SNAPSHOT_METHODS if name in method_set)
-    protocol = _optional_int(result, "protocol", "capabilities.result")
 
     if not missing:
         return BridgeRealtimeCapability(
             realtime_supported=True,
             interface_status="proposed",
             outcome_kind="supported",
-            bridge_protocol=protocol,
+            bridge_protocol=raw_protocol,
             present_methods=methods,
             missing_realtime_methods=(),
             legacy_snapshot_methods=legacy_snapshots,
@@ -561,7 +656,7 @@ def evaluate_bridge_capabilities(envelope: Mapping[str, object]) -> BridgeRealti
         realtime_supported=False,
         interface_status=status,
         outcome_kind="capability_missing",
-        bridge_protocol=protocol,
+        bridge_protocol=raw_protocol,
         present_methods=methods,
         missing_realtime_methods=missing,
         legacy_snapshot_methods=legacy_snapshots,
@@ -578,85 +673,88 @@ def _extract_error_clock(
     details: Mapping[str, object],
 ) -> tuple[str | None, ClockSourceRole | None]:
     """从错误详情中提取并校验可选时钟来源、角色与时间单位。"""
-    clock_source = _optional_str(details, "clock_source", "error.details")
+    clock_source = _optional_str(
+        details, "clock_source", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
     if clock_source is None:
         return (None, None)
-    time_unit = _optional_str(details, "time_unit", "error.details")
+    time_unit = _optional_str(details, "time_unit", "error.details", code="INVALID_ERROR_ENVELOPE")
     role = _validate_clock_contract(
         clock_source, details.get("time_source_role"), time_unit, "error.details"
     )
     return (clock_source, role)
 
 
-def classify_bridge_error(
-    envelope: Mapping[str, object],
+def _parse_classified_error_details(
+    err: Mapping[str, object],
+    code: str,
+    message: str,
+    rule: _ErrorRule,
     *,
-    method: str | None = None,
-    context: Mapping[str, object] | None = None,
+    method: str | None,
+    context: Mapping[str, object],
 ) -> BridgeContinuationOutcome:
-    """将 Bridge 错误响应归一化为可区分的续读失败类型（超时、游标过期、历史清空、能力缺失等）。"""
-    err = envelope.get("error")
-    if not isinstance(err, Mapping):
-        return BridgeContinuationOutcome(
-            ok=False,
-            outcome_kind="invalid_response",
-            interface_status="baseline_48c61bce",
-            error_code="INVALID_RESPONSE",
-            reason="Bridge 错误响应缺少 error 对象。",
-        )
-
-    code = _optional_str(err, "code", "error") or "UNKNOWN_ERROR"
-    message = _optional_str(err, "message", "error") or "Bridge 返回错误"
-    raw_details = err.get("details")
-    details: Mapping[str, object] = raw_details if isinstance(raw_details, Mapping) else {}
-    ctx = context or {}
-
-    rule = _ERROR_CODE_RULES.get(code)
-    if rule is None:
-        return BridgeContinuationOutcome(
-            ok=False,
-            outcome_kind="invalid_response",
-            interface_status="baseline_48c61bce",
-            error_code=code,
-            reason=message,
-        )
-
+    """在受控异常处理内解析已知错误码的详情字段并构造分类结果。"""
     outcome_kind, iface_status, retry_safe, need_resub, need_reconfirm, boundary_kind = rule
+    raw_details = err.get("details")
+    if raw_details is not None and not isinstance(raw_details, Mapping):
+        raise ContractValidationError("INVALID_ERROR_ENVELOPE", "error.details 必须为对象或 null")
+    details: Mapping[str, object] = raw_details if isinstance(raw_details, Mapping) else {}
+
     clock_source, time_source_role = _extract_error_clock(details)
-    session_id = _optional_str(details, "session_id", "error.details") or _optional_str(
-        ctx, "session_id", "context"
-    )
-    sub_id = _optional_str(details, "subscription_id", "error.details") or _optional_str(
-        ctx, "subscription_id", "context"
-    )
+    session_id = _optional_str(
+        details, "session_id", "error.details", code="INVALID_ERROR_ENVELOPE"
+    ) or _optional_str(context, "session_id", "context", code="INVALID_ERROR_ENVELOPE")
+    sub_id = _optional_str(
+        details, "subscription_id", "error.details", code="INVALID_ERROR_ENVELOPE"
+    ) or _optional_str(context, "subscription_id", "context", code="INVALID_ERROR_ENVELOPE")
     cursor = (
-        _optional_str(details, "requested_cursor", "error.details")
-        or _optional_str(details, "cursor", "error.details")
-        or _optional_str(ctx, "cursor", "context")
+        _optional_str(details, "requested_cursor", "error.details", code="INVALID_ERROR_ENVELOPE")
+        or _optional_str(details, "cursor", "error.details", code="INVALID_ERROR_ENVELOPE")
+        or _optional_str(context, "cursor", "context", code="INVALID_ERROR_ENVELOPE")
     )
-    history_rev = _optional_int(details, "current_history_revision", "error.details")
+    history_rev = _optional_int(
+        details, "current_history_revision", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
     if history_rev is None:
-        history_rev = _optional_int(details, "history_revision", "error.details")
-    missing_count = _optional_int(details, "missing_sample_count", "error.details")
+        history_rev = _optional_int(
+            details, "history_revision", "error.details", code="INVALID_ERROR_ENVELOPE"
+        )
+    if history_rev is not None and history_rev < 0:
+        raise ContractValidationError(
+            "INVALID_ERROR_ENVELOPE", "错误详情中的 history_revision 不能为负数"
+        )
+    missing_count = _optional_int(
+        details, "missing_sample_count", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
+    if missing_count is not None and missing_count < 0:
+        raise ContractValidationError(
+            "INVALID_ERROR_ENVELOPE", "错误详情中的 missing_sample_count 不能为负数"
+        )
     if outcome_kind == "timeout":
         missing_count = None
 
     boundary = None
     if boundary_kind is not None:
-        received_ms = _optional_float(details, "cleared_at_host_ms", "error.details")
+        received_ms = _optional_float(
+            details, "cleared_at_host_ms", "error.details", code="INVALID_ERROR_ENVELOPE"
+        )
+        reason_text = (
+            _optional_str(details, "reason", "error.details", code="INVALID_ERROR_ENVELOPE")
+            or message
+        )
         boundary = SessionBoundary(
-            kind=boundary_kind,
-            timestamp=None,
-            received_at=received_ms,
-            reason=_optional_str(details, "reason", "error.details") or message,
+            kind=boundary_kind, timestamp=None, received_at=received_ms, reason=reason_text
         )
 
-    effective_method = method or _optional_str(details, "method", "error.details")
-    if code == "METHOD_NOT_FOUND" and effective_method:
-        reason = f"旧版 Bridge 不支持方法 {effective_method}，实时能力缺失且禁止用 CSV 伪装。"
-    else:
-        reason = message
-
+    effective_method = method or _optional_str(
+        details, "method", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
+    reason = (
+        f"旧版 Bridge 不支持方法 {effective_method}，实时能力缺失且禁止用 CSV 伪装。"
+        if code == "METHOD_NOT_FOUND" and effective_method
+        else message
+    )
     return BridgeContinuationOutcome(
         ok=False,
         outcome_kind=outcome_kind,
@@ -678,6 +776,60 @@ def classify_bridge_error(
         boundary=boundary,
         reason=reason,
     )
+
+
+def classify_bridge_error(
+    envelope: Mapping[str, object],
+    *,
+    method: str | None = None,
+    context: Mapping[str, object] | None = None,
+) -> BridgeContinuationOutcome:
+    """将 Bridge 错误响应归一化为可区分的续读失败类型，畸形错误体返回 invalid_response。"""
+    if not isinstance(envelope, Mapping) or not isinstance(envelope.get("error"), Mapping):
+        return BridgeContinuationOutcome(
+            ok=False,
+            outcome_kind="invalid_response",
+            interface_status="baseline_48c61bce",
+            error_code="INVALID_ERROR_ENVELOPE",
+            reason="Bridge 错误响应缺少 error 对象。",
+        )
+
+    err = envelope["error"]
+    assert isinstance(err, Mapping)
+    try:
+        code = _optional_str(err, "code", "error", code="INVALID_ERROR_ENVELOPE") or "UNKNOWN_ERROR"
+        message = (
+            _optional_str(err, "message", "error", code="INVALID_ERROR_ENVELOPE")
+            or "Bridge 返回错误"
+        )
+        rule = _ERROR_CODE_RULES.get(code)
+        if rule is None:
+            return BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="invalid_response",
+                interface_status="baseline_48c61bce",
+                error_code=code,
+                reason=message,
+            )
+        return _parse_classified_error_details(
+            err, code, message, rule, method=method, context=context or {}
+        )
+    except ContractValidationError as exc:
+        return BridgeContinuationOutcome(
+            ok=False,
+            outcome_kind="invalid_response",
+            interface_status="baseline_48c61bce",
+            error_code=exc.error_code,
+            reason=str(exc),
+        )
+    except ValueError as exc:
+        return BridgeContinuationOutcome(
+            ok=False,
+            outcome_kind="invalid_response",
+            interface_status="baseline_48c61bce",
+            error_code="INVALID_ERROR_ENVELOPE",
+            reason=str(exc),
+        )
 
 
 def _parse_channel_descriptor(raw: object, ctx: str) -> BridgeChannelDescriptor:
@@ -702,19 +854,19 @@ def _parse_channel_descriptor(raw: object, ctx: str) -> BridgeChannelDescriptor:
 
 
 def parse_bridge_subscription(envelope: Mapping[str, object]) -> BridgeSubscription:
-    """解析并校验拟议 lab.subscribe 响应中的会话、订阅、游标与时间来源。"""
-    if envelope.get("ok") is not True:
-        raise ValueError("lab.subscribe 响应 ok 必须为 true")
+    """解析并校验拟议 lab.subscribe 响应中的会话、订阅、游标、时间来源与 UI 独立性。"""
+    if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
+        raise ContractValidationError("INVALID_PULL_RESPONSE", "lab.subscribe 响应 ok 必须为 true")
     result = envelope.get("result")
     if not isinstance(result, Mapping):
-        raise ValueError("lab.subscribe 响应缺少 result 对象")
+        raise ContractValidationError("INVALID_PULL_RESPONSE", "lab.subscribe 响应缺少 result 对象")
 
     iface_status = _validate_interface_status(
         result.get("interface_status"), "lab.subscribe.result"
     )
     raw_session = result.get("session")
     if not isinstance(raw_session, Mapping):
-        raise ValueError("lab.subscribe.result 缺少 session 对象")
+        raise ContractValidationError("INVALID_PULL_RESPONSE", "lab.subscribe.result 缺少 session")
 
     clock_source = _require_str(raw_session, "clock_source", "subscribe.session")
     time_unit = _require_str(raw_session, "time_unit", "subscribe.session")
@@ -734,25 +886,39 @@ def parse_bridge_subscription(envelope: Mapping[str, object]) -> BridgeSubscript
 
     raw_channels = result.get("channels")
     if not isinstance(raw_channels, (list, tuple)) or not raw_channels:
-        raise ValueError("lab.subscribe.result 必须包含非空 channels 数组")
+        raise ContractValidationError(
+            "INVALID_PULL_RESPONSE", "lab.subscribe.result 必须包含非空 channels 数组"
+        )
 
     descriptors: list[BridgeChannelDescriptor] = []
     channels_map: dict[str, Channel] = {}
     for idx, entry in enumerate(raw_channels):
         desc = _parse_channel_descriptor(entry, f"subscribe.channels[{idx}]")
         if desc.channel.channel_id in channels_map:
-            raise ValueError(f"订阅通道标识重复：{desc.channel.channel_id}")
+            raise ContractValidationError(
+                "INVALID_PULL_RESPONSE", f"订阅通道标识重复：{desc.channel.channel_id}"
+            )
         descriptors.append(desc)
         channels_map[desc.channel.channel_id] = desc.channel
 
     raw_rejected = result.get("rejected_channels", [])
     if not isinstance(raw_rejected, (list, tuple)):
-        raise ValueError("subscribe.rejected_channels 必须为数组")
+        raise ContractValidationError(
+            "INVALID_PULL_RESPONSE", "subscribe.rejected_channels 必须为数组"
+        )
     rejected = tuple(item for item in raw_rejected if isinstance(item, Mapping))
 
     history_revision = _require_int(result, "history_revision", "lab.subscribe.result")
     if history_revision < 0:
-        raise ValueError("lab.subscribe.result.history_revision 不能为负数")
+        raise ContractValidationError(
+            "INVALID_PULL_RESPONSE", "lab.subscribe.result.history_revision 不能为负数"
+        )
+    independent_ui = _require_bool(result, "independent_of_chart_ui", "lab.subscribe.result")
+    if not independent_ui:
+        raise ContractValidationError(
+            "CHART_DEPENDENT_SUBSCRIPTION_REJECTED",
+            "独立订阅必须声明 independent_of_chart_ui=true，不得依赖图表显示或关闭状态。",
+        )
     return BridgeSubscription(
         subscription_id=_require_str(result, "subscription_id", "lab.subscribe.result"),
         consumer_id=_require_str(result, "consumer_id", "lab.subscribe.result"),
@@ -763,15 +929,13 @@ def parse_bridge_subscription(envelope: Mapping[str, object]) -> BridgeSubscript
         initial_cursor=_require_str(result, "initial_cursor", "lab.subscribe.result"),
         history_revision=history_revision,
         rejected_channels=rejected,
-        independent_of_chart_ui=_require_bool(
-            result, "independent_of_chart_ui", "lab.subscribe.result"
-        ),
+        independent_of_chart_ui=independent_ui,
         interface_status=iface_status,
     )
 
 
 def _parse_wire_sample(raw: object, ctx: str, channels: Mapping[str, Channel]) -> Sample:
-    """解析单条 Bridge 批次样本，保留同时间戳多样本及探针/宿主时间戳。"""
+    """解析单条 Bridge 批次样本，按通道 value_type 严格校验类型并保留原始值。"""
     if not isinstance(raw, Mapping):
         raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx} 必须为对象")
     channel_id = _require_str(raw, "channel_id", ctx)
@@ -782,10 +946,12 @@ def _parse_wire_sample(raw: object, ctx: str, channels: Mapping[str, Channel]) -
     ts = _optional_float(raw, "timestamp", ctx)
     if ts is None:
         raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx} 缺少有效 timestamp")
+    value = raw.get("value")
+    _validate_sample_value_for_channel(value, channels[channel_id], ctx)
     return Sample(
         channel_id=channel_id,
         timestamp=ts,
-        value=raw.get("value"),  # type: ignore[arg-type]
+        value=value,  # type: ignore[arg-type]
         valid=_require_bool(raw, "valid", ctx),
         missing=_require_bool(raw, "missing", ctx),
         host_received_at=_optional_float(raw, "host_received_at", ctx),
@@ -804,7 +970,7 @@ def _parse_wire_batch(
     expected_time_source_role: ClockSourceRole,
     expected_time_unit: str,
 ) -> Batch:
-    """解析并校验单条 Bridge 交付批次，严格绑定会话、订阅、时钟来源与时间单位。"""
+    """解析并校验单条 Bridge 交付批次，严格绑定会话、订阅、时钟来源、时间单位与样本类型。"""
     if not isinstance(raw, Mapping):
         raise ContractValidationError("INVALID_PULL_RESPONSE", f"{ctx} 必须为对象")
     batch_session = _require_str(raw, "session_id", ctx)
@@ -891,7 +1057,7 @@ def parse_bridge_pull_response(
     channels: Mapping[str, Channel],
 ) -> BridgePullPage:
     """解析并校验单次 lab.pull 成功响应。"""
-    if envelope.get("ok") is not True:
+    if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
         raise ContractValidationError("INVALID_PULL_RESPONSE", "lab.pull 成功响应 ok 必须为 true")
     result = envelope.get("result")
     if not isinstance(result, Mapping):
@@ -971,12 +1137,13 @@ def parse_bridge_pull_response(
 
 
 class BridgeContinuationTracker:
-    """按契约校验单个订阅的游标链、时钟单位绑定、幂等重传去重与错误边界。"""
+    """按契约校验单个订阅的逐批游标链、时钟单位绑定、跨语言幂等重传去重与错误边界。"""
 
     def __init__(self, subscription: BridgeSubscription) -> None:
         self._subscription = subscription
         self._current_cursor = subscription.initial_cursor
         self._cursor_ranks: dict[str, int] = {subscription.initial_cursor: 0}
+        self._batch_cursors: dict[tuple[str, str, int], str] = {}
         self._highest_accepted_seq: int | None = None
         self._history_revision = subscription.history_revision
         self._seen_digests: dict[tuple[str, str, int], str] = {}
@@ -1000,7 +1167,7 @@ class BridgeContinuationTracker:
 
     @property
     def known_cursors(self) -> tuple[str, ...]:
-        """按签发顺序返回本订阅已记录的游标链。"""
+        """按签发顺序返回本订阅已记录的逐批游标链。"""
         return tuple(self._cursor_ranks.keys())
 
     @property
@@ -1046,7 +1213,7 @@ class BridgeContinuationTracker:
         outcome_kind: BridgeOutcomeKind = "invalid_response",
         page: BridgePullPage | None = None,
     ) -> BridgeContinuationOutcome:
-        """构造不改变当前状态与游标的原子拒绝结果。"""
+        """构造不改变当前状态、游标与边界的原子拒绝结果。"""
         return BridgeContinuationOutcome(
             ok=False,
             outcome_kind=outcome_kind,
@@ -1069,13 +1236,32 @@ class BridgeContinuationTracker:
         )
 
     def _apply_error(self, envelope: Mapping[str, object]) -> BridgeContinuationOutcome:
-        """处理 Bridge 失败响应并按失败类型更新续读状态与边界。"""
+        """处理 Bridge 失败响应：先校验错误体与订阅身份归属，异常时绝不污染状态与边界。"""
         context = {
             "session_id": self._subscription.session.session_id,
             "subscription_id": self._subscription.subscription_id,
             "cursor": self._current_cursor,
         }
         outcome = classify_bridge_error(envelope, method="lab.pull", context=context)
+        if outcome.outcome_kind == "invalid_response":
+            return outcome
+
+        err_obj = envelope.get("error")
+        details = err_obj.get("details") if isinstance(err_obj, Mapping) else None
+        if isinstance(details, Mapping):
+            err_sub = details.get("subscription_id")
+            if err_sub is not None and err_sub != self._subscription.subscription_id:
+                return self._reject(
+                    "SUBSCRIPTION_MISMATCH",
+                    f"错误响应归属订阅 {err_sub} 与当前订阅不匹配，已忽略且不改变状态。",
+                )
+            err_sess = details.get("session_id")
+            if err_sess is not None and err_sess != self._subscription.session.session_id:
+                return self._reject(
+                    "SESSION_IDENTITY_MISMATCH",
+                    f"错误响应归属会话 {err_sess} 与当前订阅会话不匹配，已忽略且不改变状态。",
+                )
+
         if outcome.boundary is not None:
             self._boundaries.append(outcome.boundary)
         if outcome.requires_user_reconfirm:
@@ -1164,78 +1350,180 @@ class BridgeContinuationTracker:
             )
         return None
 
-    def _validate_page_batches(
-        self, page: BridgePullPage
-    ) -> tuple[list[_StagedBatch], list[int], int | None] | BridgeContinuationOutcome:
-        """先原子校验整页批次的序号连续性、重传幂等、冲突与游标推进。"""
-        staged_digests = dict(self._seen_digests)
-        staged_highest = self._highest_accepted_seq
-        new_items: list[_StagedBatch] = []
-        retransmits: list[int] = []
+    def _stage_retransmit_batch(
+        self,
+        *,
+        batch: Batch,
+        key: tuple[str, str, int],
+        digest: str,
+        existing_digest: str,
+        page: BridgePullPage,
+        staged_ranks: Mapping[str, int],
+        staged_batch_cursors: Mapping[tuple[str, str, int], str],
+        req_rank: int,
+        prev_rank: int,
+    ) -> int | BridgeContinuationOutcome:
+        """校验单条重传批次的载荷摘要、原签发游标及页内游标单调性。"""
+        if existing_digest != digest:
+            return self._reject(
+                "BATCH_PAYLOAD_CONFLICT",
+                f"重复批次序号 batch_seq={batch.batch_seq} 载荷与既有记录冲突，已拒绝提交。",
+                outcome_kind="conflict",
+                page=page,
+            )
+        batch_cursor = batch.cursor or ""
+        if staged_batch_cursors.get(key) != batch_cursor:
+            return self._reject(
+                "INVALID_BATCH_CURSOR",
+                f"重传批次 batch_seq={batch.batch_seq} 的游标 {batch_cursor} 与原签发游标不一致。",
+                page=page,
+            )
+        rank = staged_ranks[batch_cursor]
+        if rank <= req_rank or rank < prev_rank:
+            return self._reject(
+                "INVALID_BATCH_CURSOR",
+                f"重传批次 batch_seq={batch.batch_seq} 的游标顺序倒退或早于请求游标。",
+                page=page,
+            )
+        return rank
 
-        for batch in page.batches:
-            sub_id = batch.subscription_id or self._subscription.subscription_id
-            key = (batch.session_id, sub_id, batch.batch_seq)
-            digest = batch_payload_signature(batch)
-            existing = staged_digests.get(key)
-            if existing is not None and existing != digest:
-                return self._reject(
-                    "BATCH_PAYLOAD_CONFLICT",
-                    f"重复批次序号 batch_seq={batch.batch_seq} 载荷与既有记录冲突，已拒绝提交。",
-                    outcome_kind="conflict",
-                    page=page,
-                )
-            if existing == digest:
-                retransmits.append(batch.batch_seq)
-                continue
-            if staged_highest is not None and batch.batch_seq <= staged_highest:
-                return self._reject(
-                    "BATCH_SEQ_REGRESSION",
-                    f"新批次序号 {batch.batch_seq} 倒退于已接收最大序号 {staged_highest}。",
-                    page=page,
-                )
-            if staged_highest is not None and batch.batch_seq > staged_highest + 1:
-                return self._reject(
-                    "BATCH_SEQ_GAP",
-                    f"新批次序号 {batch.batch_seq} 跳过预期序号 {staged_highest + 1}。",
-                    page=page,
-                )
-            staged_highest = batch.batch_seq
-            staged_digests[key] = digest
-            new_items.append((key, digest, batch))
-
-        cursor_error = self._validate_next_cursor(page, has_new=bool(new_items))
-        if cursor_error is not None:
-            return cursor_error
-        return (new_items, retransmits, staged_highest)
-
-    def _validate_next_cursor(
-        self, page: BridgePullPage, *, has_new: bool
+    def _stage_new_batch(
+        self,
+        *,
+        batch: Batch,
+        page: BridgePullPage,
+        staged_ranks: Mapping[str, int],
+        staged_highest: int | None,
+        reached_current: bool,
     ) -> BridgeContinuationOutcome | None:
-        """校验 next_cursor 与游标链的单调性：新批必须签发新游标，纯重传/空页不得发明未知游标。"""
-        if has_new and page.next_cursor in self._cursor_ranks:
+        """校验单条新批次的桥接状态、序号连续性与游标唯一性。"""
+        if not reached_current:
             return self._reject(
                 "INVALID_CURSOR_TRANSITION",
-                f"包含新批次的响应复用了旧游标 {page.next_cursor}，已拒绝游标停滞或倒退。",
+                f"旧游标 {page.requested_cursor} 未桥接当前游标 {self._current_cursor}。",
                 page=page,
             )
-        if not has_new and page.next_cursor not in self._cursor_ranks:
+        if staged_highest is not None and batch.batch_seq <= staged_highest:
             return self._reject(
-                "INVALID_CURSOR_TRANSITION",
-                f"无新批次的响应返回了未知游标 {page.next_cursor}。",
+                "BATCH_SEQ_REGRESSION",
+                f"新批次序号 {batch.batch_seq} 倒退于已接收最大序号 {staged_highest}。",
                 page=page,
             )
-        if not has_new and not page.batches and page.next_cursor != page.requested_cursor:
+        if staged_highest is not None and batch.batch_seq > staged_highest + 1:
             return self._reject(
-                "INVALID_CURSOR_TRANSITION",
-                "空批次响应不得漂移游标。",
+                "BATCH_SEQ_GAP",
+                f"新批次序号 {batch.batch_seq} 跳过预期序号 {staged_highest + 1}。",
+                page=page,
+            )
+        batch_cursor = batch.cursor or ""
+        if batch_cursor in staged_ranks:
+            return self._reject(
+                "INVALID_BATCH_CURSOR",
+                f"新批次 batch_seq={batch.batch_seq} 复用了历史游标 {batch_cursor}。",
                 page=page,
             )
         return None
 
+    def _stage_one_batch(
+        self,
+        batch: Batch,
+        page: BridgePullPage,
+        state: dict[str, Any],
+    ) -> BridgeContinuationOutcome | None:
+        """原子暂存单条批次（区分重传与新批），失败时返回拒绝结果。"""
+        sub_id = batch.subscription_id or self._subscription.subscription_id
+        batch_cursor = batch.cursor or ""
+        key = (batch.session_id, sub_id, batch.batch_seq)
+        digest = batch_payload_signature(batch, self._subscription.channels)
+        existing = state["digests"].get(key)
+        if existing is not None:
+            result = self._stage_retransmit_batch(
+                batch=batch,
+                key=key,
+                digest=digest,
+                existing_digest=existing,
+                page=page,
+                staged_ranks=state["ranks"],
+                staged_batch_cursors=state["batch_cursors"],
+                req_rank=state["req_rank"],
+                prev_rank=state["prev_rank"],
+            )
+            if isinstance(result, BridgeContinuationOutcome):
+                return result
+            state["prev_rank"] = result
+            state["reached_current"] = state["reached_current"] or (
+                batch_cursor == self._current_cursor
+            )
+            state["retransmits"].append(batch.batch_seq)
+            return None
+
+        new_err = self._stage_new_batch(
+            batch=batch,
+            page=page,
+            staged_ranks=state["ranks"],
+            staged_highest=state["highest"],
+            reached_current=state["reached_current"],
+        )
+        if new_err is not None:
+            return new_err
+        new_rank = len(state["ranks"])
+        state["ranks"][batch_cursor] = new_rank
+        state["batch_cursors"][key] = batch_cursor
+        state["highest"] = batch.batch_seq
+        state["digests"][key] = digest
+        state["prev_rank"] = new_rank
+        state["reached_current"] = True
+        state["new_items"].append((key, digest, batch))
+        return None
+
+    def _validate_page_batches(
+        self, page: BridgePullPage
+    ) -> _StagedCommit | BridgeContinuationOutcome:
+        """先原子校验整页批次的序号连续性、逐批游标链、重传幂等与页尾 next_cursor。"""
+        if not page.batches:
+            if page.next_cursor != page.requested_cursor:
+                return self._reject(
+                    "INVALID_CURSOR_TRANSITION", "空批次响应不得漂移游标。", page=page
+                )
+            empty_ranks = dict(self._cursor_ranks)
+            empty_cursors = dict(self._batch_cursors)
+            return ([], [], empty_ranks, empty_cursors, self._highest_accepted_seq)
+
+        if page.batches[-1].cursor != page.next_cursor:
+            return self._reject(
+                "INVALID_BATCH_CURSOR",
+                f"末批游标 {page.batches[-1].cursor} 与 next_cursor={page.next_cursor} 不一致。",
+                page=page,
+            )
+
+        req_rank = self._cursor_ranks[page.requested_cursor]
+        state: dict[str, Any] = {
+            "digests": dict(self._seen_digests),
+            "ranks": dict(self._cursor_ranks),
+            "batch_cursors": dict(self._batch_cursors),
+            "highest": self._highest_accepted_seq,
+            "req_rank": req_rank,
+            "prev_rank": req_rank,
+            "reached_current": page.requested_cursor == self._current_cursor,
+            "new_items": [],
+            "retransmits": [],
+        }
+        for batch in page.batches:
+            err = self._stage_one_batch(batch, page, state)
+            if err is not None:
+                return err
+
+        return (
+            state["new_items"],
+            state["retransmits"],
+            state["ranks"],
+            state["batch_cursors"],
+            state["highest"],
+        )
+
     def apply_pull_envelope(self, envelope: Mapping[str, object]) -> BridgeContinuationOutcome:
         """消费一次 lab.pull 响应（成功或失败），执行游标链、时钟绑定与幂等去重校验。"""
-        if envelope.get("ok") is not True:
+        if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
             return self._apply_error(envelope)
 
         if self._state != "active":
@@ -1287,17 +1575,18 @@ class BridgeContinuationTracker:
         if isinstance(validated, BridgeContinuationOutcome):
             return validated
 
-        new_items, retransmits, staged_highest = validated
+        new_items, retransmits, staged_ranks, staged_batch_cursors, staged_highest = validated
         for key, digest, batch in new_items:
             self._seen_digests[key] = digest
             self._accepted_batches.append(batch)
             self._accepted_batch_seqs.append(batch.batch_seq)
         self._retransmitted_batch_seqs.extend(retransmits)
+        self._cursor_ranks = staged_ranks
+        self._batch_cursors = staged_batch_cursors
         self._highest_accepted_seq = staged_highest
 
-        # 仅当本页包含新批次时向游标链追加新游标；纯重传严禁把 current_cursor 向后倒退。
+        # 仅当本页包含新批次时推进当前游标；纯重传严禁把 current_cursor 向后倒退。
         if new_items:
-            self._cursor_ranks[page.next_cursor] = len(self._cursor_ranks)
             self._current_cursor = page.next_cursor
 
         if page.poll_status == "session_ended":
@@ -1413,29 +1702,9 @@ def probe_bridge_realtime_capability(
     try:
         payload = response.json()
     except ValueError:
-        return BridgeRealtimeCapability(
-            realtime_supported=False,
-            interface_status="baseline_48c61bce",
-            outcome_kind="invalid_response",
-            bridge_protocol=None,
-            present_methods=(),
-            missing_realtime_methods=PROPOSED_REALTIME_METHODS,
-            legacy_snapshot_methods=(),
+        return _invalid_capability(
+            f"Bridge capabilities 返回非 JSON 响应（HTTP {response.status_code}）。",
             error_code="BRIDGE_RESPONSE_INVALID",
-            reason=f"Bridge capabilities 返回非 JSON 响应（HTTP {response.status_code}）。",
-        )
-
-    if not isinstance(payload, Mapping):
-        return BridgeRealtimeCapability(
-            realtime_supported=False,
-            interface_status="baseline_48c61bce",
-            outcome_kind="invalid_response",
-            bridge_protocol=None,
-            present_methods=(),
-            missing_realtime_methods=PROPOSED_REALTIME_METHODS,
-            legacy_snapshot_methods=(),
-            error_code="BRIDGE_RESPONSE_INVALID",
-            reason="Bridge capabilities 返回非对象 JSON。",
         )
     return evaluate_bridge_capabilities(payload)
 
@@ -1546,13 +1815,35 @@ def _build_replayed_tracker(
     return tracker
 
 
+def _assert_capability_case_expected(
+    case_id: str, cap: BridgeRealtimeCapability, exp: Mapping[str, object]
+) -> None:
+    """逐字段核对能力样例的预期值，与 Node 校验器保持完全一致。"""
+    if cap.realtime_supported != exp.get("realtime_supported"):
+        raise ValueError(f"能力样例 {case_id} 的 realtime_supported 与预期不一致")
+    if cap.outcome_kind != exp.get("outcome_kind"):
+        raise ValueError(f"能力样例 {case_id} 的 outcome_kind 与预期不一致")
+    if cap.can_masquerade_via_csv is not False or cap.offline_recording_allowed is not True:
+        raise ValueError(f"能力样例 {case_id} 违反旧版禁伪装或离线回放允许红线")
+    if "error_code" in exp and cap.error_code != exp["error_code"]:
+        raise ValueError(f"能力样例 {case_id} 的 error_code 与预期不一致")
+    if "missing_realtime_methods" in exp and list(cap.missing_realtime_methods) != exp[
+        "missing_realtime_methods"
+    ]:
+        raise ValueError(f"能力样例 {case_id} 的 missing_realtime_methods 与预期不一致")
+    if "legacy_snapshot_methods" in exp and list(cap.legacy_snapshot_methods) != exp[
+        "legacy_snapshot_methods"
+    ]:
+        raise ValueError(f"能力样例 {case_id} 的 legacy_snapshot_methods 与预期不一致")
+
+
 def _validate_error_case_entry(
     entry: Mapping[str, object],
     rt_sub: BridgeSubscription,
     steps_by_id: Mapping[str, Mapping[str, object]],
     all_step_ids: Sequence[str],
 ) -> None:
-    """校验单条共享错误或旧版能力样例的显式状态标记与分类一致性。"""
+    """逐字段校验共享错误或旧版能力样例，确保 Python 与 Node 断言完全一致。"""
     case_id = _require_str(entry, "case_id", "errors_and_legacy.case")
     _validate_interface_status(entry.get("interface_status"), f"error case {case_id}")
     req = entry.get("request")
@@ -1565,23 +1856,36 @@ def _validate_error_case_entry(
         raise ValueError(f"错误样例 {case_id} 缺少 request/response/expected 对象")
 
     if req.get("method") == "capabilities":
-        cap = evaluate_bridge_capabilities(resp)
-        if cap.realtime_supported != exp.get("realtime_supported"):
-            raise ValueError(f"能力样例 {case_id} 的 realtime_supported 与预期不一致")
-        if cap.outcome_kind != exp.get("outcome_kind"):
-            raise ValueError(f"能力样例 {case_id} 的 outcome_kind 与预期不一致")
-        if cap.can_masquerade_via_csv:
-            raise ValueError(f"能力样例 {case_id} 不得允许 CSV 伪装实时订阅")
+        _assert_capability_case_expected(case_id, evaluate_bridge_capabilities(resp), exp)
         return
 
     tracker = _build_replayed_tracker(rt_sub, steps_by_id, all_step_ids)
+    before_cursor = tracker.current_cursor
     outcome = tracker.apply_pull_envelope(resp)
-    if outcome.outcome_kind != exp.get("outcome_kind"):
-        raise ValueError(f"错误样例 {case_id} 分类与预期不一致：{outcome.outcome_kind}")
+    if outcome.ok != exp["ok"] or outcome.outcome_kind != exp["outcome_kind"]:
+        raise ValueError(f"错误样例 {case_id} 的 ok/outcome_kind 与预期不一致：{outcome}")
+    if outcome.error_code != exp.get("error_code"):
+        raise ValueError(f"错误样例 {case_id} 的 error_code 与预期不一致：{outcome.error_code}")
+    if outcome.missing_sample_count != exp.get("missing_sample_count"):
+        raise ValueError(f"错误样例 {case_id} 的 missing_sample_count 与预期不一致")
+    if outcome.retry_same_cursor_safe != exp["retry_same_cursor_safe"]:
+        raise ValueError(f"错误样例 {case_id} 的 retry_same_cursor_safe 与预期不一致")
+    if outcome.requires_resubscribe != exp["requires_resubscribe"]:
+        raise ValueError(f"错误样例 {case_id} 的 requires_resubscribe 与预期不一致")
+    if outcome.requires_user_reconfirm != exp["requires_user_reconfirm"]:
+        raise ValueError(f"错误样例 {case_id} 的 requires_user_reconfirm 与预期不一致")
+    if outcome.can_masquerade_via_csv is not False:
+        raise ValueError(f"错误样例 {case_id} 不得允许 CSV 伪装实时订阅")
+    if "offline_recording_allowed" in exp and (
+        outcome.offline_recording_allowed != exp["offline_recording_allowed"]
+    ):
+        raise ValueError(f"错误样例 {case_id} 的 offline_recording_allowed 与预期不一致")
     expected_boundary = exp.get("boundary_kind")
     actual_boundary = None if outcome.boundary is None else outcome.boundary.kind
     if expected_boundary is not None and actual_boundary != expected_boundary:
         raise ValueError(f"错误样例 {case_id} 的边界类型与预期不一致")
+    if exp.get("cursor_unchanged") and tracker.current_cursor != before_cursor:
+        raise ValueError(f"错误样例 {case_id} 不得改变游标")
 
 
 def _validate_negative_case_entry(
@@ -1619,6 +1923,8 @@ def _validate_negative_case_entry(
         raise ValueError(f"负例 {case_id} 的 retransmit_count 与预期不一致")
     if "state" in exp and tracker.state != exp["state"]:
         raise ValueError(f"负例 {case_id} 的 state 与预期不一致：{tracker.state}")
+    if "boundary_count" in exp and len(tracker.boundaries) != exp["boundary_count"]:
+        raise ValueError(f"负例 {case_id} 的 boundary_count 与预期不一致")
 
 
 def validate_bridge_contract_bundle(bundle: BridgeContractBundle) -> None:

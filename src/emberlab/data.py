@@ -16,6 +16,30 @@ SUPPORTED_RECORDING_SCHEMA_VERSION = 1
 
 SampleValue = int | float | bool
 
+FLOAT_VALUE_TYPES = frozenset({"float", "float32", "float64", "f32", "f64"})
+INTEGER_VALUE_TYPES = frozenset(
+    {
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+    }
+)
+BOOL_VALUE_TYPES = frozenset({"bool"})
+
 QualityFlag = Literal[
     "valid",
     "missing",
@@ -225,7 +249,40 @@ class Batch:
         object.__setattr__(self, "samples", tuple(self.samples))
 
 
-def batch_payload_signature(batch: Batch) -> str:
+def _canonical_digest_value(
+    value: SampleValue | None,
+    value_type: str | None,
+) -> tuple[str, str]:
+    """按通道 value_type 规范化样本值的摘要编码，消除跨语言 JSON 精确整值浮点等价差异。"""
+    if value is None:
+        return ("null", "null")
+    if isinstance(value, bool):
+        return ("bool", "true" if value else "false")
+    if value_type in FLOAT_VALUE_TYPES and isinstance(value, float):
+        numeric = 0.0 if value == 0.0 else value
+        return ("float", repr(numeric))
+    if value_type in FLOAT_VALUE_TYPES and isinstance(value, int):
+        if abs(value) <= 2**53:
+            numeric = float(value)
+            return ("float", repr(0.0 if numeric == 0.0 else numeric))
+        return ("int", str(value))
+    if value_type in INTEGER_VALUE_TYPES and isinstance(value, int):
+        return ("int", str(value))
+    if (
+        value_type in INTEGER_VALUE_TYPES
+        and isinstance(value, float)
+        and math.isfinite(value)
+        and abs(value) <= 2**53
+        and value.is_integer()
+    ):
+        return ("int", str(int(value)))
+    return (type(value).__name__, repr(value))
+
+
+def batch_payload_signature(
+    batch: Batch,
+    channels: Mapping[str, Channel] | None = None,
+) -> str:
     """生成用于幂等重传判定与冲突检查的紧凑 SHA-256 批次内容摘要。"""
     hasher = hashlib.sha256()
     header = json.dumps(
@@ -244,16 +301,24 @@ def batch_payload_signature(batch: Batch) -> str:
     )
     hasher.update(header.encode("utf-8"))
     for sample in batch.samples:
-        type_tag = type(sample.value).__name__
+        channel = None if channels is None else channels.get(sample.channel_id)
+        value_type = None if channel is None else channel.value_type
+        type_tag, norm_value = _canonical_digest_value(sample.value, value_type)
+        ts = 0.0 if sample.timestamp == 0.0 else sample.timestamp
+        probe_ts = (
+            None
+            if sample.probe_read_at is None
+            else repr(0.0 if sample.probe_read_at == 0.0 else sample.probe_read_at)
+        )
         row = json.dumps(
             [
                 sample.channel_id,
-                repr(sample.timestamp),
+                repr(ts),
                 type_tag,
-                repr(sample.value),
+                norm_value,
                 sample.valid,
                 sample.missing,
-                None if sample.probe_read_at is None else repr(sample.probe_read_at),
+                probe_ts,
             ],
             ensure_ascii=False,
             separators=(",", ":"),
@@ -553,7 +618,7 @@ def _parse_batches(
             time_unit=_optional_str(entry, "time_unit", ctx),
         )
         dedup_key = (batch.subscription_id, batch.batch_seq)
-        sig = batch_payload_signature(batch)
+        sig = batch_payload_signature(batch, channels)
         if dedup_key in seen_sigs and seen_sigs[dedup_key] != sig:
             raise ValueError(f"{ctx} 的重复批次序号 {batch.batch_seq} 与先前内容冲突")
         seen_sigs[dedup_key] = sig
