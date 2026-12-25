@@ -8,6 +8,18 @@ from emberlab.channels import (
     load_channel_map,
     parse_channel_map,
 )
+from emberlab.damping import (
+    CoordinateKind,
+    DampingConfig,
+    DampingEstimationResult,
+    DampingModel,
+    DampingUncertainty,
+    IntervalSensitivityEntry,
+    IntervalSensitivityReport,
+    IntervalSensitivityStatus,
+    PhysicalConstraints,
+    PhysicalDampingEstimate,
+)
 from emberlab.data import (
     Batch,
     Channel,
@@ -20,6 +32,7 @@ from emberlab.data import (
     SessionBoundary,
     Source,
     load_recording,
+    sample_mechanical_decay_recording_path,
     sample_recording_path,
 )
 from emberlab.doctor import (
@@ -76,6 +89,11 @@ __all__ = [
     "ChannelStatistics",
     "CheckResult",
     "ConfirmationStatus",
+    "CoordinateKind",
+    "DampingConfig",
+    "DampingEstimationResult",
+    "DampingModel",
+    "DampingUncertainty",
     "DataStream",
     "DeclarationSource",
     "DiagnosticReport",
@@ -88,9 +106,14 @@ __all__ = [
     "IOStatus",
     "IOValidationResult",
     "InitResult",
+    "IntervalSensitivityEntry",
+    "IntervalSensitivityReport",
+    "IntervalSensitivityStatus",
     "LoopMode",
     "MissingInterval",
     "ModelStatus",
+    "PhysicalConstraints",
+    "PhysicalDampingEstimate",
     "QualityFlag",
     "RecordedDataset",
     "RecordingSource",
@@ -110,5 +133,6 @@ __all__ = [
     "load_channel_map",
     "load_recording",
     "parse_channel_map",
+    "sample_mechanical_decay_recording_path",
     "sample_recording_path",
 ]

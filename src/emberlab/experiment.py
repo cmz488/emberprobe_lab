@@ -12,6 +12,12 @@ from types import MappingProxyType
 import numpy as np
 
 from emberlab.channels import ChannelMap
+from emberlab.damping import (
+    DEFAULT_MIN_CYCLES,
+    DampingEstimationResult,
+    PhysicalConstraints,
+    estimate_free_decay_damping,
+)
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary, Source
 from emberlab.identification import FirstOrderIdentificationResult, identify_first_order_model
 from emberlab.io_validation import (
@@ -410,6 +416,7 @@ class Run:
         self._io_validations: list[IOValidationResult] = []
         self._io_validations_by_id: dict[str, IOValidationResult] = {}
         self._first_order_identifications: list[FirstOrderIdentificationResult] = []
+        self._damping_estimations: list[DampingEstimationResult] = []
         self._created_at = _utc_now_iso()
 
     @property
@@ -461,6 +468,11 @@ class Run:
     def first_order_identifications(self) -> tuple[FirstOrderIdentificationResult, ...]:
         """返回本次运行产出的一阶系统辨识结果历史。"""
         return tuple(self._first_order_identifications)
+
+    @property
+    def damping_estimations(self) -> tuple[DampingEstimationResult, ...]:
+        """返回本次运行产出的自由衰减阻尼估计结果历史。"""
+        return tuple(self._damping_estimations)
 
     @property
     def created_at(self) -> str:
@@ -679,6 +691,36 @@ class Run:
             fit_initial_state=fit_initial_state,
         )
         self._first_order_identifications.append(result)
+        return result
+
+    def estimate_damping(
+        self,
+        io_validation: IOValidationResult,
+        *,
+        physical_constraints: PhysicalConstraints | None = None,
+        detrend_linear: bool = False,
+        sensitivity_intervals: Sequence[tuple[float, float]] | None = None,
+        min_cycles: float = DEFAULT_MIN_CYCLES,
+        max_input_variation: float | None = None,
+    ) -> DampingEstimationResult:
+        """基于本运行产出的 IOValidationResult 估计自由衰减阻尼比与频率并记录溯源历史。"""
+        owned = self._io_validations_by_id.get(io_validation.validation_id)
+        if owned is None or owned is not io_validation:
+            raise ValueError(
+                f"I/O 校验结果 {io_validation.validation_id} 不属于当前运行 {self._run_id}"
+            )
+
+        result = estimate_free_decay_damping(
+            run_id=self._run_id,
+            experiment_name=self._experiment.name,
+            io_validation=io_validation,
+            physical_constraints=physical_constraints,
+            detrend_linear=detrend_linear,
+            sensitivity_intervals=sensitivity_intervals,
+            min_cycles=min_cycles,
+            max_input_variation=max_input_variation,
+        )
+        self._damping_estimations.append(result)
         return result
 
 
