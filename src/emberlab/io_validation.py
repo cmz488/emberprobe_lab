@@ -488,7 +488,7 @@ class _ChannelPoints:
 
 
 def _build_segment_context(window: Window) -> _SegmentContext:
-    """按 batch_seq 升序划分连续段，确保乱序到达的断点批次仍正确隔离前后批次。"""
+    """按 batch_seq 升序与已知断点序号划分连续段，支持指向缺失批次的显式会话断点。"""
     discont_boundaries = [b for b in window.boundaries if b.kind == "discontinuous"]
     has_discontinuity = bool(discont_boundaries)
     discont_seqs = {b.batch_seq for b in discont_boundaries if b.batch_seq is not None}
@@ -498,23 +498,30 @@ def _build_segment_context(window: Window) -> _SegmentContext:
         prev > nxt for prev, nxt in zip(raw_timeline, raw_timeline[1:], strict=False)
     )
     ordered_seqs = sorted(set(raw_timeline) | set(window.batch_seqs))
+    min_seq = ordered_seqs[0] if ordered_seqs else None
+    max_seq = ordered_seqs[-1] if ordered_seqs else None
 
-    seq_to_seg: dict[int, int] = {}
-    seg_id = 0
-    for seq in ordered_seqs:
-        seg_id += int(seq in discont_seqs)
-        seq_to_seg[seq] = seg_id
+    located_discont_seqs = sorted(
+        seq
+        for seq in discont_seqs
+        if min_seq is not None and max_seq is not None and min_seq <= seq <= max_seq
+    )
+    seq_to_seg = {
+        seq: bisect.bisect_right(located_discont_seqs, seq) for seq in ordered_seqs
+    }
+    located_discont_set = set(located_discont_seqs)
 
-    # 已通过 seq_to_seg 隔离的批次断点不进入全局时间屏障，避免时钟重置时阻塞其他段。
+    # 已通过逻辑序号范围定位的断点不进入全局时间屏障，避免时钟重置时阻塞其他段。
     session_discont_ts = tuple(
         sorted(
             b.timestamp
             for b in discont_boundaries
-            if b.timestamp is not None and (b.batch_seq is None or b.batch_seq not in seq_to_seg)
+            if b.timestamp is not None
+            and (b.batch_seq is None or b.batch_seq not in located_discont_set)
         )
     )
     unlocated = any(
-        b.timestamp is None and (b.batch_seq is None or b.batch_seq not in seq_to_seg)
+        b.timestamp is None and (b.batch_seq is None or b.batch_seq not in located_discont_set)
         for b in discont_boundaries
     )
     seg_values = tuple(seq_to_seg.values())
@@ -787,8 +794,20 @@ def _pick_linear(
     if left_phys is None or right_phys is None:
         return (None, left_err or right_err)
 
-    ratio = (anchor_pt.timestamp - left_ts) / (right_ts - left_ts)
-    interp_phys = left_phys + ratio * (right_phys - left_phys)
+    span = right_ts - left_ts
+    if not math.isfinite(span) or span <= 0.0:
+        return (None, "scaling_overflow")
+    ratio = (anchor_pt.timestamp - left_ts) / span
+    if not math.isfinite(ratio):
+        return (None, "scaling_overflow")
+    # 使用凸组合避免异号大数直接相减导致中间差值溢出。
+    interp_phys = (
+        left_phys
+        if left_phys == right_phys
+        else (1.0 - ratio) * left_phys + ratio * right_phys
+    )
+    if not math.isfinite(interp_phys):
+        return (None, "scaling_overflow")
     used = tuple(pt.point_idx for pt in (*left_group, *right_group))
     return (
         _AlignedPick(

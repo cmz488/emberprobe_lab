@@ -3335,3 +3335,199 @@ def test_validate_io_out_of_order_empty_discontinuity_permutations_and_out_of_ra
             assert res_c.plant_io_ready is True
             assert res_c.actual_input is not None
             assert res_c.actual_input.physical_values.tolist() == pytest.approx(exp_clean)
+
+
+def test_validate_io_retains_explicit_session_boundary_for_absent_batch_in_logical_seq_span(
+    tmp_path: Path,
+) -> None:
+    """显式会话断点指向缺失批次时，限定窗口须按逻辑序号范围保留断点且不伪造收到批次。"""
+    ch_u = emberlab.Channel(
+        channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    ba = emberlab.Batch(
+        batch_seq=1,
+        session_id="sess-absent-b",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+            emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+            emberlab.Sample(channel_id="y", timestamp=1.0, value=1.0),
+        ),
+    )
+    bc = emberlab.Batch(
+        batch_seq=3,
+        session_id="sess-absent-b",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=2.0, value=30.0),
+            emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+        ),
+    )
+
+    # 正例：batch 2 缺失，但会话边界声明 batch_seq=2 断点 -> 所有窗口与到达顺序均须隔离
+    sess_absent = emberlab.Session(
+        session_id="sess-absent-b",
+        source_id="recording://absent-b",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        boundaries=(
+            emberlab.SessionBoundary(kind="discontinuous", batch_seq=2, reason="reset"),
+        ),
+    )
+    for order in ((ba, bc), (bc, ba)):
+        ds = emberlab.RecordedDataset(
+            dataset_id="absent-b",
+            source_ref="memory://absent-b",
+            session=sess_absent,
+            channels={"u": ch_u, "y": ch_y},
+            batches=order,
+        )
+        run = emberlab.create_run(emberlab.RecordingSource(ds), name="absent-b")
+        expected_seqs = tuple(b.batch_seq for b in order)
+        for win_kw in ({}, {"start_time": 0.0, "end_time": 2.0}, {"last_n": 3}):
+            win = run.freeze_window(**win_kw)
+            res = run.validate_io(
+                win,
+                input_channel="u",
+                output_channel="y",
+                channel_map=cmap,
+                alignment="linear",
+                max_gap=3.0,
+                loop_mode="open_loop",
+            )
+            assert win.batch_seqs == expected_seqs
+            assert win.spanned_batch_seqs == expected_seqs
+            assert [b.batch_seq for b in win.boundaries] == [2]
+            assert res.status == "degraded"
+            assert res.plant_io_ready is False
+            assert res.actual_input is not None
+            assert res.actual_input.physical_values.tolist() == pytest.approx([10.0, 30.0])
+
+    # 对照：范围外会话断点 batch_seq=4 在限定窗口不误降级，在无界窗口仍保留降级
+    sess_outside = emberlab.Session(
+        session_id="sess-absent-b",
+        source_id="recording://outside-b",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+        boundaries=(
+            emberlab.SessionBoundary(kind="discontinuous", batch_seq=4, reason="after_window"),
+        ),
+    )
+    ds_out = emberlab.RecordedDataset(
+        dataset_id="outside-b",
+        source_ref="memory://outside-b",
+        session=sess_outside,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(ba, bc),
+    )
+    run_out = emberlab.create_run(emberlab.RecordingSource(ds_out), name="outside-b")
+    for win_kw in ({"start_time": 0.0, "end_time": 2.0}, {"last_n": 3}):
+        win_o = run_out.freeze_window(**win_kw)
+        res_o = run_out.validate_io(
+            win_o,
+            input_channel="u",
+            output_channel="y",
+            channel_map=cmap,
+            alignment="linear",
+            max_gap=3.0,
+            loop_mode="open_loop",
+        )
+        assert win_o.boundaries == ()
+        assert res_o.status == "ready"
+        assert res_o.plant_io_ready is True
+        assert res_o.actual_input is not None
+        assert res_o.actual_input.physical_values.tolist() == pytest.approx([10.0, 20.0, 30.0])
+
+    res_unbounded = run_out.validate_io(
+        run_out.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        max_gap=3.0,
+        loop_mode="open_loop",
+    )
+    assert res_unbounded.status == "degraded"
+    assert res_unbounded.plant_io_ready is False
+
+
+@pytest.mark.parametrize(
+    ("left_val", "right_val", "expected_mid"),
+    [
+        (1e308, -1e308, 0.0),
+        (-1e308, 1e308, 0.0),
+        (1e308, 1e308, 1e308),
+    ],
+)
+def test_validate_io_linear_interpolation_avoids_opposite_sign_overflow(
+    tmp_path: Path,
+    left_val: float,
+    right_val: float,
+    expected_mid: float,
+) -> None:
+    """有限异号与同号大数端点的线性插值不得在中间差值溢出为 inf，序列化结果应为有限值。"""
+    session = emberlab.Session(
+        session_id="sess-lin-huge",
+        source_id="recording://lin-huge",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ds = emberlab.RecordedDataset(
+        dataset_id="lin-huge",
+        source_ref="memory://lin-huge",
+        session=session,
+        channels={
+            "u": emberlab.Channel(
+                channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+            ),
+            "y": emberlab.Channel(
+                channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+            ),
+        },
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-lin-huge",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=left_val),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=2.0, value=right_val),
+                    emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+                ),
+            ),
+        ),
+    )
+    run = emberlab.create_run(emberlab.RecordingSource(ds), name="lin-huge")
+    res = run.validate_io(
+        run.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=_confirmed_io_map(tmp_path),
+        alignment="linear",
+        max_gap=3.0,
+        loop_mode="open_loop",
+    )
+    assert res.status == "ready"
+    assert res.plant_io_ready is True
+    assert res.quality_flags == ("valid",)
+    assert res.physical_valid_fraction == pytest.approx(1.0)
+    assert res.actual_input is not None
+    assert res.actual_input.valid_mask.tolist() == [True, True, True]
+    assert res.actual_input.physical_values.tolist() == pytest.approx(
+        [left_val, expected_mid, right_val]
+    )
+    serialized_vals = res.to_dict()["actual_input"]["physical_values"]
+    assert serialized_vals == [left_val, expected_mid, right_val]

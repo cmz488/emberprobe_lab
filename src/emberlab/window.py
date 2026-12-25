@@ -394,12 +394,18 @@ def _session_boundary_matches(
     unbounded: bool,
     low: float | None,
     high: float | None,
-    spanned_batch_seqs: set[int],
+    min_seq: int | None,
+    max_seq: int | None,
 ) -> bool:
-    """判断会话级边界是否应纳入当前冻结窗口（支持设备时间戳或批次序号关联）。"""
+    """判断会话级边界是否应纳入当前冻结窗口（支持设备时间戳或逻辑序号闭区间关联）。"""
     if unbounded:
         return True
-    if item.batch_seq is not None and item.batch_seq in spanned_batch_seqs:
+    if (
+        item.batch_seq is not None
+        and min_seq is not None
+        and max_seq is not None
+        and min_seq <= item.batch_seq <= max_seq
+    ):
         return True
     if item.timestamp is not None:
         return _timestamp_in_span(item.timestamp, low, high)
@@ -425,11 +431,6 @@ def _collect_window_boundaries(
     }
     min_seq = min(included_seqs) if included_seqs else None
     max_seq = max(included_seqs) if included_seqs else None
-    spanned_batch_seqs = {
-        meta.batch_seq
-        for meta in batches_meta
-        if min_seq is not None and max_seq is not None and min_seq <= meta.batch_seq <= max_seq
-    }
 
     boundaries: list[SessionBoundary] = [
         item
@@ -439,7 +440,8 @@ def _collect_window_boundaries(
             unbounded=unbounded,
             low=low,
             high=high,
-            spanned_batch_seqs=spanned_batch_seqs,
+            min_seq=min_seq,
+            max_seq=max_seq,
         )
     ]
 
