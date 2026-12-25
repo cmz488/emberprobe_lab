@@ -45,6 +45,7 @@ MIN_DUPLICATE_CONTIGUOUS_RUN = 4
 MIN_DUPLICATE_DYNAMIC_STEPS = 2
 MAX_ANCHORS_PER_KEY = 32
 MAX_DT_ULP_FRACTION = 0.01
+DT_LOG2_BINS_PER_OCTAVE = 32.0
 HALF_FLOAT64_MAX = 0.5 * sys.float_info.max
 VALID_INITIAL_OUTPUT_MODES = frozenset({"first_sample", "model_steady_state", "explicit"})
 FAILED_CHECK_BLOCK_REASON: dict[str, str] = {
@@ -68,6 +69,8 @@ OverlapScope = Literal[
 ]
 CheckOperator = Literal["<=", ">="]
 DynamicThresholdSource = Literal["explicit_min_dynamic_std", "default_max_rmse"]
+DuplicateCheckStatus = Literal["none", "duplicate", "inconclusive"]
+AnchorKey = tuple[str, str, str, str, int]
 IdentifiableResult = FirstOrderIdentificationResult | DampingEstimationResult
 
 
@@ -753,19 +756,37 @@ def _is_dynamic_step(y0: float, y1: float, variation_scale: float) -> bool:
     return half_dy > step_floor
 
 
+def _safe_dt_at(ts: np.ndarray, idx: int) -> float:
+    """安全计算相邻时间戳步长 ts[idx+1] - ts[idx]，屏蔽极端值相减溢出告警。"""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        return float(ts[idx + 1] - ts[idx])
+
+
 def _dynamic_anchor_key(
     y0: float,
     y1: float,
+    u0: float | None,
+    u1: float | None,
+    dt: float,
     variation_scale: float,
-) -> tuple[str, str] | None:
-    """为动态变化相邻样本构造抗高直流偏置、独立于时间原点的哈希键；平缓平台返回 None。"""
+) -> AnchorKey | None:
+    """结合输出变化、可选输入对与对数步长分桶构造动态锚点键；平缓平台或非法值返回 None。"""
     if not _is_dynamic_step(y0, y1, variation_scale):
+        return None
+    if not math.isfinite(dt) or dt <= 0.0:
         return None
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         dy = y1 - y0
     if not math.isfinite(dy):
         return None
-    return (f"{y0:.10e}", f"{dy:.4e}")
+    if u0 is not None and u1 is not None:
+        if not (math.isfinite(u0) and math.isfinite(u1)):
+            return None
+        u0_str, u1_str = f"{u0:.6e}", f"{u1:.6e}"
+    else:
+        u0_str, u1_str = "", ""
+    dt_bin = math.floor(math.log2(dt) * DT_LOG2_BINS_PER_OCTAVE)
+    return (f"{y0:.10e}", f"{dy:.4e}", u0_str, u1_str, dt_bin)
 
 
 def _dts_match(ts_a0: float, ts_a1: float, ts_b0: float, ts_b1: float) -> bool:
@@ -896,20 +917,32 @@ def _block_is_dynamic_duplicate(
 
 
 def _build_dynamic_anchor_index(
+    fit_ts: np.ndarray,
     fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
     *,
     variation_scale: float,
-) -> dict[tuple[str, str], list[int]]:
-    """仅为存在动态变化的相邻拟合点建索引，长平缓平台索引为空，每桶上限防退化。"""
-    index: dict[tuple[str, str], list[int]] = {}
+) -> tuple[dict[AnchorKey, list[int]], set[AnchorKey]]:
+    """为动态变化拟合点建键并记录超限截断桶，长平缓平台索引为空。"""
+    index: dict[AnchorKey, list[int]] = {}
+    truncated: set[AnchorKey] = set()
     for idx in range(int(fit_y.size) - 1):
-        key = _dynamic_anchor_key(float(fit_y[idx]), float(fit_y[idx + 1]), variation_scale)
+        key = _dynamic_anchor_key(
+            float(fit_y[idx]),
+            float(fit_y[idx + 1]),
+            float(fit_u[idx]) if fit_u is not None else None,
+            float(fit_u[idx + 1]) if fit_u is not None else None,
+            _safe_dt_at(fit_ts, idx),
+            variation_scale,
+        )
         if key is None:
             continue
         bucket = index.setdefault(key, [])
         if len(bucket) < MAX_ANCHORS_PER_KEY:
             bucket.append(idx)
-    return index
+        else:
+            truncated.add(key)
+    return (index, truncated)
 
 
 def _scan_anchor_candidates(
@@ -923,7 +956,6 @@ def _scan_anchor_candidates(
     val_idx: int,
     checked_diagonals: dict[int, int],
     *,
-    y_scale: float,
     u_scale: float,
     variation_scale: float,
 ) -> tuple[float, float] | None:
@@ -941,7 +973,7 @@ def _scan_anchor_candidates(
             val_u,
             fit_idx,
             val_idx,
-            y_scale=y_scale,
+            y_scale=variation_scale,
             u_scale=u_scale,
         )
         if span is None:
@@ -953,35 +985,28 @@ def _scan_anchor_candidates(
     return None
 
 
-def _detect_shifted_dynamic_duplicates(
+def _probe_val_anchor(
     fit_ts: np.ndarray,
     fit_y: np.ndarray,
     fit_u: np.ndarray | None,
     val_ts: np.ndarray,
     val_y: np.ndarray,
     val_u: np.ndarray | None,
-) -> tuple[float, float] | None:
-    """线性时间检测同时间戳或任意时间原点平移后的连续动态重复片段（抗高直流偏置，长平台 O(N)）。"""
-    if fit_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN or val_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN:
-        return None
-    fit_finite = fit_y[np.isfinite(fit_y)]
-    val_finite = val_y[np.isfinite(val_y)]
-    variation_scale = max(_safe_half_span(fit_finite), _safe_half_span(val_finite))
-    if not math.isfinite(variation_scale) or variation_scale <= 0.0:
-        return None
-    u_scale = _finite_abs_max((fit_u, val_u))
-    anchor_index = _build_dynamic_anchor_index(fit_y, variation_scale=variation_scale)
-    if not anchor_index:
-        return None
-
-    checked_diagonals: dict[int, int] = {}
-    for val_idx in range(int(val_y.size) - 1):
-        key = _dynamic_anchor_key(
-            float(val_y[val_idx]), float(val_y[val_idx + 1]), variation_scale
-        )
-        if key is None:
-            continue
-        candidates = anchor_index.get(key)
+    anchor_index: dict[AnchorKey, list[int]],
+    truncated_keys: set[AnchorKey],
+    val_idx: int,
+    base_key: AnchorKey,
+    checked_diagonals: dict[int, int],
+    *,
+    u_scale: float,
+    variation_scale: float,
+) -> tuple[tuple[float, float] | None, bool]:
+    """查询目标对数步长分桶及相邻 ±1 分桶，返回 (命中区间, 是否触及截断桶)。"""
+    y0_str, dy_str, u0_str, u1_str, dt_bin = base_key
+    hit_truncated = False
+    for bin_offset in (0, -1, 1):
+        probe_key: AnchorKey = (y0_str, dy_str, u0_str, u1_str, dt_bin + bin_offset)
+        candidates = anchor_index.get(probe_key)
         if not candidates:
             continue
         hit = _scan_anchor_candidates(
@@ -994,13 +1019,88 @@ def _detect_shifted_dynamic_duplicates(
             candidates,
             val_idx,
             checked_diagonals,
-            y_scale=variation_scale,
             u_scale=u_scale,
             variation_scale=variation_scale,
         )
         if hit is not None:
-            return hit
-    return None
+            return (hit, False)
+        if probe_key in truncated_keys:
+            hit_truncated = True
+    return (None, hit_truncated)
+
+
+def _scan_shifted_duplicates_with_status(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+) -> tuple[DuplicateCheckStatus, tuple[float, float] | None]:
+    """线性时间检测连续动态复制，触及截断桶且无法排除泄漏时保守返回 inconclusive。"""
+    if fit_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN or val_ts.size < MIN_DUPLICATE_CONTIGUOUS_RUN:
+        return ("none", None)
+    fit_finite = fit_y[np.isfinite(fit_y)]
+    val_finite = val_y[np.isfinite(val_y)]
+    variation_scale = max(_safe_half_span(fit_finite), _safe_half_span(val_finite))
+    if not math.isfinite(variation_scale) or variation_scale <= 0.0:
+        return ("none", None)
+    u_scale = _finite_abs_max((fit_u, val_u))
+    anchor_index, truncated_keys = _build_dynamic_anchor_index(
+        fit_ts, fit_y, fit_u, variation_scale=variation_scale
+    )
+    if not anchor_index:
+        return ("none", None)
+
+    checked_diagonals: dict[int, int] = {}
+    hit_truncated = False
+    for val_idx in range(int(val_y.size) - 1):
+        base_key = _dynamic_anchor_key(
+            float(val_y[val_idx]),
+            float(val_y[val_idx + 1]),
+            float(val_u[val_idx]) if val_u is not None else None,
+            float(val_u[val_idx + 1]) if val_u is not None else None,
+            _safe_dt_at(val_ts, val_idx),
+            variation_scale,
+        )
+        if base_key is None:
+            continue
+        hit, truncated_seen = _probe_val_anchor(
+            fit_ts,
+            fit_y,
+            fit_u,
+            val_ts,
+            val_y,
+            val_u,
+            anchor_index,
+            truncated_keys,
+            val_idx,
+            base_key,
+            checked_diagonals,
+            u_scale=u_scale,
+            variation_scale=variation_scale,
+        )
+        if hit is not None:
+            return ("duplicate", hit)
+        hit_truncated = hit_truncated or truncated_seen
+    if hit_truncated:
+        return ("inconclusive", None)
+    return ("none", None)
+
+
+def _detect_shifted_dynamic_duplicates(
+    fit_ts: np.ndarray,
+    fit_y: np.ndarray,
+    fit_u: np.ndarray | None,
+    val_ts: np.ndarray,
+    val_y: np.ndarray,
+    val_u: np.ndarray | None,
+) -> tuple[float, float] | None:
+    """线性时间检测同时间戳或任意时间原点平移后的连续动态重复片段（长平台 O(N)）。"""
+    status, interval = _scan_shifted_duplicates_with_status(
+        fit_ts, fit_y, fit_u, val_ts, val_y, val_u
+    )
+    return interval if status == "duplicate" else None
 
 
 def _is_exact_full_replay(
@@ -1042,10 +1142,10 @@ def _is_exact_full_replay(
 def _detect_duplicate_recording_samples(
     meta: _IdentificationMeta,
     validation_io: IOValidationResult,
-) -> tuple[float, float] | None:
-    """优先检出全量精确重放，再以单位与时间原点无关的连续动态内容指纹检出片段复制。"""
+) -> tuple[DuplicateCheckStatus, tuple[float, float] | None]:
+    """优先检出全量精确重放，再以含输入与步长分桶的动态指纹检出复制或保守判定未决。"""
     if meta.timestamps.size == 0 or validation_io.timestamps.size == 0:
-        return None
+        return ("none", None)
     fit_y = meta.output_snapshot.physical_values
     val_y = validation_io.output.physical_values
     fit_u = meta.input_snapshot.physical_values if meta.input_snapshot is not None else None
@@ -1062,8 +1162,8 @@ def _detect_duplicate_recording_samples(
         meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
     )
     if full_replay is not None:
-        return full_replay
-    return _detect_shifted_dynamic_duplicates(
+        return ("duplicate", full_replay)
+    return _scan_shifted_duplicates_with_status(
         meta.timestamps, fit_y, fit_u, validation_io.timestamps, val_y, val_u
     )
 
@@ -1266,8 +1366,8 @@ def _check_overlap_and_leakage(
             )
         )
     if not overlap_detected:
-        dup_interval = _detect_duplicate_recording_samples(meta, validation_io)
-        if dup_interval is not None:
+        dup_status, dup_interval = _detect_duplicate_recording_samples(meta, validation_io)
+        if dup_status == "duplicate" and dup_interval is not None:
             same_stream = True
             overlap_detected = True
             leakage_detected = True
@@ -1280,6 +1380,15 @@ def _check_overlap_and_leakage(
                 "无论同源或换名/平移时间轴均禁止使用重复原始记录自证验证。"
             )
             remediations.append("使用真正独立采集或严格不重叠的实测留出记录重新验证。")
+        elif dup_status == "inconclusive":
+            leakage_detected = True
+            overlap_scope = "duplicate_samples"
+            _append_unique(reasons, "duplicate_check_inconclusive")
+            diagnostics.append(
+                "拟合与留出样本命中高度重复的同输入同步长动态锚点桶且候选超出检索上限，"
+                "无法排除复制或重放泄漏，保守拒绝验证。"
+            )
+            remediations.append("选取激励模式或工况明显独立于拟合段的真实留出实测记录再验证。")
 
     if overlap_detected or leakage_detected:
         summary = "检测到拟合与留出区间重叠、重复样本重放或预处理信息泄漏，已拒绝验证。"

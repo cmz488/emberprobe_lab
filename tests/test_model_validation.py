@@ -2820,3 +2820,190 @@ def test_r13_high_dc_offset_partial_slices_rejected_and_min_dynamic_std_controls
             0.5 if dyn_floor is None else dyn_floor
         )
         assert res_dyn.to_dict()["dynamic_evidence"]["passed"] is expected_ready
+
+
+def test_r14_periodic_bucket_overflow_replay_rejected_and_independent_periodic_allowed() -> None:
+    """R14（五轮 P1）：高重复周期输出后段切片重放（31/32/40）须拦截，真独立周期记录须放行。"""
+    for repeats in (31, 32, 40):
+        k = 2 * repeats
+        ts = [min(i, k) * math.log(2.0) + max(0, i - k) * math.log(1.5) for i in range(k + 21)]
+        u = [([12.0, 9.0] if i < k else [13.0, 8.0])[i % 2] for i in range(len(ts))]
+        y = [25.0 + (i % 2) for i in range(len(ts))]
+
+        fit_src, fit_cmap = _make_thermal_source(
+            ts,
+            u,
+            y,
+            session_id=f"sess-r14-fit-{repeats}",
+            dataset_id=f"dataset-r14-fit-{repeats}",
+            output_scale=1.0,
+            output_offset=0.0,
+            output_unit="Pa",
+            dt=None,
+        )
+        fit_run = emberlab.create_run(fit_src, name=f"r14-fit-{repeats}")
+        fit_io = fit_run.validate_io(
+            fit_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=fit_cmap,
+            loop_mode="open_loop",
+        )
+        identified = fit_run.identify_first_order(
+            fit_io, baseline_input=10.0, baseline_output=25.0
+        )
+        assert identified.identifiable is True
+
+        copy_src, copy_cmap = _make_thermal_source(
+            ts[k:],
+            u[k:],
+            y[k:],
+            session_id=f"sess-r14-copy-{repeats}",
+            dataset_id=f"dataset-r14-copy-{repeats}",
+            output_scale=1.0,
+            output_offset=0.0,
+            output_unit="Pa",
+            dt=None,
+        )
+        copy_run = emberlab.create_run(copy_src, name=f"r14-copy-{repeats}")
+        copy_io = copy_run.validate_io(
+            copy_run.freeze_window(),
+            input_channel="pwm_raw",
+            output_channel="temp_adc",
+            channel_map=copy_cmap,
+            loop_mode="open_loop",
+        )
+        th = emberlab.ValidationThresholds(
+            max_rmse=0.01,
+            max_abs_bias=0.01,
+            unit="Pa",
+            source=f"preregistered://r14/{repeats}",
+        )
+        res = copy_run.validate_model(identified, copy_io, thresholds=th)
+        assert res.status == "unvalidated", f"repeats={repeats} 应被拒绝"
+        assert res.ready_for_tuning is False
+        assert "duplicate_sample_data" in res.rejection_reasons
+
+    # 2) 对照：拟合端仅含 40 周期 ln(2) + (12/9)，独立留出端为 ln(1.5) + (13/8) -> 不重叠且应通过
+    k_only = 80
+    ts_train = [i * math.log(2.0) for i in range(k_only)]
+    u_train = [[12.0, 9.0][i % 2] for i in range(k_only)]
+    y_train = [25.0 + (i % 2) for i in range(k_only)]
+    t_src, t_cmap = _make_thermal_source(
+        ts_train,
+        u_train,
+        y_train,
+        session_id="sess-r14-indep-fit",
+        dataset_id="dataset-r14-indep-fit",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    t_run = emberlab.create_run(t_src, name="r14-indep-fit")
+    t_io = t_run.validate_io(
+        t_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=t_cmap,
+        loop_mode="open_loop",
+    )
+    t_model = t_run.identify_first_order(t_io, baseline_input=10.0, baseline_output=25.0)
+
+    ts_ind = [i * math.log(1.5) for i in range(21)]
+    u_ind = [[13.0, 8.0][i % 2] for i in range(21)]
+    y_ind = [25.0 + (i % 2) for i in range(21)]
+    i_src, i_cmap = _make_thermal_source(
+        ts_ind,
+        u_ind,
+        y_ind,
+        session_id="sess-r14-indep-val",
+        dataset_id="dataset-r14-indep-val",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    i_run = emberlab.create_run(i_src, name="r14-indep-val")
+    i_io = i_run.validate_io(
+        i_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=i_cmap,
+        loop_mode="open_loop",
+    )
+    res_ind = i_run.validate_model(
+        t_model,
+        i_io,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=0.01, max_abs_bias=0.01, unit="Pa", source="preregistered://r14-indep"
+        ),
+    )
+    assert res_ind.status == "validated"
+    assert res_ind.ready_for_tuning is True
+    assert res_ind.overlap.overlap_detected is False
+
+    # 3) 对照：同输入同步长同输出键超 32 个诱饵后接尾段真复制 -> 不得静默放行，拒为 unvalidated
+    dt_step = math.log(2.0)
+    u_adv: list[float] = []
+    # 36 个 3 步周期 [12, 9, 10]（首步均为 25->26, u=12->9，第 3 步各不同），末尾接 6 步真复制段
+    for idx in range(36):
+        u_adv.extend([12.0, 9.0, 10.0 + 0.05 * (idx % 5)])
+    tail_start = len(u_adv)
+    u_adv.extend([12.0, 9.0, 12.0, 9.0, 14.0, 8.0, 14.0])
+    ts_adv = [i * dt_step for i in range(len(u_adv))]
+    y_adv = _analytical_first_order_piecewise(
+        ts_adv, u_adv, y_init=25.0, u_base=10.0, y_base=25.0, gain=1.0, tau=1.0
+    )
+    adv_src, adv_cmap = _make_thermal_source(
+        ts_adv,
+        u_adv,
+        y_adv,
+        session_id="sess-r14-adv-fit",
+        dataset_id="dataset-r14-adv-fit",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    adv_run = emberlab.create_run(adv_src, name="r14-adv-fit")
+    adv_io = adv_run.validate_io(
+        adv_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=adv_cmap,
+        loop_mode="open_loop",
+    )
+    adv_model = adv_run.identify_first_order(adv_io, baseline_input=10.0, baseline_output=25.0)
+    adv_copy_src, adv_copy_cmap = _make_thermal_source(
+        ts_adv[tail_start:],
+        u_adv[tail_start:],
+        y_adv[tail_start:],
+        session_id="sess-r14-adv-copy",
+        dataset_id="dataset-r14-adv-copy",
+        output_scale=1.0,
+        output_offset=0.0,
+        output_unit="Pa",
+        dt=None,
+    )
+    adv_copy_run = emberlab.create_run(adv_copy_src, name="r14-adv-copy")
+    adv_copy_io = adv_copy_run.validate_io(
+        adv_copy_run.freeze_window(),
+        input_channel="pwm_raw",
+        output_channel="temp_adc",
+        channel_map=adv_copy_cmap,
+        loop_mode="open_loop",
+    )
+    res_adv = adv_copy_run.validate_model(
+        adv_model,
+        adv_copy_io,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=0.05, max_abs_bias=0.05, unit="Pa", source="preregistered://r14-adv"
+        ),
+    )
+    assert res_adv.status == "unvalidated"
+    assert res_adv.ready_for_tuning is False
+    assert any(
+        r in res_adv.rejection_reasons
+        for r in ("duplicate_sample_data", "duplicate_check_inconclusive")
+    )
