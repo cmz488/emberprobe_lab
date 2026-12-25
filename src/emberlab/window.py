@@ -420,14 +420,15 @@ def _collect_window_boundaries(
     unbounded = low is None and high is None and last_n is None
 
     included_set = set(included_batch_indices)
-    min_idx = min(included_set) if included_set else None
-    max_idx = max(included_set) if included_set else None
+    included_seqs = {
+        meta.batch_seq for meta in batches_meta if meta.batch_index in included_set
+    }
+    min_seq = min(included_seqs) if included_seqs else None
+    max_seq = max(included_seqs) if included_seqs else None
     spanned_batch_seqs = {
         meta.batch_seq
         for meta in batches_meta
-        if min_idx is not None
-        and max_idx is not None
-        and min_idx <= meta.batch_index <= max_idx
+        if min_seq is not None and max_seq is not None and min_seq <= meta.batch_seq <= max_seq
     }
 
     boundaries: list[SessionBoundary] = [
@@ -446,9 +447,7 @@ def _collect_window_boundaries(
         if not meta.discontinuous:
             continue
         in_batch_span = (
-            min_idx is not None
-            and max_idx is not None
-            and (meta.batch_index in included_set or min_idx < meta.batch_index < max_idx)
+            min_seq is not None and max_seq is not None and min_seq <= meta.batch_seq <= max_seq
         )
         # 仅在存在设备采样时间戳时才与设备时间区间比较，绝不拿宿主 received_at 混比。
         in_device_time_span = unbounded or (
@@ -641,6 +640,20 @@ def _append_flag(flags: list[QualityFlag], flag: QualityFlag) -> None:
         flags.append(flag)
 
 
+def merge_quality_flags(
+    base_flags: Sequence[QualityFlag],
+    extra_flags: Sequence[QualityFlag],
+) -> tuple[QualityFlag, ...]:
+    """合并非 valid 质量标记，存在异常标记时移除 valid 并保持顺序去重。"""
+    merged: list[QualityFlag] = list(base_flags)
+    for flag in extra_flags:
+        if flag == "valid" or flag in merged:
+            continue
+        merged = [item for item in merged if item != "valid"]
+        merged.append(flag)
+    return tuple(merged)
+
+
 class DataStream:
     """维护单个观测会话的数据批次序列，支持紧凑有界幂等去重与冻结快照。"""
 
@@ -825,16 +838,16 @@ class DataStream:
             end_bound,
             last_n,
         )
-        min_idx = min(included_indices) if included_indices else None
-        max_idx = max(included_indices) if included_indices else None
+        min_seq = min(ordered_batch_seqs) if ordered_batch_seqs else None
+        max_seq = max(ordered_batch_seqs) if ordered_batch_seqs else None
         boundary_seqs = {b.batch_seq for b in boundaries if b.batch_seq is not None}
         spanned_batch_seqs = tuple(
             meta.batch_seq
             for meta in self._batches_meta
             if (
-                min_idx is not None
-                and max_idx is not None
-                and min_idx <= meta.batch_index <= max_idx
+                min_seq is not None
+                and max_seq is not None
+                and min_seq <= meta.batch_seq <= max_seq
             )
             or meta.batch_seq in boundary_seqs
         )

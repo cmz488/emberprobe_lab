@@ -3142,3 +3142,196 @@ def test_validate_io_out_of_order_batches_reference_only_diagnostics_and_cross_s
         and m.start_time == pytest.approx(0.5)
         for m in res_ic.missing_intervals
     )
+
+
+def test_validate_io_out_of_order_empty_discontinuity_permutations_and_out_of_range_counterexample(
+    tmp_path: Path,
+) -> None:
+    """乱序到达的空断点须按逻辑 batch_seq 范围收集：范围内全排列均隔离，范围外不误降级。"""
+    import itertools
+
+    session = emberlab.Session(
+        session_id="sess-ooo-empty",
+        source_id="recording://ooo-empty",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        expected_interval=1.0,
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        expected_interval=1.0,
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    b1 = emberlab.Batch(
+        batch_seq=1,
+        session_id="sess-ooo-empty",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+            emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+            emberlab.Sample(channel_id="y", timestamp=1.0, value=1.0),
+        ),
+    )
+    b2 = emberlab.Batch(
+        batch_seq=2,
+        session_id="sess-ooo-empty",
+        discontinuous=True,
+        boundary_reason="reset",
+        samples=(),
+    )
+    b3 = emberlab.Batch(
+        batch_seq=3,
+        session_id="sess-ooo-empty",
+        samples=(
+            emberlab.Sample(channel_id="u", timestamp=2.0, value=30.0),
+            emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+        ),
+    )
+
+    # 6 种到达排列 × 3 种窗口（无界、时间限定、last_n）均须捕获 batch 2 断点且不跨段插值
+    for perm in itertools.permutations((b1, b2, b3)):
+        ds = emberlab.RecordedDataset(
+            dataset_id="ooo-perm",
+            source_ref="memory://ooo-perm",
+            session=session,
+            channels={"u": ch_u, "y": ch_y},
+            batches=perm,
+        )
+        run = emberlab.create_run(emberlab.RecordingSource(ds), name="ooo-perm")
+        for win_kw in ({}, {"start_time": 0.0, "end_time": 2.0}, {"last_n": 3}):
+            win = run.freeze_window(**win_kw)
+            res = run.validate_io(
+                win,
+                input_channel="u",
+                output_channel="y",
+                channel_map=cmap,
+                alignment="linear",
+                max_gap=3.0,
+                loop_mode="open_loop",
+            )
+            assert set(win.spanned_batch_seqs) == {1, 2, 3}
+            assert [b.batch_seq for b in win.boundaries] == [2]
+            assert res.status == "degraded"
+            assert res.plant_io_ready is False
+            assert res.actual_input is not None
+            assert res.actual_input.physical_values.tolist() == pytest.approx([10.0, 30.0])
+            assert res.actual_input.interpolated_mask.tolist() == [False, False]
+
+    # exact/nearest/linear 正例 [1,3,2] 不跨断点，反例 [1,4,3]/[1,3,4] 不因范围外空断点误降级
+    b4 = emberlab.Batch(
+        batch_seq=4,
+        session_id="sess-ooo-empty",
+        discontinuous=True,
+        boundary_reason="unrelated",
+        samples=(),
+    )
+    cases = (
+        (
+            "exact",
+            1.0,
+            {},
+            (
+                emberlab.Sample(channel_id="u", timestamp=1.0, value=30.0),
+                emberlab.Sample(channel_id="u", timestamp=2.0, value=40.0),
+                emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+            ),
+            [10.0, 40.0],
+            [10.0, 30.0, 40.0],
+        ),
+        (
+            "nearest",
+            1.75,
+            {"tolerance": 0.5},
+            (
+                emberlab.Sample(channel_id="u", timestamp=2.0, value=30.0),
+                emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+            ),
+            [10.0, 30.0],
+            [10.0, 30.0, 30.0],
+        ),
+        (
+            "linear",
+            1.0,
+            {"max_gap": 3.0},
+            (
+                emberlab.Sample(channel_id="u", timestamp=2.0, value=30.0),
+                emberlab.Sample(channel_id="y", timestamp=2.0, value=2.0),
+            ),
+            [10.0, 30.0],
+            [10.0, 20.0, 30.0],
+        ),
+    )
+    for method, y_mid_ts, extra_kw, c_samples, exp_disc, exp_clean in cases:
+        ba = emberlab.Batch(
+            batch_seq=1,
+            session_id="sess-ooo-empty",
+            samples=(
+                emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                emberlab.Sample(channel_id="y", timestamp=y_mid_ts, value=1.0),
+            ),
+        )
+        bc = emberlab.Batch(batch_seq=3, session_id="sess-ooo-empty", samples=c_samples)
+
+        for disc_order in ((ba, b2, bc), (ba, bc, b2)):
+            ds_d = emberlab.RecordedDataset(
+                dataset_id=f"ooo-{method}-d",
+                source_ref="memory://ooo-d",
+                session=session,
+                channels={"u": ch_u, "y": ch_y},
+                batches=disc_order,
+            )
+            run_d = emberlab.create_run(emberlab.RecordingSource(ds_d), name="ooo-d")
+            res_d = run_d.validate_io(
+                run_d.freeze_window(start_time=0.0, end_time=2.0),
+                input_channel="u",
+                output_channel="y",
+                channel_map=cmap,
+                alignment=method,  # type: ignore[arg-type]
+                loop_mode="open_loop",
+                **extra_kw,
+            )
+            assert res_d.status == "degraded"
+            assert res_d.plant_io_ready is False
+            assert res_d.actual_input is not None
+            assert res_d.actual_input.physical_values.tolist() == pytest.approx(exp_disc)
+
+        for clean_order in ((ba, b4, bc), (ba, bc, b4)):
+            ds_c = emberlab.RecordedDataset(
+                dataset_id=f"ooo-{method}-c",
+                source_ref="memory://ooo-c",
+                session=session,
+                channels={"u": ch_u, "y": ch_y},
+                batches=clean_order,
+            )
+            run_c = emberlab.create_run(emberlab.RecordingSource(ds_c), name="ooo-c")
+            win_c = run_c.freeze_window(start_time=0.0, end_time=2.0)
+            res_c = run_c.validate_io(
+                win_c,
+                input_channel="u",
+                output_channel="y",
+                channel_map=cmap,
+                alignment=method,  # type: ignore[arg-type]
+                loop_mode="open_loop",
+                **extra_kw,
+            )
+            assert win_c.boundaries == ()
+            assert win_c.spanned_batch_seqs == (1, 3)
+            assert res_c.status == "ready"
+            assert res_c.plant_io_ready is True
+            assert res_c.actual_input is not None
+            assert res_c.actual_input.physical_values.tolist() == pytest.approx(exp_clean)

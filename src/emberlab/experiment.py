@@ -27,6 +27,7 @@ from emberlab.window import (
     evaluate_channel_coverage_and_quality,
     evaluate_series_coverage_and_quality,
     freeze_value,
+    merge_quality_flags,
     thaw_value,
 )
 
@@ -560,13 +561,8 @@ class Run:
             )
         )
         valid_fraction = (valid_count / sample_count) if sample_count > 0 else None
-        merged_flags: list[QualityFlag] = list(base_flags)
-        for stat in stats_map.values():
-            for flag in stat.quality_flags:
-                if flag != "valid" and flag not in merged_flags:
-                    merged_flags = [f for f in merged_flags if f != "valid"]
-                    merged_flags.append(flag)
-        quality_flags = tuple(merged_flags)
+        extra_flags = [flag for stat in stats_map.values() for flag in stat.quality_flags]
+        quality_flags = merge_quality_flags(base_flags, extra_flags)
 
         effective_selection = {
             "channels": selected_ids,

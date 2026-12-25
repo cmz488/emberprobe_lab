@@ -20,12 +20,16 @@ from emberlab.window import (
     Window,
     evaluate_series_coverage_and_quality,
     freeze_value,
+    merge_quality_flags,
     sampling_grid_bounds,
     thaw_value,
 )
 
 IO_VALIDATION_METHOD = "io_validation"
 IO_VALIDATION_ALGORITHM_VERSION = "0.1.0"
+CLOSED_LOOP_REFERENCE_ONLY_LIMITATION = (
+    "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
+)
 
 AlignmentMethod = Literal["exact", "nearest", "linear"]
 AnchorRole = Literal["output", "input"]
@@ -1674,9 +1678,7 @@ def _bind_input_role(
             f"未提供对象实际输入，仅有参考指令通道 {effective_ref_cid}，不能将其冒充对象实际输入。"
         )
         if loop_mode == "closed_loop":
-            limitations.append(
-                "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
-            )
+            limitations.append(CLOSED_LOOP_REFERENCE_ONLY_LIMITATION)
         return (None, True)
 
     assert input_cid is not None
@@ -1693,9 +1695,7 @@ def _bind_input_role(
             "已拒绝冒充对象实际输入并从输入对齐中剔除。"
         )
         if loop_mode == "closed_loop":
-            limitations.append(
-                "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
-            )
+            limitations.append(CLOSED_LOOP_REFERENCE_ONLY_LIMITATION)
         return (None, True)
 
     _append_unique(reasons, "invalid_input_role")
@@ -1711,9 +1711,7 @@ def _bind_input_role(
         f"输入通道被拒绝后仅剩参考指令通道 {effective_ref_cid}，不能将其冒充对象实际输入。"
     )
     if loop_mode == "closed_loop":
-        limitations.append(
-            "当前为闭环模式且仅有参考指令，闭环参考到输出的响应不等同于对象开环模型。"
-        )
+        limitations.append(CLOSED_LOOP_REFERENCE_ONLY_LIMITATION)
     return (None, True)
 
 
@@ -1824,12 +1822,12 @@ def _append_signal_and_quality_limitations(
         limitations.append("批次按乱序到达，已按 batch_seq 升序划分连续段以隔离断点前后样本。")
     if has_primary_overflow:
         _append_unique(reasons, "scaling_overflow")
-        phys_text = (
+        physical_valid_fraction_text = (
             f"{physical_valid_fraction:.3f}" if physical_valid_fraction is not None else "未知"
         )
         limitations.append(
             "主通道部分原始样本换算超出有限浮点范围，已保留原值并在物理值中标为无效"
-            f"（对齐后物理值有效率 {phys_text}，quality_flags 已标记 invalid）。"
+            f"（对齐后物理值有效率 {physical_valid_fraction_text}，quality_flags 已标记 invalid）。"
         )
     if has_auxiliary_overflow and reference_signal is not None:
         if reference_only:
@@ -2041,17 +2039,15 @@ def validate_window_io(
         )
     )
 
-    flags = list(base_flags)
+    extra_flags: list[QualityFlag] = []
     has_primary_loss = bundle.report.dropped_count > 0 or bundle.primary_lookup_failure_count > 0
-    if has_primary_loss and "missing" not in flags:
-        flags = [f for f in flags if f != "valid"]
-        flags.append("missing")
-    if bundle.has_primary_overflow and "invalid" not in flags:
-        flags = [f for f in flags if f != "valid"]
-        flags.append("invalid")
-    if bundle.report.matched_count < 2 and "insufficient" not in flags:
-        flags = [f for f in flags if f != "valid"]
-        flags.append("insufficient")
+    if has_primary_loss:
+        extra_flags.append("missing")
+    if bundle.has_primary_overflow:
+        extra_flags.append("invalid")
+    if bundle.report.matched_count < 2:
+        extra_flags.append("insufficient")
+    quality_flags = merge_quality_flags(base_flags, extra_flags)
 
     output_signal = bundle.signals[binding.output_cid]
     actual_input = (
@@ -2118,7 +2114,7 @@ def validate_window_io(
         physical_valid_fraction=physical_valid_fraction,
         coverage=coverage,
         coverage_computable=coverage_computable,
-        quality_flags=tuple(flags),
+        quality_flags=quality_flags,
         degradation_reasons=tuple(reasons),
         limitations=tuple(limitations),
         created_at=_utc_now_iso(),
