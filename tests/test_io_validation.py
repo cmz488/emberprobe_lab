@@ -1547,3 +1547,482 @@ def test_validate_io_input_validation_anchor_input_no_map_and_operating_conditio
     assert anchor_in_res.status == "ready"
     assert anchor_in_res.plant_io_ready is True
     assert hasattr(emberlab, "DeclarationSource")
+
+
+def _confirmed_ior_map(tmp_path: Path) -> emberlab.ChannelMap:
+    """构造含 u（plant_input）、y（measured_output）、r（reference_command）的已确认映射。"""
+    toml_path = tmp_path / "confirmed_ior.toml"
+    toml_path.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'quantity = "voltage"\n'
+            'unit = "V"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n\n'
+            "[channels.r]\n"
+            'variable = "ctrl.ref"\n'
+            'quantity = "angular_velocity"\n'
+            'unit = "rad/s"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "reference_command"\n'
+        ),
+        encoding="utf-8",
+    )
+    return emberlab.load_channel_map(toml_path)
+
+
+def test_validate_io_sparse_reference_does_not_truncate_primary_and_dropped_row_attribution(
+    tmp_path: Path,
+) -> None:
+    """稀疏 reference 不得截断 y/u 主数据；主行因 u 失配丢弃时不得把已匹配的 r 标成失配。"""
+    import math
+
+    session = emberlab.Session(
+        session_id="sess-ref-aux",
+        source_id="recording://ref-aux",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    channels = {
+        "u": emberlab.Channel(
+            channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+        ),
+        "y": emberlab.Channel(
+            channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+        ),
+        "r": emberlab.Channel(
+            channel_id="r", name="参考", variable="ctrl.ref", value_type="float64", unit="rad/s"
+        ),
+    }
+    cmap = _confirmed_ior_map(tmp_path)
+
+    # 复现 A：y/u 在 0.0, 0.1, 0.2，r 仅在 0.0 -> 主数据 3 行完整保留，r 后两位置 NaN/invalid
+    ds_sparse_ref = emberlab.RecordedDataset(
+        dataset_id="sparse-ref",
+        source_ref="memory://sparse-ref",
+        session=session,
+        channels=channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-ref-aux",
+                samples=(
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=5.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=20.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=3.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.2, value=30.0),
+                ),
+            ),
+        ),
+    )
+    run_a = emberlab.create_run(emberlab.RecordingSource(ds_sparse_ref), name="sparse-ref")
+    res_a = run_a.validate_io(
+        run_a.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    assert res_a.timestamps.tolist() == pytest.approx([0.0, 0.1, 0.2])
+    assert res_a.output.raw_values == (1.0, 2.0, 3.0)
+    assert res_a.actual_input is not None
+    assert res_a.actual_input.raw_values == (10.0, 20.0, 30.0)
+    assert res_a.reference is not None
+    assert res_a.reference.raw_values == (5.0, None, None)
+    assert res_a.reference.valid_mask.tolist() == [True, False, False]
+    assert math.isnan(float(res_a.reference.physical_values[1]))
+    assert math.isnan(float(res_a.reference.physical_values[2]))
+    assert res_a.alignment.matched_count == 3
+    assert res_a.alignment.dropped_count == 0
+    assert res_a.alignment.dropped_row_count == 0
+    assert [(m.reason, m.channel_ids, m.start_time) for m in res_a.missing_intervals] == [
+        ("unmatched_alignment", ("r",), pytest.approx(0.1)),
+        ("unmatched_alignment", ("r",), pytest.approx(0.2)),
+    ]
+
+    # 复现 B：y/r 在 0.0, 0.1, 0.2，u 仅在 0.1 -> 0.0 与 0.2 行因 u 失配被丢弃，r 不得标成失配
+    ds_u_sparse = emberlab.RecordedDataset(
+        dataset_id="u-sparse",
+        source_ref="memory://u-sparse",
+        session=session,
+        channels=channels,
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-ref-aux",
+                samples=(
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.0, value=5.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=20.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.1, value=5.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.2, value=3.0),
+                    emberlab.Sample(channel_id="r", timestamp=0.2, value=5.0),
+                ),
+            ),
+        ),
+    )
+    run_b = emberlab.create_run(emberlab.RecordingSource(ds_u_sparse), name="u-sparse")
+    res_b = run_b.validate_io(
+        run_b.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        reference_channel="r",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    assert res_b.timestamps.tolist() == pytest.approx([0.1])
+    assert res_b.alignment.matched_count == 1
+    assert res_b.alignment.dropped_row_count == 2
+    assert res_b.alignment.dropped_count == 4
+    # 单样本 matched_count < 2 必须降级，不能报告 ready
+    assert res_b.status == "degraded"
+    assert res_b.plant_io_ready is False
+    assert "insufficient_aligned_samples" in res_b.degradation_reasons
+
+    unmatched_b = [m for m in res_b.missing_intervals if m.reason == "unmatched_alignment"]
+    row_dropped_b = [m for m in res_b.missing_intervals if m.reason == "row_dropped"]
+    assert [(m.channel_ids, m.start_time) for m in unmatched_b] == [
+        (("u",), pytest.approx(0.0)),
+        (("u",), pytest.approx(0.2)),
+    ]
+    assert sorted((m.channel_ids, round(m.start_time or 0.0, 4)) for m in row_dropped_b) == [
+        (("r",), 0.0),
+        (("r",), 0.2),
+        (("y",), 0.0),
+        (("y",), 0.2),
+    ]
+
+
+def test_validate_io_backfills_omitted_toml_unit_and_quantity_from_window_channel(
+    tmp_path: Path,
+) -> None:
+    """TOML 命中但省略 unit/quantity 时应从窗口回填；冲突仍降级；双方均为 None 才报未知单位。"""
+    session = emberlab.Session(
+        session_id="sess-backfill",
+        source_id="recording://backfill",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        quantity="voltage",
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        quantity="angular_velocity",
+    )
+    ds = emberlab.RecordedDataset(
+        dataset_id="backfill",
+        source_ref="memory://backfill",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-backfill",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=2.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=4.0),
+                ),
+            ),
+        ),
+    )
+
+    # TOML 省略 unit 与 quantity，仅确认角色与状态 -> 应从窗口 Channel 回填
+    omit_toml = tmp_path / "omit_unit_qty.toml"
+    omit_toml.write_text(
+        (
+            "schema_version = 1\n\n"
+            "[channels.u]\n"
+            'variable = "ctrl.u"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "plant_input"\n\n'
+            "[channels.y]\n"
+            'variable = "sensor.y"\n'
+            'confirmation_status = "confirmed"\n'
+            'role = "measured_output"\n'
+        ),
+        encoding="utf-8",
+    )
+    run = emberlab.create_run(emberlab.RecordingSource(ds), name="backfill-check")
+    res = run.validate_io(
+        run.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=emberlab.load_channel_map(omit_toml),
+        loop_mode="open_loop",
+    )
+    assert res.status == "ready"
+    assert res.plant_io_ready is True
+    assert res.actual_input is not None
+    assert res.actual_input.unit == "V"
+    assert res.actual_input.quantity == "voltage"
+    assert res.output.unit == "rad/s"
+    assert res.output.quantity == "angular_velocity"
+
+
+def test_validate_io_isolates_discontinuity_timestamps_bad_ts_and_gaps_per_segment_on_clock_reset(
+    tmp_path: Path,
+) -> None:
+    """时钟重置导致多段重叠时间轴时，断点时间戳、bad_ts 与段内缺口必须严格按段隔离。"""
+    session = emberlab.Session(
+        session_id="sess-clk-reset",
+        source_id="recording://clk-reset",
+        source_kind="recording",
+        version="1",
+        clock_source="device_monotonic",
+        time_unit="s",
+        status="closed",
+    )
+    ch_u = emberlab.Channel(
+        channel_id="u", name="输入", variable="ctrl.u", value_type="float64", unit="V"
+    )
+    ch_y = emberlab.Channel(
+        channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+    )
+    cmap = _confirmed_io_map(tmp_path)
+
+    # 场景 1：seg1 断点时间戳 0.05 与 seg0 区间 (0.0, 0.1) 重叠，不得阻塞 seg0 的 linear 与 nearest
+    ds_overlap = emberlab.RecordedDataset(
+        dataset_id="clk-overlap",
+        source_ref="memory://clk-overlap",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-clk-reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.06, value=6.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=10.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-clk-reset",
+                discontinuous=True,
+                boundary_reason="clock_reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.05, value=50.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.05, value=500.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.15, value=60.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.15, value=600.0),
+                ),
+            ),
+        ),
+    )
+    run_ov = emberlab.create_run(emberlab.RecordingSource(ds_overlap), name="clk-overlap")
+    win_ov = run_ov.freeze_window()
+    lin_ov = run_ov.validate_io(
+        win_ov,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert lin_ov.alignment.interpolated_count == 1
+    assert lin_ov.actual_input is not None
+    # 找到 seg0 的 y=6.0（t=0.06）对应线性插值结果 1.6
+    idx_06 = lin_ov.output.raw_values.index(6.0)
+    assert float(lin_ov.actual_input.physical_values[idx_06]) == pytest.approx(1.6)
+    assert bool(lin_ov.actual_input.interpolated_mask[idx_06]) is True
+
+    near_ov = run_ov.validate_io(
+        win_ov,
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="nearest",
+        tolerance=0.05,
+        loop_mode="open_loop",
+    )
+    assert near_ov.actual_input is not None
+    idx_near_06 = near_ov.output.raw_values.index(6.0)
+    # 必须匹配 seg0 的 u@0.1（2.0），不得跨段匹配 seg1 的 u@0.05（50.0）
+    assert near_ov.actual_input.raw_values[idx_near_06] == pytest.approx(2.0)
+
+    # 场景 2：seg1 的显式 missing 样本不得阻塞 seg0 同时间戳的线性插值
+    ds_bad_seg = emberlab.RecordedDataset(
+        dataset_id="bad-seg",
+        source_ref="memory://bad-seg",
+        session=session,
+        channels={"u": ch_u, "y": ch_y},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-clk-reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=0.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=5.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.0, value=20.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=10.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-clk-reset",
+                discontinuous=True,
+                boundary_reason="reset",
+                samples=(),
+            ),
+            emberlab.Batch(
+                batch_seq=3,
+                session_id="sess-clk-reset",
+                samples=(
+                    emberlab.Sample(
+                        channel_id="u", timestamp=0.5, value=None, valid=False, missing=True
+                    ),
+                ),
+            ),
+        ),
+    )
+    run_bad = emberlab.create_run(emberlab.RecordingSource(ds_bad_seg), name="bad-seg")
+    res_bad = run_bad.validate_io(
+        run_bad.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="linear",
+        loop_mode="open_loop",
+    )
+    assert res_bad.timestamps.tolist() == pytest.approx([0.0, 0.5, 1.0])
+    assert res_bad.actual_input is not None
+    assert res_bad.actual_input.physical_values.tolist() == pytest.approx([10.0, 15.0, 20.0])
+
+    # 场景 3：seg0 0.0->1.0 存在段内缺口，seg1 有交错时间戳 0.5 时仍须报告 seg0 的 timestamp_gap
+    ch_u_grid = emberlab.Channel(
+        channel_id="u",
+        name="输入",
+        variable="ctrl.u",
+        value_type="float64",
+        unit="V",
+        observed_since=0.0,
+        expected_interval=0.5,
+    )
+    ch_y_grid = emberlab.Channel(
+        channel_id="y",
+        name="输出",
+        variable="sensor.y",
+        value_type="float64",
+        unit="rad/s",
+        observed_since=0.0,
+        expected_interval=0.5,
+    )
+    ds_seg_gap = emberlab.RecordedDataset(
+        dataset_id="seg-gap",
+        source_ref="memory://seg-gap",
+        session=session,
+        channels={"u": ch_u_grid, "y": ch_y_grid},
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-clk-reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=1.0, value=2.0),
+                    emberlab.Sample(channel_id="y", timestamp=1.0, value=2.0),
+                ),
+            ),
+            emberlab.Batch(
+                batch_seq=2,
+                session_id="sess-clk-reset",
+                discontinuous=True,
+                boundary_reason="reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.5, value=9.0),
+                    emberlab.Sample(channel_id="y", timestamp=0.5, value=9.0),
+                ),
+            ),
+        ),
+    )
+    run_gap = emberlab.create_run(emberlab.RecordingSource(ds_seg_gap), name="seg-gap")
+    res_gap = run_gap.validate_io(
+        run_gap.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        alignment="exact",
+        loop_mode="open_loop",
+    )
+    seg_gaps = [m for m in res_gap.missing_intervals if m.reason == "timestamp_gap"]
+    assert sorted((m.channel_ids, m.start_time, m.end_time, m.missing_count) for m in seg_gaps) == [
+        (("u",), pytest.approx(0.0), pytest.approx(1.0), 1),
+        (("y",), pytest.approx(0.0), pytest.approx(1.0), 1),
+    ]
+
+    # 场景 4：超大整数样本换算溢出时应保留原值并优雅降级，不崩溃
+    ds_huge = emberlab.RecordedDataset(
+        dataset_id="huge-raw",
+        source_ref="memory://huge-raw",
+        session=session,
+        channels={
+            "u": emberlab.Channel(
+                channel_id="u", name="输入", variable="ctrl.u", value_type="int64", unit="V"
+            ),
+            "y": emberlab.Channel(
+                channel_id="y", name="输出", variable="sensor.y", value_type="float64", unit="rad/s"
+            ),
+        },
+        batches=(
+            emberlab.Batch(
+                batch_seq=1,
+                session_id="sess-clk-reset",
+                samples=(
+                    emberlab.Sample(channel_id="u", timestamp=0.0, value=10**400),
+                    emberlab.Sample(channel_id="y", timestamp=0.0, value=1.0),
+                    emberlab.Sample(channel_id="u", timestamp=0.1, value=2),
+                    emberlab.Sample(channel_id="y", timestamp=0.1, value=2.0),
+                ),
+            ),
+        ),
+    )
+    run_huge = emberlab.create_run(emberlab.RecordingSource(ds_huge), name="huge-raw")
+    res_huge = run_huge.validate_io(
+        run_huge.freeze_window(),
+        input_channel="u",
+        output_channel="y",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    assert res_huge.status == "degraded"
+    assert "scaling_overflow" in res_huge.degradation_reasons
+    assert res_huge.actual_input is not None
+    assert res_huge.actual_input.raw_values[0] == 10**400
+    assert res_huge.actual_input.valid_mask.tolist() == [False, True]

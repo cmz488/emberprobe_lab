@@ -26,6 +26,7 @@ VALID_CONFIRMATION_STATUSES = frozenset({"confirmed", "suggested", "unconfirmed"
 VALID_SIGNAL_ROLES = frozenset(
     {"plant_input", "measured_output", "reference_command", "disturbance", "internal", "unknown"}
 )
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"schema_version", "channels"})
 ALLOWED_DECLARATION_KEYS = frozenset(
     {
         "variable",
@@ -220,6 +221,11 @@ def validate_channels_toml_data(data: Mapping[str, object]) -> tuple[list[str], 
     missing: list[str] = []
     errors: list[str] = []
 
+    unknown_top = sorted(str(key) for key in data if key not in ALLOWED_TOP_LEVEL_KEYS)
+    for key in unknown_top:
+        missing.append(f"channels.toml:{key}")
+        errors.append(f"channels.toml 包含未知顶层字段：{key}")
+
     schema_ver = data.get("schema_version")
     if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_CHANNEL_MAP_SCHEMA_VERSION:
         missing.append("channels.toml:schema_version")
@@ -253,6 +259,10 @@ def parse_channel_map(
     source_ref: str = "memory://channels.toml",
 ) -> ChannelMap:
     """将已解析的 TOML 字典转换为不可变 ChannelMap，统一规范化别名键并拦截冲突。"""
+    unknown_top = sorted(str(key) for key in data if key not in ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(f"channels.toml 包含未知顶层字段：{', '.join(unknown_top)}")
+
     schema_ver = data.get("schema_version")
     if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_CHANNEL_MAP_SCHEMA_VERSION:
         raise ValueError(

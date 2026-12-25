@@ -220,3 +220,26 @@ def test_parse_channel_map_normalizes_padded_alias_key() -> None:
     )
     assert list(cmap.channels.keys()) == ["u_in"]
     assert cmap.channels["u_in"].alias == "u_in"
+
+
+def test_channel_map_and_diagnose_reject_unknown_top_level_section(tmp_path: Path) -> None:
+    """channels.toml 顶层未知字段或未知 section 必须报错且被 diagnose 拦截。"""
+    toml_text = (
+        "schema_version = 1\n\n"
+        "[channels]\n\n"
+        "[extra_section]\n"
+        "foo = 1\n"
+    )
+    toml_path = tmp_path / "channels.toml"
+    toml_path.write_text(toml_text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="未知顶层|extra_section"):
+        emberlab.load_channel_map(toml_path)
+
+    emberlab.init_project(tmp_path)
+    (tmp_path / "emberlab" / "channels.toml").write_text(toml_text, encoding="utf-8")
+    report = emberlab.diagnose(tmp_path)
+    assert report.offline_ready is False
+    project_check = {item.name: item for item in report.checks}["project"]
+    assert project_check.status == "error"
+    assert "extra_section" in project_check.summary
