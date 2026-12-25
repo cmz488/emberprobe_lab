@@ -2,34 +2,26 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 
-def _emberlab_executable() -> Path:
-    """定位当前虚拟环境安装生成的 emberlab 可执行入口。"""
-    scripts_dir = Path(sys.executable).parent
-    name = "emberlab.exe" if os.name == "nt" else "emberlab"
-    return scripts_dir / name
+def _load_smoke_runner() -> Callable[..., subprocess.CompletedProcess[str]]:
+    """复用独立冒烟脚本中的 CLI 子进程启动辅助函数，避免重复维护。"""
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "smoke_install_and_doctor.py"
+    spec = importlib.util.spec_from_file_location("emberlab_smoke_script", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.run_emberlab
 
 
-def _run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    """以子进程方式调用已安装的 emberlab 命令并强制 UTF-8 编码。"""
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return subprocess.run(
-        [str(_emberlab_executable()), *args],
-        cwd=cwd,
-        env=env,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
+_run_cli = _load_smoke_runner()
 
 
 def test_cli_init_and_doctor_json_workflow_without_hardware(tmp_path: Path) -> None:
@@ -89,4 +81,3 @@ def test_cli_version_and_python_module_entry(tmp_path: Path) -> None:
     )
     assert module_proc.returncode == 0
     assert module_proc.stdout.strip() == version_proc.stdout.strip()
-

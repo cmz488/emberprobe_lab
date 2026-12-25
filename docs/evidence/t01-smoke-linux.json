@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-25T15:50:40.313535+00:00",
+  "timestamp_utc": "2026-12-25T16:01:29.385501+00:00",
   "os": "Linux",
   "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
   "machine": "x86_64",
@@ -72,13 +72,13 @@
           "missing": [],
           "remediation": [],
           "details": {
-            "project_dir": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-w45w4eyc/emberlab"
+            "project_dir": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-4igs9gaj/emberlab"
           }
         },
         {
           "name": "workspace_bridge",
           "status": "warn",
-          "summary": "未检测到 EmberProbe 工作区连接，当前可仅使用离线分析与回放能力。",
+          "summary": "未检测到匹配当前工作区的 EmberProbe Agent Bridge，当前可仅使用离线分析与回放能力。",
           "missing": [
             "emberprobe-agent-bridge"
           ],
@@ -87,8 +87,9 @@
             "如仅进行离线录制回放与参数整定，可忽略在线连接提示直接运行。"
           ],
           "details": {
-            "pointer_path": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-w45w4eyc/.agents/skills/_emberprobe/agent-bridge.json",
-            "code": "BRIDGE_UNAVAILABLE"
+            "code": "BRIDGE_UNAVAILABLE",
+            "searchedFrom": "/tmp/oacp-1000/90133d3a/run-fcyICK/emberlab-smoke-4igs9gaj",
+            "registryEntries": 0
           }
         }
       ]

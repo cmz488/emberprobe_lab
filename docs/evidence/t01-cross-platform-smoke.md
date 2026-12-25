@@ -6,7 +6,7 @@
 
 | 平台 | 执行环境 | 状态 | 产物 / 说明 |
 | --- | --- | --- | --- |
-| Linux | `Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python 3.12.12 / `uv 0.13.13` | 已通过（无硬件） | `docs/evidence/t01-smoke-linux.json`；`ruff check .`、`pytest`（16 passed）及冒烟脚本均通过 |
+| Linux | `Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python 3.12.12 / `uv 0.13.13` | 已通过（无硬件） | `docs/evidence/t01-smoke-linux.json`；`ruff check .`、`pytest`（19 passed）及冒烟脚本均通过 |
 | Windows | GitHub Actions `windows-latest`（或本地 Windows 主机） | 待运行回填 | 当前开发主机为 Linux，未伪造 Windows 结果；推送分支后由 `.github/workflows/ci.yml` 自动运行并上传 `t01-smoke-windows-latest` 产物 |
 
 ## 复现命令（Linux / Windows 通用）

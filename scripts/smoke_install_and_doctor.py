@@ -16,20 +16,20 @@ from pathlib import Path
 import emberlab
 
 
-def _emberlab_executable() -> Path:
+def emberlab_executable() -> Path:
     """定位当前 Python 环境安装的 emberlab 命令路径。"""
     scripts_dir = Path(sys.executable).parent
     name = "emberlab.exe" if os.name == "nt" else "emberlab"
     return scripts_dir / name
 
 
-def _run_emberlab(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def run_emberlab(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     """以 UTF-8 模式运行 emberlab 子进程并返回结果。"""
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
-        [str(_emberlab_executable()), *args],
+        [str(emberlab_executable()), *args],
         cwd=cwd,
         env=env,
         text=True,
@@ -44,10 +44,10 @@ def run_smoke() -> dict[str, object]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="emberlab-smoke-") as tmp_dir:
         workspace = Path(tmp_dir)
-        version_proc = _run_emberlab("--version", cwd=workspace)
-        before_proc = _run_emberlab("doctor", str(workspace), "--json", cwd=workspace)
-        init_proc = _run_emberlab("init", str(workspace), "--json", cwd=workspace)
-        after_proc = _run_emberlab("doctor", str(workspace), "--json", cwd=workspace)
+        version_proc = run_emberlab("--version", cwd=workspace)
+        before_proc = run_emberlab("doctor", str(workspace), "--json", cwd=workspace)
+        init_proc = run_emberlab("init", str(workspace), "--json", cwd=workspace)
+        after_proc = run_emberlab("doctor", str(workspace), "--json", cwd=workspace)
 
     before_json = json.loads(before_proc.stdout) if before_proc.stdout.strip() else {}
     init_json = json.loads(init_proc.stdout) if init_proc.stdout.strip() else {}

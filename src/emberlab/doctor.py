@@ -15,6 +15,7 @@ from emberlab.project import PROJECT_DIR_NAME, PROJECT_SUBDIRS
 CheckStatus = Literal["ok", "warn", "error"]
 
 MIN_PYTHON_VERSION = (3, 12)
+SUPPORTED_SCHEMA_VERSION = 1
 
 # 按 v0.1 规格声明的核心运行依赖：(发行包名, 能力说明)
 REQUIRED_DEPENDENCIES: tuple[tuple[str, str], ...] = (
@@ -27,6 +28,8 @@ REQUIRED_DEPENDENCIES: tuple[tuple[str, str], ...] = (
     ("matplotlib", "静态图表与分析报告出图"),
     ("pyarrow", "Parquet 数值记录读写"),
 )
+
+REQUIRED_PATH_KEYS = ("scripts_dir", "algorithms_dir", "experiments_dir", "runs_dir")
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,11 @@ class SystemRuntimeProbe:
         return f"{platform.system()} {platform.release()} ({platform.machine()})"
 
 
+def _is_strict_int(value: object) -> bool:
+    """判断值是否为非布尔类型的整数。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _check_python(runtime: RuntimeProbe) -> CheckResult:
     """校验 Python 版本是否满足 >= 3.12。"""
     major, minor, micro = runtime.python_version_info()
@@ -171,24 +179,126 @@ def _check_dependencies(runtime: RuntimeProbe) -> CheckResult:
     )
 
 
-def _validate_toml_file(
-    path: Path,
-    required_keys: tuple[str, ...],
-) -> tuple[str | None, str | None]:
-    """解析 TOML 文件并校验顶层必需键，返回 (缺失项, 错因)。"""
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        return (path.name, f"{path.name} 解析失败：{exc}")
+def _check_project_structure(project_dir: Path) -> list[str]:
+    """检查工程目录骨架与配置文件是否存在，返回缺失相对路径列表。"""
+    missing: list[str] = []
+    for subdir in PROJECT_SUBDIRS:
+        if not (project_dir / subdir).is_dir():
+            missing.append(f"{PROJECT_DIR_NAME}/{subdir}/")
+    for filename in ("lab.toml", "channels.toml"):
+        if not (project_dir / filename).is_file():
+            missing.append(f"{PROJECT_DIR_NAME}/{filename}")
+    return missing
 
-    for key in required_keys:
-        if key not in data:
-            return (f"{path.name}:{key}", f"{path.name} 缺少必需配置段 [{key}]")
-    return (None, None)
+
+def _read_toml_file(path: Path) -> tuple[dict[str, object] | None, str | None]:
+    """按 UTF-8 读取并解析 TOML 文件，失败时返回带文件名的错误描述。"""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        return (None, f"{path.name} 不是有效的 UTF-8 文本：{exc}")
+    except OSError as exc:
+        return (None, f"{path.name} 读取失败：{exc}")
+
+    try:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        return (None, f"{path.name} TOML 语法解析失败：{exc}")
+    return (data, None)
+
+
+def _validate_lab_paths(paths_sec: object) -> tuple[list[str], list[str]]:
+    """校验 lab.toml 的 [paths] 配置段。"""
+    if not isinstance(paths_sec, dict):
+        return (["lab.toml:paths"], ["lab.toml 缺少或类型错误的 [paths] 配置段"])
+    missing: list[str] = []
+    errors: list[str] = []
+    for key in REQUIRED_PATH_KEYS:
+        value = paths_sec.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(f"lab.toml:paths.{key}")
+            errors.append(f"lab.toml 的 paths.{key} 必须为非空字符串")
+    return (missing, errors)
+
+
+def _validate_lab_config(data: dict[str, object]) -> tuple[list[str], list[str]]:
+    """校验 lab.toml 的必需配置段类型与 schema_version。"""
+    missing: list[str] = []
+    errors: list[str] = []
+
+    project_sec = data.get("project")
+    if not isinstance(project_sec, dict):
+        missing.append("lab.toml:project")
+        errors.append("lab.toml 缺少或类型错误的 [project] 配置段")
+    else:
+        schema_ver = project_sec.get("schema_version")
+        if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_SCHEMA_VERSION:
+            missing.append("lab.toml:project.schema_version")
+            errors.append(f"lab.toml 的 project.schema_version 必须为 {SUPPORTED_SCHEMA_VERSION}")
+        name = project_sec.get("name")
+        if not isinstance(name, str) or not name.strip():
+            missing.append("lab.toml:project.name")
+            errors.append("lab.toml 的 project.name 必须为非空字符串")
+
+    cache_sec = data.get("cache")
+    if not isinstance(cache_sec, dict):
+        missing.append("lab.toml:cache")
+        errors.append("lab.toml 缺少或类型错误的 [cache] 配置段")
+    else:
+        max_mb = cache_sec.get("max_memory_mb")
+        if not _is_strict_int(max_mb) or max_mb <= 0:
+            missing.append("lab.toml:cache.max_memory_mb")
+            errors.append("lab.toml 的 cache.max_memory_mb 必须为正整数")
+
+    paths_missing, paths_errors = _validate_lab_paths(data.get("paths"))
+    missing.extend(paths_missing)
+    errors.extend(paths_errors)
+    return (missing, errors)
+
+
+def _validate_channels_config(data: dict[str, object]) -> tuple[list[str], list[str]]:
+    """校验 channels.toml 的 schema_version 与 [channels] 表类型。"""
+    missing: list[str] = []
+    errors: list[str] = []
+
+    schema_ver = data.get("schema_version")
+    if not _is_strict_int(schema_ver) or schema_ver != SUPPORTED_SCHEMA_VERSION:
+        missing.append("channels.toml:schema_version")
+        errors.append(f"channels.toml 的 schema_version 必须为 {SUPPORTED_SCHEMA_VERSION}")
+
+    channels_sec = data.get("channels")
+    if not isinstance(channels_sec, dict):
+        missing.append("channels.toml:channels")
+        errors.append("channels.toml 的 [channels] 必须为配置表")
+
+    return (missing, errors)
+
+
+def _check_project_configs(project_dir: Path) -> tuple[list[str], list[str]]:
+    """逐个读取并校验已存在的工程 TOML 配置文件。"""
+    missing: list[str] = []
+    errors: list[str] = []
+    validators = (
+        ("lab.toml", _validate_lab_config),
+        ("channels.toml", _validate_channels_config),
+    )
+    for filename, validator in validators:
+        file_path = project_dir / filename
+        if not file_path.is_file():
+            continue
+        data, read_err = _read_toml_file(file_path)
+        if read_err is not None or data is None:
+            missing.append(filename)
+            errors.append(read_err or f"{filename} 读取失败")
+            continue
+        sec_missing, sec_errors = validator(data)
+        missing.extend(sec_missing)
+        errors.extend(sec_errors)
+    return (missing, errors)
 
 
 def _check_project(workspace: Path) -> CheckResult:
-    """检查工作区是否完成 emberlab 初始化及配置文件是否有效。"""
+    """汇总工程目录结构检查与 TOML 配置文件检查结果。"""
     if workspace.exists() and not workspace.is_dir():
         return CheckResult(
             name="project",
@@ -210,27 +320,9 @@ def _check_project(workspace: Path) -> CheckResult:
             details={"project_dir": str(project_dir)},
         )
 
-    missing_items: list[str] = []
-    errors: list[str] = []
-
-    for subdir in PROJECT_SUBDIRS:
-        if not (project_dir / subdir).is_dir():
-            missing_items.append(f"{PROJECT_DIR_NAME}/{subdir}/")
-
-    config_specs = (
-        ("lab.toml", ("project", "cache", "paths")),
-        ("channels.toml", ("schema_version", "channels")),
-    )
-    for filename, required_keys in config_specs:
-        file_path = project_dir / filename
-        if not file_path.is_file():
-            missing_items.append(f"{PROJECT_DIR_NAME}/{filename}")
-            continue
-        missing_key, error_msg = _validate_toml_file(file_path, required_keys)
-        if missing_key:
-            missing_items.append(missing_key)
-        if error_msg:
-            errors.append(error_msg)
+    missing_items = _check_project_structure(project_dir)
+    cfg_missing, errors = _check_project_configs(project_dir)
+    missing_items.extend(cfg_missing)
 
     if not missing_items and not errors:
         return CheckResult(
@@ -242,7 +334,7 @@ def _check_project(workspace: Path) -> CheckResult:
 
     remediation = [f"运行 emberlab init {workspace} 补齐缺失目录与默认配置。"]
     if errors:
-        remediation.append("按错误提示修复 TOML 语法或必需配置段后重新执行 emberlab doctor。")
+        remediation.append("请以 UTF-8 保存并按错误提示修复 TOML 语法、字段类型或版本号后重试。")
     summary = (
         "；".join(errors)
         if errors
@@ -258,6 +350,21 @@ def _check_project(workspace: Path) -> CheckResult:
     )
 
 
+def _skipped_bridge_for_missing_httpx() -> CheckResult:
+    """构造缺少 httpx 时跳过在线探活的结构化诊断结果。"""
+    return CheckResult(
+        name="workspace_bridge",
+        status="warn",
+        summary="缺少 httpx 依赖，已跳过 EmberProbe 工作区在线探活。",
+        missing=("httpx",),
+        remediation=(
+            "执行 uv sync --locked 安装缺失依赖后重新运行 emberlab doctor。",
+            "补装依赖前离线与在线分析均不可用。",
+        ),
+        details={"code": "BRIDGE_DEPENDENCY_MISSING"},
+    )
+
+
 def diagnose(
     workspace: Path | str,
     *,
@@ -265,16 +372,21 @@ def diagnose(
     bridge: BridgeProbe | None = None,
 ) -> DiagnosticReport:
     """执行只读环境、工程配置与 EmberProbe 工作区连接诊断。"""
-    from emberlab.bridge import EmberProbeBridgeProbe
-
     workspace_path = Path(workspace).expanduser().resolve()
     active_runtime = runtime or SystemRuntimeProbe()
-    active_bridge = bridge or EmberProbeBridgeProbe()
 
     python_check = _check_python(active_runtime)
     deps_check = _check_dependencies(active_runtime)
     project_check = _check_project(workspace_path)
-    bridge_check = active_bridge.check(workspace_path)
+
+    if bridge is not None:
+        bridge_check = bridge.check(workspace_path)
+    elif "httpx" in deps_check.missing:
+        bridge_check = _skipped_bridge_for_missing_httpx()
+    else:
+        from emberlab.bridge import EmberProbeBridgeProbe
+
+        bridge_check = EmberProbeBridgeProbe().check(workspace_path)
 
     offline_ready = (
         python_check.status == "ok"

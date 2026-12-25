@@ -125,3 +125,88 @@ def test_diagnose_rejects_file_path_as_workspace(tmp_path: Path) -> None:
     assert "目录" in project_check.summary
     assert all("emberlab init" not in tip for tip in project_check.remediation)
 
+
+def test_diagnose_handles_non_utf8_and_invalid_schema_configs(tmp_path: Path) -> None:
+    """非 UTF-8 编码、错误字段类型与不兼容 schema_version 均应输出结构化错误而非崩溃。"""
+    emberlab.init_project(tmp_path)
+    (tmp_path / "emberlab" / "lab.toml").write_bytes(b"\xff\xfe[project]\n")
+
+    non_utf8_report = emberlab.diagnose(tmp_path)
+    assert non_utf8_report.offline_ready is False
+    non_utf8_project = {item.name: item for item in non_utf8_report.checks}["project"]
+    assert non_utf8_project.status == "error"
+    assert "lab.toml" in non_utf8_project.missing
+    assert "UTF-8" in non_utf8_project.summary
+    assert non_utf8_project.remediation
+
+    emberlab.init_project(tmp_path, force=True)
+    (tmp_path / "emberlab" / "channels.toml").write_text(
+        "schema_version = 1\nchannels = 4\n",
+        encoding="utf-8",
+    )
+    bad_channels_report = emberlab.diagnose(tmp_path)
+    assert bad_channels_report.offline_ready is False
+    bad_channels = {item.name: item for item in bad_channels_report.checks}["project"]
+    assert bad_channels.status == "error"
+    assert "channels.toml:channels" in bad_channels.missing
+
+    emberlab.init_project(tmp_path, force=True)
+    (tmp_path / "emberlab" / "lab.toml").write_text(
+        '[project]\nschema_version = 2\nname = "demo"\n[cache]\nmax_memory_mb = 256\n[paths]\n',
+        encoding="utf-8",
+    )
+    bad_version_report = emberlab.diagnose(tmp_path)
+    assert bad_version_report.offline_ready is False
+    bad_version = {item.name: item for item in bad_version_report.checks}["project"]
+    assert bad_version.status == "error"
+    assert "lab.toml:project.schema_version" in bad_version.missing
+
+
+def test_doctor_subprocess_without_httpx_reports_structured_json(tmp_path: Path) -> None:
+    """运行环境无法导入 httpx 时，doctor --json 应返回结构化缺项而非抛 ModuleNotFoundError。"""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    emberlab.init_project(tmp_path)
+    script = (
+        "import importlib.abc, importlib.metadata, sys\n"
+        "class _BlockHttpx(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'httpx' or fullname.startswith('httpx.'):\n"
+        "            raise ModuleNotFoundError(\"No module named 'httpx'\")\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockHttpx())\n"
+        "_orig_version = importlib.metadata.version\n"
+        "def _patched_version(name):\n"
+        "    if name == 'httpx':\n"
+        "        raise importlib.metadata.PackageNotFoundError(name)\n"
+        "    return _orig_version(name)\n"
+        "importlib.metadata.version = _patched_version\n"
+        "from emberlab.cli import main\n"
+        "raise SystemExit(main(['doctor', sys.argv[1], '--json']))\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env=env,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+
+    assert proc.returncode == 1
+    assert "ModuleNotFoundError" not in proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["offline_ready"] is False
+    checks = {item["name"]: item for item in payload["checks"]}
+    assert checks["dependencies"]["status"] == "error"
+    assert "httpx" in checks["dependencies"]["missing"]
+    assert checks["workspace_bridge"]["status"] == "warn"
+    assert checks["workspace_bridge"]["remediation"]
+
+
