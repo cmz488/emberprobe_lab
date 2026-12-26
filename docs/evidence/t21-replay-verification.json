@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-26T05:58:31.770966+00:00",
+  "platform": "Linux 7.3.9-arch1-1 (x86_64)",
+  "python_version": "3.12.12",
+  "hardware_executed": false,
+  "real_credentials_used": false,
+  "isolated_temp_projects_only": true,
+  "passed": true,
+  "checks": {
+    "stop_wipe_cache_delete_sources_replay_matched": true,
+    "parent_dir_sha256_unchanged": true,
+    "parent_child_lineage_preserved": true,
+    "missing_materials_blocked_and_listed": true,
+    "tampered_code_blocked_without_execution": true,
+    "unauthorized_project_rejected": "PROJECT_NOT_AUTHORIZED",
+    "hardware_access_allowed": false,
+    "blocked_hardware_attempts": 0,
+    "numeric_items_verified": 2
+  },
+  "unverified_items": [
+    "真实 MCU 与普通传感器在真实 EmberProbe 在线采样后的 A7 实机离线重放（模拟与离线录制副本不等于实测）。"
+  ]
+}

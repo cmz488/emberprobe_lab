@@ -2324,6 +2324,9 @@ def probe_bridge_realtime_capability(
     transport: Any = None,
 ) -> BridgeRealtimeCapability:
     """向已发现的 Bridge 端点查询 capabilities 并评估实时增量能力（绝不回退 CSV 轮询）。"""
+    from emberlab._offline_guard import assert_hardware_allowed
+
+    assert_hardware_allowed("probe_bridge_realtime_capability", target=descriptor.endpoint)
     import httpx
 
     headers = {

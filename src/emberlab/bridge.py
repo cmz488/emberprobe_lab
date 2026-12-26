@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from emberlab._offline_guard import assert_hardware_allowed
 from emberlab.doctor import CheckResult
 
 CLIENT_PROTOCOL = 2
@@ -539,11 +540,13 @@ class EmberProbeBridgeProbe:
 
     def locate(self, workspace: Path | str) -> BridgeDescriptor | CheckResult:
         """定位指定工作区对应的 EmberProbe Agent Bridge 端点或返回结构化诊断。"""
+        assert_hardware_allowed("EmberProbeBridgeProbe.locate", target=str(workspace))
         resolved = Path(workspace).expanduser().resolve()
         return self._locate(resolved)
 
     def check(self, workspace: Path) -> CheckResult:
         """定位当前工作区对应的 EmberProbe Bridge 并执行只读 config.get 探活。"""
+        assert_hardware_allowed("EmberProbeBridgeProbe.check", target=str(workspace))
         located = self._locate(workspace)
         if isinstance(located, CheckResult):
             return located

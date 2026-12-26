@@ -37,6 +37,7 @@ from emberlab._kernel_launcher import (
     RUNTIME_BOUNDARY_ENV,
     WORKSPACE_BOUNDARY_ENV,
 )
+from emberlab._run_runtime import BLOCKED_ATTEMPTS_FILENAME
 from emberlab.isolation import (
     DEFAULT_MAX_OUTPUT_CHARS,
     BoundaryViolationError,
@@ -63,6 +64,13 @@ from emberlab.kernel_backend import (
     canonical_workspace_path,
     workspace_key,
     write_private_json_atomic,
+)
+from emberlab.replay import (
+    ReplayToleranceConfig,
+    _inspect_parent_run,
+    finalize_executed_replay,
+    prepare_replay_run,
+    solidify_non_executing_replay,
 )
 from emberlab.run_store import (
     PreparedRun,
@@ -1702,6 +1710,252 @@ class ProjectKernelBackend:
         finally:
             self._execute_lock.release()
 
+    def _build_replay_exec_code(self, prepared: PreparedRun) -> str:
+        """构造在隔离命名空间与离线硬件守卫下执行固化快照的 Kernel 调用代码。"""
+        input_path = (
+            str(prepared.run_dir / prepared.input_info.recording_file)
+            if prepared.input_info.present and prepared.input_info.recording_file
+            else None
+        )
+        parquet_path = (
+            str(prepared.run_dir / prepared.input_info.parquet_file)
+            if prepared.input_info.present and prepared.input_info.parquet_file
+            else None
+        )
+        snap_path = str(prepared.run_dir / prepared.code_info.snapshot_file)
+        payload = {
+            "run_id": prepared.run_id,
+            "workspace": str(prepared.workspace),
+            "run_dir": str(prepared.run_dir),
+            "figures_dir": str(prepared.run_dir / "figures"),
+            "config": dict(prepared.config_info.user_config),
+            "selection": dict(prepared.input_info.selection),
+            "input_path": input_path,
+            "parquet_path": parquet_path,
+            "script_path": snap_path,
+            "parent_run_id": prepared.parent_run_id,
+            "snapshot_dir": str(prepared.run_dir / "snapshot"),
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        return (
+            "import json as _el_json\n"
+            "from emberlab import _run_runtime as _el_rt\n"
+            f"_el_rt.run_replay_code({prepared.code_text!r}, {snap_path!r}, "
+            f"_el_json.loads({payload_json!r}))\n"
+        )
+
+    def _consume_blocked_attempts(self, run_dir: Path) -> tuple[dict[str, str], ...]:
+        """读取并清理离线重放守卫落盘的拦截记录文件。"""
+        path = run_dir / BLOCKED_ATTEMPTS_FILENAME
+        if not path.is_file() or path.is_symlink():
+            return ()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw = []
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        if not isinstance(raw, list):
+            return ()
+        return tuple(
+            {
+                "operation": str(item.get("operation") or ""),
+                "target": redact_text(str(item.get("target") or ""), extra_secrets=(self.token,)),
+            }
+            for item in raw
+            if isinstance(item, dict)
+        )
+
+    def _replay_run_locked(
+        self,
+        policy: ExecutionPolicy,
+        parent: Any,
+        materials: Any,
+        tolerance: ReplayToleranceConfig,
+        experiment_name: str | None,
+        exec_id: str,
+        timeout_s: float,
+        start_ts: float,
+    ) -> dict[str, object]:
+        """在持有执行锁下准备重放目录、以离线隔离命名空间执行并落盘差异报告。"""
+        km, client, kernel_id, kernel_gen = self._begin_execution(exec_id)
+        prepared: PreparedRun | None = None
+        collector: _ExecutionCollector | None = None
+        timed_out = False
+        aborted = False
+        setup_exc: Exception | None = None
+        try:
+            prepared = prepare_replay_run(
+                policy,
+                parent,
+                backend_id=self.backend_id,
+                kernel_id=kernel_id,
+                kernel_generation=kernel_gen,
+                experiment_name=experiment_name,
+            )
+            _drain_channel(client.get_iopub_msg)
+            _drain_channel(client.get_shell_msg)
+            msg_id = client.execute(
+                self._build_replay_exec_code(prepared),
+                store_history=False,
+                allow_stdin=False,
+            )
+            collector = _ExecutionCollector(
+                msg_id,
+                max_output_chars=policy.limits.max_output_chars,
+            )
+            timed_out, aborted = self._poll_execution(
+                client,
+                km,
+                collector,
+                deadline=time.monotonic() + timeout_s,
+            )
+        except Exception as exc:
+            if prepared is None:
+                raise
+            setup_exc = exc
+        finally:
+            ec = collector.execution_count if collector is not None else None
+            self._finish_execution(exec_id, kernel_gen, ec)
+
+        blocked_attempts = self._consume_blocked_attempts(prepared.run_dir)
+        exec_dict = self._build_exec_result_dict(
+            policy=policy,
+            exec_id=exec_id,
+            kernel_id=kernel_id,
+            kernel_gen=kernel_gen,
+            start_ts=start_ts,
+            collector=collector,
+            timed_out=timed_out,
+            aborted=aborted,
+            setup_exc=setup_exc,
+        )
+        replay_res = finalize_executed_replay(
+            prepared,
+            parent,
+            materials,
+            exec_dict,
+            tolerance=tolerance,
+            blocked_attempts=blocked_attempts,
+        )
+        return self._audit_and_return_replay(parent, replay_res, blocked_attempts)
+
+    def _audit_and_return_replay(
+        self,
+        parent: Any,
+        replay_res: Any,
+        blocked_attempts: tuple[dict[str, str], ...],
+    ) -> dict[str, object]:
+        """写入脱敏的离线重放审计日志并返回序列化结果。"""
+        audit_code = (
+            "OFFLINE_REPLAY_HARDWARE_BLOCKED"
+            if blocked_attempts
+            else replay_res.verdict.upper()
+        )
+        self.audit.record(
+            "replay_run",
+            outcome="rejected" if blocked_attempts else "allowed",
+            code=audit_code,
+            target=parent.run_id,
+            summary=replay_res.summary,
+            details={
+                "parent_run_id": parent.run_id,
+                "replay_run_id": replay_res.replay_run_id,
+                "verdict": replay_res.verdict,
+                "within_tolerance": replay_res.within_tolerance,
+                "blocked_hardware_attempts": len(blocked_attempts),
+            },
+        )
+        return replay_res.to_dict()
+
+    def replay_run(self, body: dict[str, Any]) -> dict[str, object]:
+        """校验工程权限与父运行持久副本完整性后，执行离线重放并生成差异报告。"""
+        parent_run_id = body.get("parent_run_id")
+        if not isinstance(parent_run_id, str) or not parent_run_id.strip():
+            raise ValueError("parent_run_id 必须为非空字符串。")
+        policy = self._refresh_policy()
+        tolerance = ReplayToleranceConfig.from_mapping(body.get("tolerance"))
+        require_input = bool(body.get("require_input", False))
+        reexecute_incomplete = bool(body.get("reexecute_incomplete", False))
+        raw_name = body.get("experiment_name")
+        experiment_name = str(raw_name) if isinstance(raw_name, str) and raw_name.strip() else None
+
+        raw_timeout = body.get("timeout_s")
+        timeout_s = (
+            min(DEFAULT_EXECUTE_TIMEOUT_S, policy.limits.max_execute_timeout_s)
+            if raw_timeout is None
+            else _parse_positive_timeout(raw_timeout, DEFAULT_EXECUTE_TIMEOUT_S)
+        )
+
+        parent, materials = _inspect_parent_run(
+            policy,
+            parent_run_id,
+            require_input=require_input,
+        )
+        if not materials.intact:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="tampered",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+        if not materials.complete:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="missing_materials",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+        if parent.status in ("interrupted", "timeout", "running") and not reexecute_incomplete:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="incomplete_parent_preserved",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+
+        code_text = parent.read_code_snapshot()
+        self._validate_execute_limits(
+            policy,
+            code=code_text,
+            timeout_s=timeout_s,
+            is_script=(parent.mode == "script"),
+        )
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
+        exec_id = f"exec-{uuid.uuid4().hex[:12]}"
+        if not self._execute_lock.acquire(timeout=timeout_s):
+            raise KernelBusyTimeoutError(
+                f"持久化 Kernel 正忙于其他前台计算，排队等待超过 {timeout_s:.2f}s，"
+                "已取消本次重放且未创建新运行。"
+            )
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KernelBusyTimeoutError(
+                    f"持久化 Kernel 排队耗尽请求期限（{timeout_s:.2f}s），"
+                    "已取消本次重放且未创建新运行。"
+                )
+            return self._replay_run_locked(
+                policy,
+                parent,
+                materials,
+                tolerance,
+                experiment_name,
+                exec_id,
+                remaining,
+                start_ts,
+            )
+        finally:
+            self._execute_lock.release()
+
     def list_runs_payload(self) -> dict[str, object]:
         """只读返回当前工程全部固化运行摘要列表。"""
         return {"runs": [item.to_dict() for item in list_runs(self.workspace)]}
@@ -2416,6 +2670,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             )
         if path == "/v1/runs/submit":
             return backend.submit_run(body)
+        if path == "/v1/runs/replay":
+            return backend.replay_run(body)
         if path == "/v1/tasks":
             return backend.submit_task(
                 code=body.get("code"),

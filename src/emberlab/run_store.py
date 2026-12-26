@@ -43,6 +43,7 @@ from emberlab.project import PROJECT_DIR_NAME
 from emberlab.window import DataStream
 
 RUN_RECORD_SCHEMA_VERSION = 1
+INTEGRITY_MANIFEST_FILENAME = "integrity.json"
 MAX_SCRIPT_BYTES = 2 * 1024 * 1024
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -347,11 +348,13 @@ class RunSummary:
     duration_ms: float | None
     has_error: bool
     summary: str
+    parent_run_id: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的字典。"""
         return {
             "run_id": self.run_id,
+            "parent_run_id": self.parent_run_id,
             "execution_id": self.execution_id,
             "mode": self.mode,
             "status": self.status,
@@ -401,6 +404,8 @@ class SolidifiedRunResult:
     figures: tuple[FigureArtifact, ...]
     events: tuple[RunEvent, ...]
     summary: str
+    parent_run_id: str | None = None
+    replay_metadata: dict[str, object] | None = None
 
     def read_code_snapshot(self) -> str:
         """只读读取本次运行固化的代码副本内容（绝不执行代码并校验路径边界）。"""
@@ -439,6 +444,7 @@ class SolidifiedRunResult:
         return {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
+            "parent_run_id": self.parent_run_id,
             "execution_id": self.execution_id,
             "mode": self.mode,
             "status": self.status,
@@ -466,6 +472,9 @@ class SolidifiedRunResult:
             "input": self.input.to_dict(),
             "figures": [item.to_dict() for item in self.figures],
             "events": [ev.to_dict() for ev in self.events],
+            "replay": (
+                dict(self.replay_metadata) if self.replay_metadata is not None else None
+            ),
             "summary": self.summary,
         }
 
@@ -513,6 +522,8 @@ class PreparedRun:
     dep_info: DependencySnapshotInfo
     input_info: InputSnapshotInfo
     events: tuple[RunEvent, ...]
+    parent_run_id: str | None = None
+    replay_metadata: dict[str, object] | None = None
 
 
 def validate_run_id(run_id: str) -> str:
@@ -1291,11 +1302,34 @@ def _parse_exec_error(raw_err: object) -> KernelExecutionError | None:
     )
 
 
+def write_run_integrity_manifest(run_dir: Path) -> dict[str, object]:
+    """扫描运行目录内全部固化文件并原子写入 integrity.json 供离线重放防篡改核验。"""
+    files: dict[str, dict[str, object]] = {}
+    for item in sorted(run_dir.rglob("*")):
+        if not item.is_file() or item.is_symlink():
+            continue
+        rel = item.relative_to(run_dir).as_posix()
+        if rel == INTEGRITY_MANIFEST_FILENAME or item.name.startswith("."):
+            continue
+        files[rel] = {
+            "sha256": _sha256_file(item),
+            "size_bytes": item.stat().st_size,
+        }
+    manifest: dict[str, object] = {
+        "schema_version": RUN_RECORD_SCHEMA_VERSION,
+        "files": files,
+    }
+    _atomic_write_json(run_dir / INTEGRITY_MANIFEST_FILENAME, manifest)
+    return manifest
+
+
 def finalize_solidified_run(
     prepared: PreparedRun,
     exec_result: Mapping[str, object],
+    *,
+    replay_metadata: Mapping[str, object] | None = None,
 ) -> SolidifiedRunResult:
-    """在执行结束（含异常、中断或超时）后落盘日志、结果、图表与终态 metadata.json。"""
+    """在执行结束（含异常、中断或超时）后落盘日志、结果、图表、终态元数据与完整性清单。"""
     run_dir = prepared.run_dir
     finished_at = _utc_now_iso()
     status = _map_exec_status(str(exec_result.get("status") or "error"))
@@ -1311,6 +1345,11 @@ def finalize_solidified_run(
     truncated = bool(exec_result.get("truncated", False))
     error = _parse_exec_error(exec_result.get("error"))
     summary = str(exec_result.get("summary") or f"运行结束（状态：{status}）。")
+    effective_replay = (
+        dict(replay_metadata)
+        if replay_metadata is not None
+        else (dict(prepared.replay_metadata) if prepared.replay_metadata is not None else None)
+    )
 
     _atomic_write_bytes(run_dir / "logs" / "stdout.txt", stdout_text.encode("utf-8"))
     _atomic_write_bytes(run_dir / "logs" / "stderr.txt", stderr_text.encode("utf-8"))
@@ -1327,6 +1366,7 @@ def finalize_solidified_run(
 
     exec_log_payload = {
         "run_id": prepared.run_id,
+        "parent_run_id": prepared.parent_run_id,
         "execution_id": exec_id,
         "status": status,
         "kernel_id": prepared.kernel_id,
@@ -1344,6 +1384,7 @@ def finalize_solidified_run(
     results_payload = {
         "schema_version": RUN_RECORD_SCHEMA_VERSION,
         "run_id": prepared.run_id,
+        "parent_run_id": prepared.parent_run_id,
         "execution_id": exec_id,
         "status": status,
         "experiment_name": prepared.experiment_name,
@@ -1361,6 +1402,7 @@ def finalize_solidified_run(
     final_meta = {
         "schema_version": RUN_RECORD_SCHEMA_VERSION,
         "run_id": prepared.run_id,
+        "parent_run_id": prepared.parent_run_id,
         "execution_id": exec_id,
         "mode": prepared.mode,
         "status": status,
@@ -1384,17 +1426,21 @@ def finalize_solidified_run(
             "stdout_file": "logs/stdout.txt",
             "stderr_file": "logs/stderr.txt",
             "execution_log_file": "logs/execution.json",
+            "integrity_file": INTEGRITY_MANIFEST_FILENAME,
             "figures": [item.to_dict() for item in figures],
         },
         "events": [ev.to_dict() for ev in all_events],
+        "replay": effective_replay,
         "error": error.to_dict() if error is not None else None,
         "summary": summary,
     }
     _atomic_write_json(run_dir / "metadata.json", final_meta)
+    write_run_integrity_manifest(run_dir)
 
     return SolidifiedRunResult(
         schema_version=RUN_RECORD_SCHEMA_VERSION,
         run_id=prepared.run_id,
+        parent_run_id=prepared.parent_run_id,
         execution_id=exec_id,
         mode=prepared.mode,
         status=status,
@@ -1422,6 +1468,7 @@ def finalize_solidified_run(
         input=prepared.input_info,
         figures=figures,
         events=all_events,
+        replay_metadata=effective_replay,
         summary=summary,
     )
 
@@ -1459,6 +1506,11 @@ def _validate_record_artifact_paths(run_dir: Path, record: SolidifiedRunResult) 
 
     for idx, fig in enumerate(record.figures):
         _resolve_safe_run_subpath(run_dir, fig.path, f"figures[{idx}].path")
+
+    if isinstance(record.replay_metadata, Mapping):
+        report_rel = record.replay_metadata.get("report_file")
+        if isinstance(report_rel, str):
+            _resolve_safe_run_subpath(run_dir, report_rel, "replay.report_file")
 
 
 def _parse_solidified_run_fields(data: Mapping[str, Any]) -> SolidifiedRunResult:
@@ -1507,9 +1559,15 @@ def _parse_solidified_run_fields(data: Mapping[str, Any]) -> SolidifiedRunResult
         )
         for ev in raw_events
     )
+    raw_parent = data.get("parent_run_id")
+    parent_run_id = validate_run_id(str(raw_parent)) if raw_parent is not None else None
+    raw_replay = data.get("replay")
+    replay_meta = dict(raw_replay) if isinstance(raw_replay, Mapping) else None
+
     return SolidifiedRunResult(
         schema_version=int(data.get("schema_version", RUN_RECORD_SCHEMA_VERSION)),
         run_id=str(data["run_id"]),
+        parent_run_id=parent_run_id,
         execution_id=str(data["execution_id"]) if data.get("execution_id") else None,
         mode=mode,
         status=status,
@@ -1585,6 +1643,7 @@ def _parse_solidified_run_fields(data: Mapping[str, Any]) -> SolidifiedRunResult
         ),
         figures=figures,
         events=events,
+        replay_metadata=replay_meta,
         summary=str(data.get("summary") or ""),
     )
 
@@ -1648,8 +1707,11 @@ def _try_read_run_summary(run_dir: Path) -> RunSummary | None:
         code_meta = meta.get("code") or {}
         inp_meta = meta.get("input") or {}
         raw_dur = meta.get("duration_ms")
+        raw_parent = meta.get("parent_run_id")
+        parent_id = validate_run_id(str(raw_parent)) if raw_parent is not None else None
         return RunSummary(
             run_id=str(meta["run_id"]),
+            parent_run_id=parent_id,
             execution_id=str(meta["execution_id"]) if meta.get("execution_id") else None,
             mode=meta["mode"],
             status=meta["status"],
