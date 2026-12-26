@@ -58,6 +58,7 @@ from emberlab.run_store import (
     prepare_solidified_run,
     validate_submission,
 )
+from emberlab.stream_resilience import RecoveryConfirmationRequiredError
 
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -1382,6 +1383,13 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         except TaskConflictError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, exc.code, str(exc))
+            return
+        except RecoveryConfirmationRequiredError as exc:
+            self._send_error_json(
+                HTTPStatus.CONFLICT,
+                "RECOVERY_CONFIRMATION_REQUIRED",
+                str(exc),
+            )
             return
         except KernelBusyTimeoutError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))

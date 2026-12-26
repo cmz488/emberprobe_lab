@@ -234,15 +234,45 @@ class _LocalLoopbackBridge:
                 },
             }
         if method == "watch.list":
-            return {"ok": True, "result": {"items": ["motor.speed", "sensor.raw"]}}
+            return {
+                "ok": True,
+                "result": {
+                    "sidebar": [
+                        {"name": "motor.speed", "displayName": "电机转速", "type": "float64"},
+                        {"name": "sensor.raw", "type": "uint16"},
+                    ],
+                    "chart": {"panelId": "panel-1", "variables": ["motor.speed"]},
+                },
+            }
         if method == "chart.panels.list":
-            return {"ok": True, "result": {"panels": [{"id": "p1", "channels": ["motor.speed"]}]}}
+            return {
+                "ok": True,
+                "result": {
+                    "focusedPanelId": "panel-1",
+                    "panels": [
+                        {
+                            "panelId": "panel-1",
+                            "title": "Live Watch",
+                            "visible": True,
+                            "ready": True,
+                        }
+                    ],
+                },
+            }
         if method == "chart.history.status":
             return {
                 "ok": True,
                 "result": {
+                    "panelId": "panel-1",
                     "historyRevision": 0,
-                    "series": [{"variable": "motor.speed", "earliestTime": 1.0, "sampleCount": 3}],
+                    "active": True,
+                    "rows": 42,
+                    "bytes": 4096,
+                    "variables": ["motor.speed"],
+                    "firstTimestampMs": 1000.0,
+                    "lastTimestampMs": 5000.0,
+                    "error": None,
+                    "limitReached": False,
                 },
             }
         if method == "sampling.status":
@@ -250,8 +280,7 @@ class _LocalLoopbackBridge:
                 "ok": True,
                 "result": {
                     "running": True,
-                    "sessionId": self.session_id,
-                    "firmware": self.firmware,
+                    "session": {"id": self.session_id},
                 },
             }
         return None
@@ -486,8 +515,8 @@ def _execute_takeover_scenario(
         "    vals = window.series['speed'].to_numpy(valid_only=True)['values']\n"
         "    return {'version': 'v1', 'mean_speed': round(float(vals.mean()), 4)}\n"
     )
-    script_path.write_text(v1_code, encoding="utf-8")
-    v1_sha = hashlib.sha256(v1_code.encode("utf-8")).hexdigest()
+    script_path.write_text(v1_code, encoding="utf-8", newline="\n")
+    v1_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
 
     fail_script = ws / "emberlab" / "scripts" / "fail_task.py"
     fail_script.write_text(
@@ -636,8 +665,14 @@ def _execute_takeover_scenario(
         "variable_inspection": {
             "bridge_connected": inspect_data["bridge_connected"],
             "realtime_capable": inspect_data["realtime_capable"],
+            "active_session_id": inspect_data["active_session_id"],
+            "firmware_not_fabricated": inspect_data["firmware"] is None,
             "invoked_readonly_methods": inspect_data["invoked_readonly_methods"],
             "variable_count": len(inspect_data["variables"]),
+            "motor_speed": next(
+                (v for v in inspect_data["variables"] if v["variable"] == "motor.speed"),
+                None,
+            ),
         },
         "takeover_checks": {
             "human_read_agent_kernel_context": ctx_stdout == "agent_context_ok",

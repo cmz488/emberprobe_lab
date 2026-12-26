@@ -6,6 +6,7 @@ import contextlib
 import copy
 import inspect
 import json
+import math
 import shutil
 import threading
 import traceback as tb_module
@@ -70,6 +71,30 @@ class TaskConflictError(RuntimeError):
 
 class TaskNotFoundError(KeyError):
     """指定 task_id 在工程内不存在时抛出的异常（映射为 HTTP 404）。"""
+
+
+def _require_pos_int(value: object, label: str) -> int:
+    """校验并返回非布尔正整数。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{label} 必须为正整数。")
+    return value
+
+
+def _require_nonneg_int(value: object, label: str) -> int:
+    """校验并返回非布尔非负整数。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} 必须为非负整数。")
+    return value
+
+
+def _require_pos_float(value: object, label: str) -> float:
+    """校验并返回非布尔正有限浮点数。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} 必须为正有限数值。")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{label} 必须为正有限数值。")
+    return numeric
 
 
 def _format_exception_error(exc: BaseException) -> BackgroundTaskError:
@@ -563,6 +588,12 @@ class _ManagedBackgroundTask:
                 self._captured_error = _format_exception_error(exc)
                 raise
 
+        policy = StreamPolicyConfig(
+            gap_policy=self.gap_policy,
+            batch_size=self.batch_size,
+            window_size=self.window_size,
+            stale_after_s=self.stale_after_s,
+        )
         probe = EmberProbeBridgeProbe(instance=self.bridge_instance)
         stream = open_live_stream(
             channels=list(self.channels),
@@ -571,25 +602,24 @@ class _ManagedBackgroundTask:
             consumer_id=f"emberlab-{self.task_id}",
             probe=probe,
         )
-        coord = LiveStreamTaskCoordinator(stream)
-        policy = StreamPolicyConfig(
-            gap_policy=self.gap_policy,
-            batch_size=self.batch_size,
-            window_size=self.window_size,
-            stale_after_s=self.stale_after_s,
-        )
-        inner_id = coord.register_task(
-            self.name,
-            policy,
-            task_id=self.task_id,
-            analyzer=_guarded_analyzer,
-        )
-        with self._lock:
-            self._coordinator = coord
-            self._coord_task_id = inner_id
-            self._sync_from_coordinator_unlocked()
-            self._persist_unlocked()
-            detail = self._build_detail_unlocked()
+        try:
+            coord = LiveStreamTaskCoordinator(stream)
+            inner_id = coord.register_task(
+                self.name,
+                policy,
+                task_id=self.task_id,
+                analyzer=_guarded_analyzer,
+            )
+            with self._lock:
+                self._coordinator = coord
+                self._coord_task_id = inner_id
+                self._sync_from_coordinator_unlocked()
+                self._persist_unlocked()
+                detail = self._build_detail_unlocked()
+        except Exception:
+            with contextlib.suppress(Exception):
+                stream.close()
+            raise
 
         worker = threading.Thread(
             target=self._run_live_loop,
@@ -938,46 +968,82 @@ class _ManagedBackgroundTask:
         self._persist_unlocked()
         return (rec, self._build_detail_unlocked())
 
+    def _validate_recovery_inputs_locked(
+        self,
+        *,
+        expected_session_id: str,
+        expected_firmware: str | None,
+    ) -> tuple[BackgroundTaskState, LiveStreamTaskCoordinator, dict[str, object]]:
+        """在开新流前校验待确认状态与人工显式提供的会话/固件核对参数。"""
+        prev = self._state
+        coord = self._coordinator
+        pending = self._pending_confirmation
+        if prev != "awaiting_reconfirm" or coord is None or pending is None:
+            raise TaskConflictError(
+                f"任务 {self.task_id} 当前状态为 {prev}，不存在待确认的跨会话恢复请求。",
+                code="NO_PENDING_RECOVERY",
+            )
+        if not expected_session_id.strip():
+            raise TaskConflictError(
+                "confirm_recovery 必须由人工显式提供 expected_session_id 进行核对。",
+                code="RECOVERY_CONFIRMATION_REQUIRED",
+            )
+        pending_sess = pending.get("expected_new_session_id")
+        if (
+            isinstance(pending_sess, str)
+            and pending_sess.strip()
+            and pending_sess.strip() != expected_session_id.strip()
+        ):
+            raise TaskConflictError(
+                f"人工核对的 expected_session_id ({expected_session_id}) 与上游新会话 "
+                f"({pending_sess}) 不一致，已拒绝恢复。",
+                code="RECOVERY_CONFIRMATION_REQUIRED",
+            )
+        prev_fw = pending.get("previous_firmware")
+        new_fw = pending.get("expected_new_firmware")
+        fw_changed = pending.get("trigger") == "firmware_changed" or (
+            isinstance(new_fw, str) and new_fw != prev_fw
+        )
+        if fw_changed and expected_firmware is None:
+            raise TaskConflictError(
+                "检测到固件变更，confirm_recovery 必须由人工显式提供 expected_firmware 进行核对。",
+                code="RECOVERY_CONFIRMATION_REQUIRED",
+            )
+        return (prev, coord, pending)
+
     def confirm_recovery(
         self,
         *,
         confirmed_by: str,
         note: str,
-        expected_session_id: str | None,
+        expected_session_id: str,
         expected_firmware: str | None,
         bridge_instance: str | None,
     ) -> dict[str, object]:
         """人工明确核对新旧会话/固件后建立新订阅并开启独立分段恢复任务。"""
+        clean_session = expected_session_id.strip() if isinstance(expected_session_id, str) else ""
         with self._lock:
-            prev = self._state
-            coord = self._coordinator
-            pending = self._pending_confirmation
-            if prev != "awaiting_reconfirm" or coord is None or pending is None:
-                raise TaskConflictError(
-                    f"任务 {self.task_id} 当前状态为 {prev}，不存在待确认的跨会话恢复请求。",
-                    code="NO_PENDING_RECOVERY",
-                )
+            prev, coord, _pending = self._validate_recovery_inputs_locked(
+                expected_session_id=clean_session,
+                expected_firmware=expected_firmware,
+            )
             target_instance = bridge_instance or self.bridge_instance
-            suggested = pending.get("expected_new_session_id")
-            fallback_sess = str(suggested) if isinstance(suggested, str) and suggested else None
-            resolved_expected_session = expected_session_id or fallback_sess
 
         probe = EmberProbeBridgeProbe(instance=target_instance)
         new_stream: LiveDataStream = open_live_stream(
             channels=list(self.channels),
             workspace=self.workspace,
-            expected_session_id=resolved_expected_session,
+            expected_session_id=clean_session,
             consumer_id=f"emberlab-{self.task_id}",
             probe=probe,
         )
-        session_for_confirm = resolved_expected_session or new_stream.session.session_id
         try:
             with self._lock:
                 rec, detail = self._apply_recovery_locked(
                     coord,
                     new_stream,
                     confirmed_by=confirmed_by,
-                    session_for_confirm=session_for_confirm,
+                    session_for_confirm=clean_session,
                     expected_firmware=expected_firmware,
                     note=note,
                 )
@@ -1158,6 +1224,31 @@ class ProjectTaskManager:
             raise ValueError("config 必须为对象。")
         user_config = _json_safe_mapping(raw_cfg, "config")
 
+        batch_raw = 1 if body.get("batch_size") is None else body["batch_size"]
+        batch_size = _require_pos_int(batch_raw, "batch_size")
+        raw_win = body.get("window_size")
+        window_size = None if raw_win is None else _require_pos_int(raw_win, "window_size")
+        raw_stale = body.get("stale_after_s")
+        stale_after_s = (
+            None if raw_stale is None else _require_pos_float(raw_stale, "stale_after_s")
+        )
+        raw_poll = (
+            DEFAULT_TASK_POLL_INTERVAL_S
+            if body.get("poll_interval_s") is None
+            else body["poll_interval_s"]
+        )
+        poll_interval_s = _require_pos_float(raw_poll, "poll_interval_s")
+        raw_pull_ms = (
+            DEFAULT_TASK_PULL_TIMEOUT_MS
+            if body.get("pull_timeout_ms") is None
+            else body["pull_timeout_ms"]
+        )
+        pull_timeout_ms = _require_nonneg_int(raw_pull_ms, "pull_timeout_ms")
+        raw_max_res = (
+            DEFAULT_TASK_MAX_RESULTS if body.get("max_results") is None else body["max_results"]
+        )
+        max_results = _require_pos_int(raw_max_res, "max_results")
+
         return {
             "name": str(body.get("name") or "").strip() or Path(rel_script).stem,
             "mode": mode,
@@ -1168,18 +1259,14 @@ class ProjectTaskManager:
             "input_path": resolved_input,
             "channels": channels,
             "user_config": user_config,
-            "batch_size": int(body.get("batch_size") or 1),
-            "window_size": body.get("window_size"),
-            "stale_after_s": body.get("stale_after_s"),
-            "poll_interval_s": float(body.get("poll_interval_s") or DEFAULT_TASK_POLL_INTERVAL_S),
-            "pull_timeout_ms": int(
-                DEFAULT_TASK_PULL_TIMEOUT_MS
-                if body.get("pull_timeout_ms") is None
-                else body["pull_timeout_ms"]
-            ),
+            "batch_size": batch_size,
+            "window_size": window_size,
+            "stale_after_s": stale_after_s,
+            "poll_interval_s": poll_interval_s,
+            "pull_timeout_ms": pull_timeout_ms,
             "bridge_instance": body.get("bridge_instance"),
             "expected_session_id": body.get("expected_session_id"),
-            "max_results": int(body.get("max_results") or DEFAULT_TASK_MAX_RESULTS),
+            "max_results": max_results,
         }
 
     def submit_task(self, body: Mapping[str, Any]) -> dict[str, object]:
@@ -1313,17 +1400,21 @@ class ProjectTaskManager:
         confirmed_by = str(body.get("confirmed_by") or "").strip()
         if not confirmed_by:
             raise ValueError("confirm_recovery 必须提供非空 confirmed_by 确认人标识。")
+        raw_sess = body.get("expected_session_id")
+        if not isinstance(raw_sess, str) or not raw_sess.strip():
+            raise TaskConflictError(
+                "confirm_recovery 必须由人工显式提供非空 expected_session_id 进行核对。",
+                code="RECOVERY_CONFIRMATION_REQUIRED",
+            )
         note = str(body.get("note") or "")
-        expected_session_id = body.get("expected_session_id")
         expected_firmware = body.get("expected_firmware")
         bridge_instance = body.get("bridge_instance")
-        exp_sess = str(expected_session_id) if expected_session_id is not None else None
         exp_fw = str(expected_firmware) if expected_firmware is not None else None
         b_inst = str(bridge_instance) if bridge_instance is not None else None
         return managed.confirm_recovery(
             confirmed_by=confirmed_by,
             note=note,
-            expected_session_id=exp_sess,
+            expected_session_id=raw_sess.strip(),
             expected_firmware=exp_fw,
             bridge_instance=b_inst,
         )

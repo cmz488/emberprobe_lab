@@ -198,7 +198,7 @@ def _collect_task_alerts(
                 message=(
                     f"触发原因={trigger}；未确认前不自动拼接旧段与新段数据。"
                     f"请核对后执行 emberlab tasks confirm-recovery {detail.workspace} "
-                    f"--task-id {detail.task_id} --by <姓名>。"
+                    f"--task-id {detail.task_id} --by <姓名> --expected-session <新会话ID>。"
                 ),
                 details=dict(pending),
             )
@@ -435,8 +435,9 @@ def _encode_csv_cell(value: object) -> str:
 def _render_task_csv(
     detail: BackgroundTaskDetail,
     results: Sequence[BackgroundTaskResult],
+    alerts: Sequence[ExportAlert],
 ) -> str:
-    """将后台任务结果与错误/过期状态编码为 UTF-8 CSV 文本（无结果时仍输出诊断行）。"""
+    """将后台任务结果与完整告警码、待确认、错误和过期状态编码为 UTF-8 CSV。"""
     custom_keys = _flatten_custom_keys(results)
     base_fields = [
         "task_id",
@@ -446,6 +447,10 @@ def _render_task_csv(
         "error_summary",
         "task_is_stale",
         "stale_reason",
+        "pending_reconfirm",
+        "task_alert_codes",
+        "hardware_verified",
+        "ai_used",
         "sequence",
         "result_id",
         "segment_id",
@@ -467,6 +472,10 @@ def _render_task_csv(
     err_text = detail.last_error or (
         f"{detail.error.ename}: {detail.error.evalue}" if detail.error else ""
     )
+    alert_codes_str = ";".join(alert.code for alert in alerts)
+    pending_reconfirm = (
+        detail.state == "awaiting_reconfirm" or detail.pending_confirmation is not None
+    )
 
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
@@ -481,6 +490,10 @@ def _render_task_csv(
                 "error_summary": err_text,
                 "task_is_stale": detail.is_stale,
                 "stale_reason": detail.stale_reason or "",
+                "pending_reconfirm": pending_reconfirm,
+                "task_alert_codes": alert_codes_str,
+                "hardware_verified": False,
+                "ai_used": False,
                 "sequence": "",
                 "result_id": "",
                 "segment_id": detail.segment_id or "",
@@ -509,6 +522,10 @@ def _render_task_csv(
             "error_summary": err_text,
             "task_is_stale": detail.is_stale,
             "stale_reason": detail.stale_reason or "",
+            "pending_reconfirm": pending_reconfirm,
+            "task_alert_codes": alert_codes_str,
+            "hardware_verified": False,
+            "ai_used": False,
             "sequence": res.sequence,
             "result_id": res.result_id,
             "segment_id": res.segment_id,
@@ -581,8 +598,11 @@ def _render_run_markdown(
     return "\n".join(lines)
 
 
-def _render_run_csv(record: SolidifiedRunResult) -> str:
-    """将固化运行摘要与自定义指标渲染为单行 UTF-8 CSV。"""
+def _render_run_csv(
+    record: SolidifiedRunResult,
+    alerts: Sequence[ExportAlert],
+) -> str:
+    """将固化运行摘要、完整告警码与自定义指标渲染为单行 UTF-8 CSV。"""
     custom = record.custom_result or {}
     custom_keys = [str(k) for k in custom]
     fieldnames = [
@@ -592,6 +612,9 @@ def _render_run_csv(record: SolidifiedRunResult) -> str:
         "status",
         "has_error",
         "error_summary",
+        "run_alert_codes",
+        "hardware_verified",
+        "ai_used",
         "dataset_id",
         "sample_count",
         "valid_count",
@@ -609,6 +632,9 @@ def _render_run_csv(record: SolidifiedRunResult) -> str:
         "status": record.status,
         "has_error": has_err,
         "error_summary": err_text,
+        "run_alert_codes": ";".join(alert.code for alert in alerts),
+        "hardware_verified": False,
+        "ai_used": False,
         "dataset_id": record.input.dataset_id or "",
         "sample_count": record.input.sample_count,
         "valid_count": record.input.valid_count,
@@ -664,7 +690,7 @@ def export_task_results(
     elif resolved_fmt == "markdown":
         content = _render_task_markdown(detail, results, alerts, exported_at)
     else:
-        content = _render_task_csv(detail, results)
+        content = _render_task_csv(detail, results, alerts)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = content.encode("utf-8")
@@ -732,7 +758,7 @@ def export_run_results(
     elif resolved_fmt == "markdown":
         content = _render_run_markdown(record, alerts, exported_at)
     else:
-        content = _render_run_csv(record)
+        content = _render_run_csv(record, alerts)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = content.encode("utf-8")

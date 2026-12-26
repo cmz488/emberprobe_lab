@@ -181,8 +181,16 @@ def _register_tasks_parser(
     confirm_p.add_argument("--task-id", required=True, help="目标后台任务标识")
     confirm_p.add_argument("--by", required=True, dest="confirmed_by", help="确认人标识")
     confirm_p.add_argument("--note", default="", help="核对备注说明")
-    confirm_p.add_argument("--expected-session", default=None, help="期望恢复的新会话 ID")
-    confirm_p.add_argument("--expected-firmware", default=None, help="期望恢复的新固件标识")
+    confirm_p.add_argument(
+        "--expected-session",
+        required=True,
+        help="人工核对后显式确认的新会话 ID（必填）",
+    )
+    confirm_p.add_argument(
+        "--expected-firmware",
+        default=None,
+        help="期望恢复的新固件标识（固件变更时必填）",
+    )
     confirm_p.add_argument("--bridge-instance", default=None, help="可选：Bridge 实例 ID")
 
     stop_p = task_sub.add_parser("stop", help="停止指定后台任务并释放订阅（不影响其他任务）")
@@ -327,7 +335,7 @@ def _format_task_detail_text(detail: BackgroundTaskDetail) -> str:
         lines.append(
             f"[待确认恢复] 触发原因={trig}，请人工核对后执行 "
             f"emberlab tasks confirm-recovery {detail.workspace} "
-            f"--task-id {detail.task_id} --by <姓名>"
+            f"--task-id {detail.task_id} --by <姓名> --expected-session <新会话ID>"
         )
     if detail.error is not None or detail.last_error:
         err_msg = detail.last_error or (
@@ -449,7 +457,7 @@ def _run_tasks_submit(
         print(json.dumps(detail.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(_format_task_detail_text(detail))
-    return 0
+    return 1 if detail.state == "failed" else 0
 
 
 def _emit_tasks_list(ws: Path, *, as_json: bool) -> int:

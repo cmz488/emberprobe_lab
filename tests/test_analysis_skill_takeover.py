@@ -91,9 +91,11 @@ class _LoopbackBridgeState:
         realtime_enabled: bool = True,
         session_id: str = "sess-t20-01",
         firmware: str = "fw-t20@1.0.0",
+        live_panel_open: bool = True,
     ) -> None:
         self.token = token
         self.realtime_enabled = realtime_enabled
+        self.live_panel_open = live_panel_open
         self.lock = threading.Lock()
         self.session_id = session_id
         self.firmware = firmware
@@ -366,22 +368,58 @@ class _LoopbackBridgeState:
                 },
             }
         if method == "watch.list":
-            return {"ok": True, "result": {"items": ["motor.speed", "sensor.raw_adc"]}}
-        if method == "chart.panels.list":
-            return {"ok": True, "result": {"panels": [{"id": "p1", "channels": ["motor.speed"]}]}}
-        if method == "chart.history.status":
             return {
                 "ok": True,
                 "result": {
-                    "historyRevision": self.history_revision,
-                    "series": [
+                    "sidebar": [
+                        {"name": "motor.speed", "displayName": "电机转速", "type": "float64"},
+                        {"name": "sensor.raw_adc", "type": "uint16"},
+                    ],
+                    "chart": {
+                        "panelId": "panel-1",
+                        "variables": ["motor.speed"],
+                    },
+                },
+            }
+        if method == "chart.panels.list":
+            if not self.live_panel_open:
+                return {"ok": True, "result": {"focusedPanelId": None, "panels": []}}
+            return {
+                "ok": True,
+                "result": {
+                    "focusedPanelId": "panel-1",
+                    "panels": [
                         {
-                            "variable": "motor.speed",
-                            "earliestTime": 1.0,
-                            "latestTime": 5.0,
-                            "sampleCount": 5,
+                            "panelId": "panel-1",
+                            "title": "Live Watch",
+                            "visible": True,
+                            "ready": True,
                         }
                     ],
+                },
+            }
+        if method == "chart.history.status":
+            if not self.live_panel_open:
+                return {
+                    "ok": False,
+                    "error": {
+                        "code": "LIVE_PANEL_NOT_OPEN",
+                        "message": "没有就绪的焦点 Live Watch 面板",
+                    },
+                }
+            return {
+                "ok": True,
+                "result": {
+                    "panelId": "panel-1",
+                    "historyRevision": self.history_revision,
+                    "active": True,
+                    "rows": 42,
+                    "bytes": 4096,
+                    "variables": ["motor.speed"],
+                    "firstTimestampMs": 1000.0,
+                    "lastTimestampMs": 5000.0,
+                    "error": None,
+                    "limitReached": False,
                 },
             }
         if method == "sampling.status":
@@ -389,8 +427,7 @@ class _LoopbackBridgeState:
                 "ok": True,
                 "result": {
                     "running": self.sampling_running,
-                    "sessionId": self.session_id,
-                    "firmware": self.firmware,
+                    "session": {"id": self.session_id},
                 },
             }
         return None
@@ -547,6 +584,8 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         payload = json.loads(proc.stdout)
         assert payload["bridge_connected"] is True
         assert payload["realtime_capable"] is True
+        assert payload["active_session_id"] == "sess-t20-01"
+        assert payload["firmware"] is None
         assert payload["hardware_write_attempted"] is False
         assert state.write_methods_called == []
         assert "variables.list" in payload["invoked_readonly_methods"]
@@ -556,9 +595,12 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         by_var = {item["variable"]: item for item in payload["variables"]}
         assert by_var["motor.speed"]["unit"] == "rpm"
         assert by_var["motor.speed"]["confirmation_status"] == "confirmed"
+        assert by_var["motor.speed"]["watched"] is True
         assert by_var["motor.speed"]["chart_visible"] is True
         assert by_var["motor.speed"]["has_history"] is True
-        assert by_var["motor.speed"]["earliest_available_time"] == 1.0
+        assert by_var["motor.speed"]["earliest_available_time"] == 1000.0
+        assert by_var["motor.speed"]["latest_available_time"] == 5000.0
+        assert by_var["motor.speed"]["history_sample_count"] == 42
 
         assert by_var["sensor.raw_adc"]["unit"] is None
         assert by_var["sensor.raw_adc"]["watched"] is True
@@ -568,8 +610,42 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         assert by_var["debug.zero_flag"]["current_value"] == 0
         assert by_var["debug.zero_flag"]["has_history"] is False
         assert any("区分从未观测与测量值为 0" in w for w in by_var["debug.zero_flag"]["warnings"])
+
+        # 显式传入指向其他工程的 BridgeDescriptor 必须被拒绝
+        other_ws = tmp_path / "other_workspace"
+        other_ws.mkdir()
+        foreign_desc = emberlab.BridgeDescriptor(
+            host="127.0.0.1",
+            port=srv.port,
+            token=token,
+            source="explicit",
+            descriptor_path=reg_dir / f"{srv.instance_id}.json",
+            matched_root=str(other_ws),
+        )
+        with pytest.raises(emberlab.ProjectAuthorizationError) as exc_info:
+            emberlab.inspect_workspace_variables(ws, descriptor=foreign_desc)
+        assert exc_info.value.code == "BRIDGE_WORKSPACE_MISMATCH"
     finally:
         srv.stop()
+
+    # 1b. 无焦点 Live Watch 面板时明确区分 LIVE_PANEL_NOT_OPEN 语义
+    closed_reg = tmp_path / "closed_panel_registry"
+    closed_state = _LoopbackBridgeState(
+        token=token,
+        realtime_enabled=True,
+        live_panel_open=False,
+    )
+    closed_srv = _LoopbackBridgeServer(closed_state, closed_reg, [ws])
+    closed_srv.start()
+    try:
+        env = {"EMBERPROBE_BRIDGE_REGISTRY": str(closed_reg)}
+        proc = _run_cli("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["details"].get("history_status_error") == "LIVE_PANEL_NOT_OPEN"
+        assert any("LIVE_PANEL_NOT_OPEN" in w for w in payload["warnings"])
+    finally:
+        closed_srv.stop()
 
     # 2. 旧版基线 Bridge（缺少拟议实时方法）显式报告不可用且禁止 CSV 伪装
     legacy_reg = tmp_path / "legacy_registry"
@@ -619,8 +695,8 @@ def test_agent_to_human_full_takeover_and_kernel_isolation(
             "        'gain': config.get('gain', 1.0),\n"
             "    }\n"
         )
-        script_path.write_text(script_v1, encoding="utf-8")
-        v1_sha = hashlib.sha256(script_v1.encode("utf-8")).hexdigest()
+        script_path.write_text(script_v1, encoding="utf-8", newline="\n")
+        v1_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
 
         # Agent 在持久化 Kernel 沉淀交互上下文并自动启动工程后端
         ctx_code = (
@@ -750,8 +826,8 @@ def test_agent_to_human_full_takeover_and_kernel_isolation(
 
         # 4. 人工原地编辑脚本为 V2 并提交新任务：旧任务保留 V1 快照且继续输出 v1，新任务用 v2
         script_v2 = script_v1.replace("'version': 'v1'", "'version': 'v2'")
-        script_path.write_text(script_v2, encoding="utf-8")
-        v2_sha = hashlib.sha256(script_v2.encode("utf-8")).hexdigest()
+        script_path.write_text(script_v2, encoding="utf-8", newline="\n")
+        v2_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
         assert v2_sha != v1_sha
 
         sub_v2 = _run_cli(
@@ -944,19 +1020,73 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
         assert "stale" in stale_detail.quality_flags
         assert stale_detail.last_valid_sample_time == 11.0
 
-        # 触发会话与固件切换 -> 进入 awaiting_reconfirm -> 未确认 resume 被拒 -> 人工确认恢复
+        # 触发会话与固件切换 -> 进入 awaiting_reconfirm -> 校验强制人工核对边界与 4xx 错误码
         state.switch_session(new_session_id="sess-t20-02", new_firmware="fw-t20@2.0.0")
         _wait_until(
             lambda: emberlab.get_background_task(ws, stale_tid).state == "awaiting_reconfirm",
             timeout_s=5.0,
             desc="会话切换触发 awaiting_reconfirm",
         )
+        # 在 awaiting_reconfirm 状态导出 CSV，验证 AWAITING_RECONFIRM / pending_reconfirm 契约列
+        reconfirm_csv = tmp_path / "exports" / "awaiting_reconfirm.csv"
+        ep_reconf = _run_cli(
+            "export", str(ws), "--task-id", stale_tid, "--format", "csv",
+            "-o", str(reconfirm_csv), "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert ep_reconf.returncode == 0, ep_reconf.stderr
+        reconf_rows = list(csv.DictReader(io.StringIO(reconfirm_csv.read_text(encoding="utf-8"))))
+        assert len(reconf_rows) >= 1
+        assert reconf_rows[0]["pending_reconfirm"] == "True"
+        assert "AWAITING_RECONFIRM" in reconf_rows[0]["task_alert_codes"]
+        assert "STALE_DATA" in reconf_rows[0]["task_alert_codes"]
+        assert "HARDWARE_UNVERIFIED" in reconf_rows[0]["task_alert_codes"]
+        assert reconf_rows[0]["hardware_verified"] == "False"
+        assert reconf_rows[0]["ai_used"] == "False"
+
         p_deny = _run_cli(
             "tasks", "resume", str(ws), "--task-id", stale_tid, "--json",
             cwd=ws, extra_env=env,
         )
         assert p_deny.returncode != 0
         assert "RECOVERY_CONFIRMATION_REQUIRED" in p_deny.stderr
+
+        # 省略 --expected-session 必须拒绝
+        p_missing_sess = _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
+            "--by", "engineer_li", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert p_missing_sess.returncode != 0
+
+        # 错误 --expected-session 返回明确 409 RECOVERY_CONFIRMATION_REQUIRED（绝非 BACKEND_ERROR）
+        p_wrong_sess = _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
+            "--by", "engineer_li", "--expected-session", "sess-wrong-99", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert p_wrong_sess.returncode != 0
+        wrong_sess_err = json.loads(p_wrong_sess.stderr)["error"]["code"]
+        assert wrong_sess_err == "RECOVERY_CONFIRMATION_REQUIRED"
+
+        # 固件变更场景省略 --expected-firmware 返回明确 409 RECOVERY_CONFIRMATION_REQUIRED
+        p_missing_fw = _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
+            "--by", "engineer_li", "--expected-session", "sess-t20-02", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert p_missing_fw.returncode != 0
+        assert json.loads(p_missing_fw.stderr)["error"]["code"] == "RECOVERY_CONFIRMATION_REQUIRED"
+
+        # 错误 --expected-firmware 返回明确 409 RECOVERY_CONFIRMATION_REQUIRED
+        p_wrong_fw = _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
+            "--by", "engineer_li", "--expected-session", "sess-t20-02",
+            "--expected-firmware", "fw-wrong@9.9.9", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert p_wrong_fw.returncode != 0
+        assert json.loads(p_wrong_fw.stderr)["error"]["code"] == "RECOVERY_CONFIRMATION_REQUIRED"
 
         p_confirm = _run_cli(
             "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
@@ -973,7 +1103,7 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
         assert confirm_payload["confirmation"]["silent_stitching_occurred"] is False
         assert confirm_payload["confirmation"]["new_segment_id"] == "seg-002"
 
-        # 新段收到样本后，再次等待过期并停止后端，验证完全离线无 AI 导出
+        # 新段收到样本后，再测一次“仅会话变更（固件不变）”同样强制显式 --expected-session
         state.push_sample(timestamp=1.0, value=222.0, session_id="sess-t20-02")
         _wait_until(
             lambda: any(
@@ -981,6 +1111,34 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
                 for r in emberlab.get_background_task_results(ws, stale_tid)
             ),
             desc="确认恢复后在独立 seg-002 产出结果",
+        )
+        state.switch_session(new_session_id="sess-t20-03", new_firmware="fw-t20@2.0.0")
+        _wait_until(
+            lambda: emberlab.get_background_task(ws, stale_tid).state == "awaiting_reconfirm",
+            timeout_s=5.0,
+            desc="仅会话变更触发第二次 awaiting_reconfirm",
+        )
+        with pytest.raises(ValueError):
+            emberlab.confirm_background_task_recovery(
+                ws,
+                stale_tid,
+                confirmed_by="engineer_li",
+                expected_session_id="",
+            )
+        p_confirm3 = _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", stale_tid,
+            "--by", "engineer_li", "--expected-session", "sess-t20-03", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert p_confirm3.returncode == 0, p_confirm3.stderr
+        assert json.loads(p_confirm3.stdout)["confirmation"]["new_segment_id"] == "seg-003"
+        state.push_sample(timestamp=2.0, value=240.0, session_id="sess-t20-03")
+        _wait_until(
+            lambda: any(
+                r.segment_id == "seg-003"
+                for r in emberlab.get_background_task_results(ws, stale_tid)
+            ),
+            desc="仅会话变更确认恢复后在 seg-003 产出结果",
         )
         _wait_until(
             lambda: emberlab.get_background_task(ws, stale_tid).is_stale is True,
@@ -1018,6 +1176,10 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
     assert len(csv_rows) == 1
     assert csv_rows[0]["has_error"] == "True"
     assert "传感器校验异常" in csv_rows[0]["error_summary"]
+    assert "TASK_ERROR" in csv_rows[0]["task_alert_codes"]
+    assert "HARDWARE_UNVERIFIED" in csv_rows[0]["task_alert_codes"]
+    assert csv_rows[0]["hardware_verified"] == "False"
+    assert csv_rows[0]["ai_used"] == "False"
 
     # 离线导出过期 + 跨段任务（Markdown + JSON + CSV）
     stale_md = tmp_path / "exports" / "stale.md"
@@ -1046,8 +1208,9 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
     assert sj["has_stale_data"] is True
     assert any(a["code"] == "STALE_DATA" for a in sj["alerts"])
 
-    # 离线导出失败的 T15 固化运行
+    # 离线导出失败的 T15 固化运行（Markdown + CSV 完整告警码验证）
     run_md = tmp_path / "exports" / "failed_run.md"
+    run_csv = tmp_path / "exports" / "failed_run.csv"
     ep_run = _run_cli(
         "export", str(ws), "--run-id", failed_run_id, "--format", "markdown",
         "-o", str(run_md), "--json",
@@ -1056,6 +1219,20 @@ def test_error_stale_and_cross_session_reconfirm_with_no_ai_export(
     assert ep_run.returncode == 0, ep_run.stderr
     assert json.loads(ep_run.stdout)["has_error"] is True
     assert "RUN_ERROR" in run_md.read_text(encoding="utf-8")
+
+    ep_run_csv = _run_cli(
+        "export", str(ws), "--run-id", failed_run_id, "--format", "csv",
+        "-o", str(run_csv), "--json",
+        cwd=ws,
+    )
+    assert ep_run_csv.returncode == 0, ep_run_csv.stderr
+    run_csv_rows = list(csv.DictReader(io.StringIO(run_csv.read_text(encoding="utf-8"))))
+    assert len(run_csv_rows) == 1
+    assert run_csv_rows[0]["has_error"] == "True"
+    assert "RUN_ERROR" in run_csv_rows[0]["run_alert_codes"]
+    assert "HARDWARE_UNVERIFIED" in run_csv_rows[0]["run_alert_codes"]
+    assert run_csv_rows[0]["hardware_verified"] == "False"
+    assert run_csv_rows[0]["ai_used"] == "False"
     assert not sentinel_file.exists()
 
 
@@ -1128,21 +1305,22 @@ def test_cross_project_isolation_security_boundaries_and_skill_docs(
     assert roll_rec.state == "completed"
     assert roll_rec.result_count >= 2
 
-    # 无结果失败任务离线 CSV 导出仍输出诊断行而非空表
+    # 无结果失败任务：CLI tasks submit 返回非 0 退出码，离线 CSV 仍输出完整告警码与诊断行
     empty_fail = ws_a / "emberlab" / "scripts" / "empty_fail.py"
     empty_fail.write_text("raise ValueError('零结果直接失败')\n", encoding="utf-8")
-    empty_fail_detail = emberlab.submit_background_task(
-        ws_a,
-        empty_fail,
-        mode="snapshot",
-        input_path=rec_a,
+    fail_submit_cli = _run_cli(
+        "tasks", "submit", str(ws_a), "-s", "emberlab/scripts/empty_fail.py",
+        "--mode", "snapshot", "--input", "emberlab/rec_a.json", "--json",
+        cwd=ws_a,
     )
-    assert empty_fail_detail.state == "failed"
-    assert empty_fail_detail.result_count == 0
+    assert fail_submit_cli.returncode == 1
+    empty_fail_payload = json.loads(fail_submit_cli.stdout)
+    assert empty_fail_payload["state"] == "failed"
+    assert empty_fail_payload["result_count"] == 0
     empty_csv = tmp_path / "empty_fail.csv"
     exp_empty = emberlab.export_task_results(
         ws_a,
-        empty_fail_detail.task_id,
+        empty_fail_payload["task_id"],
         output_path=empty_csv,
         fmt="csv",
     )
@@ -1152,6 +1330,46 @@ def test_cross_project_isolation_security_boundaries_and_skill_docs(
     assert len(rows_empty) == 1
     assert rows_empty[0]["has_error"] == "True"
     assert "零结果直接失败" in rows_empty[0]["error_summary"]
+    assert "TASK_ERROR" in rows_empty[0]["task_alert_codes"]
+    assert "NO_VALID_RESULTS" in rows_empty[0]["task_alert_codes"]
+    assert "HARDWARE_UNVERIFIED" in rows_empty[0]["task_alert_codes"]
+    assert rows_empty[0]["hardware_verified"] == "False"
+    assert rows_empty[0]["ai_used"] == "False"
+
+    # 服务端直接 POST /v1/tasks/submit 传入非法数值参数时必须复核拒绝（400 INVALID_PARAM）
+    from emberlab.kernel_backend import _read_backend_record, _request_backend
+
+    rec_obj, _parse_err = _read_backend_record(ws_a)
+    assert rec_obj is not None
+    with pytest.raises(emberlab.BackendOperationError) as bad_param_exc:
+        _request_backend(
+            rec_obj,
+            "POST",
+            "/v1/tasks/submit",
+            json_body={
+                "mode": "snapshot",
+                "source_kind": "recording",
+                "script_path": "emberlab/scripts/snap_a.py",
+                "input_path": str(rec_a),
+                "batch_size": -1,
+            },
+        )
+    assert bad_param_exc.value.code == "INVALID_PARAM"
+
+    # 损坏的任务目录在 tasks list --json 中必须显式暴露错误告警而非静默跳过
+    corrupt_dir = ws_a / "emberlab" / "tasks" / "task-corrupt-01"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "metadata.json").write_text("{broken json", encoding="utf-8")
+    list_with_corrupt = _run_cli("tasks", "list", str(ws_a), "--json", cwd=ws_a)
+    assert list_with_corrupt.returncode == 0, list_with_corrupt.stderr
+    listed_items = json.loads(list_with_corrupt.stdout)
+    corrupt_entry = next(
+        (item for item in listed_items if item["task_id"] == "task-corrupt-01"),
+        None,
+    )
+    assert corrupt_entry is not None
+    assert corrupt_entry["has_error"] is True
+    assert "损坏" in (corrupt_entry["last_error"] or "")
 
     # 核验分析 Skill 与人工交接手册存在并包含所有核心红线
     skill_md = (REPO_ROOT / "docs" / "design" / "emberprobe-lab" / "SKILL.md").read_text(

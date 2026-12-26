@@ -697,19 +697,53 @@ def load_task_results_offline(
     return tuple(parsed)
 
 
+def _corrupted_task_summary(child: Path, reason: str) -> BackgroundTaskSummary:
+    """为损坏或缺失 metadata.json 的任务目录构造显式错误告警摘要，禁止静默隐藏。"""
+    raw_name = child.name
+    safe_id = raw_name if TASK_ID_RE.fullmatch(raw_name) else f"corrupted-{uuid.uuid4().hex[:8]}"
+    return BackgroundTaskSummary(
+        task_id=safe_id,
+        name=f"<corrupted:{raw_name}>",
+        mode="snapshot",
+        source_kind="recording",
+        state="failed",
+        pause_reason=None,
+        gap_policy="stop",
+        batch_size=1,
+        source_script_path="<corrupted>",
+        code_sha256="",
+        result_count=0,
+        is_stale=False,
+        stale_reason=None,
+        has_error=True,
+        last_error=f"持久化任务记录损坏（目录 {raw_name}）：{reason}",
+        last_valid_sample_time=None,
+        last_valid_result_at=None,
+        created_at="",
+        updated_at="",
+        session_id=None,
+        firmware=None,
+        pending_reconfirm=False,
+    )
+
+
 def _try_load_offline_summary(child: Path) -> BackgroundTaskSummary | None:
-    """尝试从单个任务目录只读解析任务摘要，损坏目录返回 None。"""
-    if not child.is_dir() or child.is_symlink():
+    """从单个任务目录只读解析任务摘要，损坏目录显式返回错误告警条目。"""
+    if child.name.startswith("."):
+        return None
+    if child.is_symlink():
+        return _corrupted_task_summary(child, "检测到符号链接任务目录，已拒绝读取")
+    if not child.is_dir():
         return None
     meta_path = child / "metadata.json"
     if not meta_path.is_file() or meta_path.is_symlink():
-        return None
+        return _corrupted_task_summary(child, "缺少合法的 metadata.json")
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta["task_dir"] = str(child.resolve())
         return deserialize_task_detail(meta).to_summary()
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError):
-        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        return _corrupted_task_summary(child, str(exc))
 
 
 def list_tasks_offline(workspace: Path | str) -> tuple[BackgroundTaskSummary, ...]:
@@ -1021,8 +1055,8 @@ def confirm_background_task_recovery(
     task_id: str,
     *,
     confirmed_by: str,
+    expected_session_id: str,
     note: str = "",
-    expected_session_id: str | None = None,
     expected_firmware: str | None = None,
     bridge_instance: str | None = None,
     timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
@@ -1030,12 +1064,13 @@ def confirm_background_task_recovery(
     """人工核对断连/会话或固件变更差异后显式确认开启新分段恢复后台任务。"""
     if not isinstance(confirmed_by, str) or not confirmed_by.strip():
         raise ValueError("confirmed_by 必须为非空确认人标识")
+    if not isinstance(expected_session_id, str) or not expected_session_id.strip():
+        raise ValueError("confirm_recovery 必须由人工显式提供非空 expected_session_id 进行核对")
     payload: dict[str, object] = {
         "confirmed_by": confirmed_by.strip(),
+        "expected_session_id": expected_session_id.strip(),
         "note": note.strip() if isinstance(note, str) else "",
     }
-    if expected_session_id is not None:
-        payload["expected_session_id"] = expected_session_id
     if expected_firmware is not None:
         payload["expected_firmware"] = expected_firmware
     if bridge_instance is not None and bridge_instance.strip():
