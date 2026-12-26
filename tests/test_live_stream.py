@@ -2341,3 +2341,35 @@ def test_single_page_1024_batches_and_retransmit_burst_bound_stored_seq_tuples()
         assert rt_stream.live_source.last_outcome is not None
         assert len(rt_stream.live_source.last_outcome.retransmitted_batch_seqs) <= 8
         assert rt_stream.cache_usage().estimated_bytes <= 65_536
+
+
+def test_http_bridge_client_maps_connect_timeout_to_bridge_unavailable(tmp_path: Path) -> None:
+    """本地回环建连超时（如 Windows 已关端口 SYN 重试）须归类为 BRIDGE_UNAVAILABLE。"""
+    import httpx
+
+    def _connect_timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("simulated loopback connect timeout", request=request)
+
+    descriptor = emberlab.BridgeDescriptor(
+        host="127.0.0.1",
+        port=19999,
+        token="m" * 48,
+        source="test",
+        descriptor_path=tmp_path / "mock-bridge.json",
+    )
+    client = emberlab.HttpBridgeRpcClient(
+        descriptor,
+        timeout_s=1.5,
+        transport=httpx.MockTransport(_connect_timeout_handler),
+    )
+    try:
+        envelope = client.call("lab.pull", {"subscription_id": "sub-1", "cursor": "cur:0"})
+    finally:
+        client.close()
+
+    assert envelope["ok"] is False
+    error = envelope["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "BRIDGE_UNAVAILABLE"
+    assert error["retryable"] is False
+

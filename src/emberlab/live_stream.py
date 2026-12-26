@@ -603,6 +603,13 @@ class HttpBridgeRpcClient:
                 json={"method": cleaned_method, "params": req_params},
                 timeout=effective_timeout,
             )
+        except httpx.ConnectTimeout:
+            return _build_transport_error_envelope(
+                "BRIDGE_UNAVAILABLE",
+                "连接本地 Agent Bridge 端点超时（端点不可达或已断开）。",
+                cleaned_method,
+                req_params,
+            )
         except httpx.TimeoutException:
             return _build_transport_error_envelope(
                 "BRIDGE_TIMEOUT",
