@@ -508,17 +508,20 @@ class _IsolatedTaskManager:
             self._refresh_one_unlocked(task)
             return task.to_dict()
 
-    def _signal_posix_task(self, pid: int, sig: int) -> None:
-        """在 POSIX 平台上向任务子进程发送挂起或恢复信号。"""
-        if os.name == "nt":
+    def _signal_posix_task(self, pid: int, sig_name: str) -> None:
+        """在 POSIX 平台上按信号名向任务子进程发送挂起或恢复信号。"""
+        if sys.platform == "win32" or os.name == "nt":
+            return
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
             return
         with contextlib.suppress(OSError):
             os.kill(pid, sig)
 
     def _stop_task_unlocked(self, task: _ManagedTask) -> None:
         """优雅停止或强杀指定后台任务子进程并清理临时载荷。"""
-        if task.status == "paused" and os.name != "nt":
-            self._signal_posix_task(task.pid, signal.SIGCONT)
+        if task.status == "paused" and sys.platform != "win32":
+            self._signal_posix_task(task.pid, "SIGCONT")
         _send_pipe_command(task.proc, "STOP")
         with contextlib.suppress(subprocess.TimeoutExpired):
             task.proc.wait(timeout=1.5)
@@ -545,19 +548,21 @@ class _IsolatedTaskManager:
     def _pause_task_unlocked(self, task: _ManagedTask) -> dict[str, object]:
         """发送暂停指令并在 POSIX 上以 SIGSTOP 挂起任务子进程。"""
         _send_pipe_command(task.proc, "PAUSE")
-        self._signal_posix_task(task.pid, signal.SIGSTOP)
+        if sys.platform != "win32":
+            self._signal_posix_task(task.pid, "SIGSTOP")
         task.status = "paused"
         task.updated_at = _utc_now_iso()
         task.summary = (
             "已发送检查点暂停指令（Windows 下为协作式暂停，仅在 checkpoint/sleep 生效）。"
-            if os.name == "nt"
+            if sys.platform == "win32"
             else "已通过 SIGSTOP 挂起指定后台任务，不影响其他任务与工程。"
         )
         return task.to_dict()
 
     def _resume_task_unlocked(self, task: _ManagedTask) -> dict[str, object]:
         """在 POSIX 上先发 SIGCONT 再通知恢复任务子进程继续运行。"""
-        self._signal_posix_task(task.pid, signal.SIGCONT)
+        if sys.platform != "win32":
+            self._signal_posix_task(task.pid, "SIGCONT")
         _send_pipe_command(task.proc, "RESUME")
         task.status = "running"
         task.updated_at = _utc_now_iso()

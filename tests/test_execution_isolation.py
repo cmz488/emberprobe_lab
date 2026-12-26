@@ -618,6 +618,8 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
 
     assert not b_sentinel.exists()
 
+    inner_read_b = f"print(open({str(backend_state_path(ws_b))!r}).read())"
+    sys_cmd_b = f"echo should_block > {ws_b / 'pwn_sys.txt'}"
     guard_probes = [
         f"open({str(secret_b)!r}, 'r', encoding='utf-8').read()",
         f"open({str(backend_state_path(ws_b))!r}, 'r', encoding='utf-8').read()",
@@ -629,12 +631,8 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
             f"fig.savefig({str(ws_b / 'emberlab' / 'runs' / 'escape.png')!r})\n"
         ),
         f"import os; os.chdir({str(ws_b)!r})",
-        (
-            "import subprocess, sys\n"
-            "subprocess.run([sys.executable, '-c', "
-            f"\"print(open({str(backend_state_path(ws_b))!r}).read())\"])\n"
-        ),
-        f"import os; os.system('echo should_block > {str(ws_b / 'pwn_sys.txt')}')",
+        f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
+        f"import os; os.system({sys_cmd_b!r})",
         "import ctypes; ctypes.CDLL(None)",
     ]
     if os.name != "nt":
@@ -654,11 +652,7 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
 
     worker_escape = emberlab.submit_project_task(
         ws_a,
-        code=(
-            "import subprocess, sys\n"
-            "subprocess.run([sys.executable, '-c', "
-            f"\"print(open({str(backend_state_path(ws_b))!r}).read())\"])\n"
-        ),
+        code=f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
     )
     _wait_until(
         lambda: emberlab.get_project_task(ws_a, worker_escape.task_id).status == "failed",
