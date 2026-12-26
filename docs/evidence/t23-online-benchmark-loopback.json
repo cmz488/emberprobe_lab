@@ -1,0 +1,784 @@
+{
+  "schema_version": 1,
+  "ticket": "v0.1-T23",
+  "issue": "#24",
+  "verified_at": "2026-12-26T09:08:20.350572+00:00",
+  "verification_origin": "local_dev_copy_loopback",
+  "hardware_executed": false,
+  "hardware_verified": false,
+  "a3_hardware_status": "unverified",
+  "a5_hardware_status": "unverified",
+  "real_credentials_used": false,
+  "permissions_modified": false,
+  "isolated_temp_projects_only": true,
+  "software_verification_passed": true,
+  "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+  "python_version": "3.12.12",
+  "upstream_baseline_identity": {
+    "verified": true,
+    "expected_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+    "verified_files_count": 14
+  },
+  "a3_interface_checks": {
+    "variables_list_total": 4,
+    "inspect_vars_count": 4,
+    "human_takeover_marker_ok": true,
+    "offline_export_ai_used": false
+  },
+  "a5_interface_checks": {
+    "dual_project_cross_task_rejected_code": "TASK_NOT_FOUND"
+  },
+  "cli_verify_online_sw_exit_code": 0,
+  "cli_verify_online_require_hardware_exit_code": 1,
+  "negative_controls": [
+    {
+      "case": "uncalibrated_cross_clock_latency_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "analysis_running.device_sampling_to_host_result_uncalibrated 跨越未校准时钟域却输出了数值延迟，违反时钟未校准时仅比较可验证分段延迟的规则。"
+      ]
+    },
+    {
+      "case": "spoofed_real_hardware_placeholder_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "声称实机证据但缺少或含占位必填档案：mcu, sensor, probe, firmware"
+      ]
+    },
+    {
+      "case": "insufficient_updates_before_sampling_end_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "采样结束前经 MCP 观察到的不同窗口更新不足 2 次（当前有效=1，不同窗口=1）。"
+      ]
+    },
+    {
+      "case": "upstream_sampling_blocked_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "lab_exit 期间上游原采样被阻塞或中断。"
+      ]
+    },
+    {
+      "case": "silent_stitching_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "disconnect_recovery 发生了禁止的跨会话静默拼接。"
+      ]
+    },
+    {
+      "case": "custom_invented_thresholds_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "检测到未经真实台架基准确定的自定性能验收阈值（enforced_thresholds 非空）；规格要求性能阈值须待真机基准实测后确定。"
+      ]
+    },
+    {
+      "case": "condition_parity_mismatch_rejected",
+      "rejected_as_expected": true,
+      "issues": [
+        "三态目标采样间隔不一致：5.0 vs 10.0。"
+      ]
+    }
+  ],
+  "acceptance_report": {
+    "schema_version": 1,
+    "ticket": "v0.1-T23",
+    "issue": "#24",
+    "bundle_id": "t23-dev-copy-loopback-001",
+    "verified_at": "2026-12-26T09:08:18.073602+00:00",
+    "evidence_origin": "local_dev_copy_loopback",
+    "hardware_executed": false,
+    "hardware_verified": false,
+    "software_verification_passed": true,
+    "overall_status": "software_verified_hardware_unverified",
+    "a3": {
+      "passed": true,
+      "hardware_status": "unverified",
+      "updates_before_sampling_end": 5,
+      "distinct_window_ids_before_end": 5,
+      "foreground_busy_continued": true,
+      "panel_closed_continued": true,
+      "dialog_exit_continued": true,
+      "clock_sources_separated": true,
+      "live_subscription_verified": true,
+      "missing_metadata_fields": [],
+      "issues": []
+    },
+    "a5": {
+      "passed": true,
+      "hardware_status": "unverified",
+      "scenarios_checked": [
+        "backlog_gap",
+        "disconnect_recovery",
+        "task_exception",
+        "lab_exit"
+      ],
+      "missing_scenarios": [],
+      "upstream_blocked_anywhere": false,
+      "silent_stitching_detected": false,
+      "scenario_results": {
+        "backlog_gap": {
+          "passed": true,
+          "upstream_sampling_blocked": false,
+          "upstream_samples_during_or_after_fault": 20,
+          "silent_stitching_occurred": false,
+          "issues": []
+        },
+        "disconnect_recovery": {
+          "passed": true,
+          "upstream_sampling_blocked": false,
+          "upstream_samples_during_or_after_fault": 4,
+          "silent_stitching_occurred": false,
+          "issues": []
+        },
+        "task_exception": {
+          "passed": true,
+          "upstream_sampling_blocked": false,
+          "upstream_samples_during_or_after_fault": 8,
+          "silent_stitching_occurred": false,
+          "issues": []
+        },
+        "lab_exit": {
+          "passed": true,
+          "upstream_sampling_blocked": false,
+          "upstream_samples_during_or_after_fault": 16,
+          "silent_stitching_occurred": false,
+          "issues": []
+        }
+      },
+      "issues": []
+    },
+    "benchmark": {
+      "passed": true,
+      "condition_parity_verified": true,
+      "clock_discipline_verified": true,
+      "upstream_unblocked_all_states": true,
+      "thresholds_enforced": false,
+      "custom_thresholds_rejected": false,
+      "threshold_policy": "deferred_until_real_hardware_baseline",
+      "comparisons": {
+        "subscribe_only_vs_lab_disabled": {
+          "upstream_throughput_ratio": 0.975,
+          "upstream_throughput_delta_sps": -19.0484,
+          "upstream_rss_delta_mb": 0.0313,
+          "total_lab_rss_mb_peak": 162.7695,
+          "upstream_cpu_time_delta_s": 0.062877,
+          "lab_total_cpu_time_s": 0.08,
+          "gap_count_delta": 0,
+          "backlog_max_depth_delta": 1
+        },
+        "analysis_running_vs_lab_disabled": {
+          "upstream_throughput_ratio": 0.9706,
+          "upstream_throughput_delta_sps": -22.3948,
+          "upstream_rss_delta_mb": -12.1211,
+          "total_lab_rss_mb_peak": 473.2734,
+          "upstream_cpu_time_delta_s": 0.019169,
+          "lab_total_cpu_time_s": 0.23,
+          "gap_count_delta": 0,
+          "backlog_max_depth_delta": 8
+        },
+        "analysis_running_vs_subscribe_only": {
+          "upstream_throughput_ratio": 0.9955,
+          "upstream_throughput_delta_sps": -3.3464,
+          "upstream_rss_delta_mb": -12.1524,
+          "total_lab_rss_mb_peak": 473.2734,
+          "upstream_cpu_time_delta_s": -0.043708,
+          "lab_total_cpu_time_s": 0.23,
+          "gap_count_delta": 0,
+          "backlog_max_depth_delta": 7
+        }
+      },
+      "issues": []
+    },
+    "capture_profile": {
+      "evidence_origin": "local_dev_copy_loopback",
+      "mcu": null,
+      "sensor": null,
+      "probe": null,
+      "firmware": "t23_bench_synthetic.elf@444444444444",
+      "upstream_build": {
+        "repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+        "baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+        "version_label": "v0.9.7 beta",
+        "patch_or_commit": "upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch + upstream/emberprobe-48c61bce-t19/0002-t19-mcp-lab-compute-forwarding.patch",
+        "diff_from_official_release": "上游基线 48c61bce 与正式版未包含 T11 lab.* 实时流与 T19 MCP 计算转发路由；本验证使用隔离开发副本及合成输入，无真实硬件参与。"
+      },
+      "sampling_conditions": {
+        "operating_condition": "隔离无硬件合成采样（4通道、200Hz配置间隔、三态对照与故障注入）",
+        "configured_interval_ms": 5.0,
+        "clock_source": "host_monotonic_aligned",
+        "time_source_role": "host_received",
+        "time_unit": "ms",
+        "host_os": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+        "vscode_version": "headless-loopback",
+        "emberlab_version": "0.1.0",
+        "notes": "模拟与回环仅用于软件闭环验证，绝不替代真实 MCU 与普通传感器实机验收。"
+      }
+    },
+    "timeline": {
+      "sampling_started_at": "2026-12-26T09:07:35.244740+00:00",
+      "sampling_ended_at": "2026-12-26T09:07:54.809410+00:00",
+      "sampling_started_mono_s": 240973.18874,
+      "sampling_ended_mono_s": 240992.753404,
+      "timeline_clock_source": "host_wall_utc+host_monotonic",
+      "sample_clock_source": "host_monotonic_aligned",
+      "sample_time_source_role": "host_received",
+      "sample_time_unit": "ms",
+      "live_subscription_used": true,
+      "csv_polling_masquerade": false,
+      "mcp_window_updates": [
+        {
+          "update_index": 1,
+          "observed_at": "2026-12-26T09:07:40.887356+00:00",
+          "observed_mono_s": 240978.831354,
+          "produced_at": "2026-12-26T09:07:39.949984+00:00",
+          "observation_clock_source": "host_wall_utc+host_monotonic",
+          "via_mcp_tool": "lab_execute",
+          "mcp_run_id": "run-20261226T090740Z-64d02eec",
+          "task_id": "task-1cc2a8cd5188",
+          "window_snapshot_id": "win-20cfbe3586bd",
+          "result_sequence": 1,
+          "sample_time_range": [
+            1735200000005.0,
+            1735200000005.0
+          ],
+          "sample_clock_source": "host_monotonic_aligned",
+          "sample_time_unit": "ms",
+          "sample_count": 2,
+          "quality_flags": [
+            "valid"
+          ],
+          "sampling_active_at_observation": true,
+          "phase": "initial_online"
+        },
+        {
+          "update_index": 2,
+          "observed_at": "2026-12-26T09:07:42.692049+00:00",
+          "observed_mono_s": 240980.636044,
+          "produced_at": "2026-12-26T09:07:41.740258+00:00",
+          "observation_clock_source": "host_wall_utc+host_monotonic",
+          "via_mcp_tool": "lab_execute",
+          "mcp_run_id": "run-20261226T090742Z-0e9c1c04",
+          "task_id": "task-1cc2a8cd5188",
+          "window_snapshot_id": "win-599afc90c1da",
+          "result_sequence": 2,
+          "sample_time_range": [
+            1735200000005.0,
+            1735200000010.0
+          ],
+          "sample_clock_source": "host_monotonic_aligned",
+          "sample_time_unit": "ms",
+          "sample_count": 4,
+          "quality_flags": [
+            "valid"
+          ],
+          "sampling_active_at_observation": true,
+          "phase": "initial_online"
+        },
+        {
+          "update_index": 3,
+          "observed_at": "2026-12-26T09:07:47.768069+00:00",
+          "observed_mono_s": 240985.712066,
+          "produced_at": "2026-12-26T09:07:45.495317+00:00",
+          "observation_clock_source": "host_wall_utc+host_monotonic",
+          "via_mcp_tool": "lab_execute",
+          "mcp_run_id": "run-20261226T090747Z-4b0b4dff",
+          "task_id": "task-1cc2a8cd5188",
+          "window_snapshot_id": "win-915178766b95",
+          "result_sequence": 3,
+          "sample_time_range": [
+            1735200000005.0,
+            1735200000015.0
+          ],
+          "sample_clock_source": "host_monotonic_aligned",
+          "sample_time_unit": "ms",
+          "sample_count": 6,
+          "quality_flags": [
+            "valid"
+          ],
+          "sampling_active_at_observation": true,
+          "phase": "foreground_busy"
+        },
+        {
+          "update_index": 4,
+          "observed_at": "2026-12-26T09:07:50.084709+00:00",
+          "observed_mono_s": 240988.028709,
+          "produced_at": "2026-12-26T09:07:48.817792+00:00",
+          "observation_clock_source": "host_wall_utc+host_monotonic",
+          "via_mcp_tool": "lab_execute",
+          "mcp_run_id": "run-20261226T090749Z-9203e655",
+          "task_id": "task-1cc2a8cd5188",
+          "window_snapshot_id": "win-9983d8ccf8b2",
+          "result_sequence": 4,
+          "sample_time_range": [
+            1735200000010.0,
+            1735200000020.0
+          ],
+          "sample_clock_source": "host_monotonic_aligned",
+          "sample_time_unit": "ms",
+          "sample_count": 6,
+          "quality_flags": [
+            "valid"
+          ],
+          "sampling_active_at_observation": true,
+          "phase": "panel_closed"
+        },
+        {
+          "update_index": 5,
+          "observed_at": "2026-12-26T09:07:52.501890+00:00",
+          "observed_mono_s": 240990.44589,
+          "produced_at": "2026-12-26T09:07:51.135752+00:00",
+          "observation_clock_source": "host_wall_utc+host_monotonic",
+          "via_mcp_tool": "lab_execute",
+          "mcp_run_id": "run-20261226T090752Z-befdd070",
+          "task_id": "task-1cc2a8cd5188",
+          "window_snapshot_id": "win-30e4c3792678",
+          "result_sequence": 5,
+          "sample_time_range": [
+            1735200000015.0,
+            1735200000025.0
+          ],
+          "sample_clock_source": "host_monotonic_aligned",
+          "sample_time_unit": "ms",
+          "sample_count": 6,
+          "quality_flags": [
+            "valid"
+          ],
+          "sampling_active_at_observation": true,
+          "phase": "after_dialog_exit"
+        }
+      ],
+      "foreground_busy": {
+        "phase": "foreground_busy",
+        "started_at": "2026-12-26T09:07:43.530102+00:00",
+        "ended_at": "2026-12-26T09:07:46.582780+00:00",
+        "started_mono_s": 240981.474094,
+        "ended_mono_s": 240984.526778,
+        "updates_during_phase": 1,
+        "observed_window_ids": [
+          "win-915178766b95"
+        ],
+        "independent_of_chart_ui": null,
+        "reconnected_at": null,
+        "notes": "前台 Kernel 持有长计算且 lab_status=busy 期间，后台滚动任务独立推进并由 MCP 确认。"
+      },
+      "panel_closed": {
+        "phase": "panel_closed",
+        "started_at": "2026-12-26T09:07:48.792726+00:00",
+        "ended_at": "2026-12-26T09:07:51.133602+00:00",
+        "started_mono_s": 240986.736726,
+        "ended_mono_s": 240989.077595,
+        "updates_during_phase": 1,
+        "observed_window_ids": [
+          "win-9983d8ccf8b2"
+        ],
+        "independent_of_chart_ui": true,
+        "reconnected_at": null,
+        "notes": "关闭 Live Watch 面板后 panel_count=0，独立订阅驱动滚动任务继续产出新窗口。"
+      },
+      "dialog_exit": {
+        "phase": "dialog_exit",
+        "started_at": "2026-12-26T09:07:51.133623+00:00",
+        "ended_at": "2026-12-26T09:07:54.805548+00:00",
+        "started_mono_s": 240989.077609,
+        "ended_mono_s": 240992.749539,
+        "updates_during_phase": 1,
+        "observed_window_ids": [
+          "win-30e4c3792678"
+        ],
+        "independent_of_chart_ui": null,
+        "reconnected_at": "2026-12-26T09:07:51.152365+00:00",
+        "notes": "对话退出期间后台任务继续产窗，重连后经 MCP 与人工无 AI CLI 接管并导出。"
+      },
+      "events": [
+        {
+          "at": "2026-12-26T09:07:35.244740+00:00",
+          "kind": "sampling_started"
+        },
+        {
+          "at": "2026-12-26T09:07:39.033179+00:00",
+          "kind": "mcp_lab_started",
+          "run_id": "run-20261226T090738Z-65ba4eea"
+        },
+        {
+          "at": "2026-12-26T09:07:39.946303+00:00",
+          "kind": "rolling_task_submitted",
+          "task_id": "task-1cc2a8cd5188"
+        },
+        {
+          "at": "2026-12-26T09:07:54.809410+00:00",
+          "kind": "sampling_ended"
+        }
+      ]
+    },
+    "fault_scenarios": [
+      {
+        "scenario_id": "backlog_gap",
+        "injected": true,
+        "fault_located": true,
+        "stale_marked": false,
+        "upstream_sampling_blocked": false,
+        "upstream_sampling_continued": true,
+        "upstream_samples_during_or_after_fault": 20,
+        "last_valid_sample_time_preserved": true,
+        "silent_stitching_occurred": false,
+        "unconfirmed_resume_rejected": null,
+        "confirmed_recovery_new_segment": null,
+        "sibling_task_unaffected": null,
+        "subscription_released": null,
+        "orphan_workers_remaining": null,
+        "sampling_stopped_by_lab": null,
+        "gap_policy": "latest",
+        "missing_sample_count": null,
+        "details": {
+          "gap_event_count": 1,
+          "skipped_range_count": 1,
+          "quality_flags": [
+            "valid"
+          ]
+        }
+      },
+      {
+        "scenario_id": "disconnect_recovery",
+        "injected": true,
+        "fault_located": true,
+        "stale_marked": true,
+        "upstream_sampling_blocked": false,
+        "upstream_sampling_continued": true,
+        "upstream_samples_during_or_after_fault": 4,
+        "last_valid_sample_time_preserved": true,
+        "silent_stitching_occurred": false,
+        "unconfirmed_resume_rejected": true,
+        "confirmed_recovery_new_segment": "seg-002",
+        "sibling_task_unaffected": null,
+        "subscription_released": null,
+        "orphan_workers_remaining": null,
+        "sampling_stopped_by_lab": null,
+        "gap_policy": null,
+        "missing_sample_count": null,
+        "details": {
+          "new_session_id": "sess-live-3",
+          "new_firmware": "t23_bench_synthetic.elf@555555555555",
+          "last_valid_sample_time": 1735200101010.0
+        }
+      },
+      {
+        "scenario_id": "task_exception",
+        "injected": true,
+        "fault_located": true,
+        "stale_marked": true,
+        "upstream_sampling_blocked": false,
+        "upstream_sampling_continued": true,
+        "upstream_samples_during_or_after_fault": 8,
+        "last_valid_sample_time_preserved": true,
+        "silent_stitching_occurred": false,
+        "unconfirmed_resume_rejected": null,
+        "confirmed_recovery_new_segment": null,
+        "sibling_task_unaffected": true,
+        "subscription_released": null,
+        "orphan_workers_remaining": null,
+        "sampling_stopped_by_lab": null,
+        "gap_policy": null,
+        "missing_sample_count": null,
+        "details": {
+          "error_ename": "ZeroDivisionError",
+          "last_valid_sample_time": 1735200102010.0,
+          "sibling_result_count": 3
+        }
+      },
+      {
+        "scenario_id": "lab_exit",
+        "injected": true,
+        "fault_located": true,
+        "stale_marked": true,
+        "upstream_sampling_blocked": false,
+        "upstream_sampling_continued": true,
+        "upstream_samples_during_or_after_fault": 16,
+        "last_valid_sample_time_preserved": true,
+        "silent_stitching_occurred": false,
+        "unconfirmed_resume_rejected": null,
+        "confirmed_recovery_new_segment": null,
+        "sibling_task_unaffected": null,
+        "subscription_released": true,
+        "orphan_workers_remaining": 0,
+        "sampling_stopped_by_lab": false,
+        "gap_policy": null,
+        "missing_sample_count": null,
+        "details": {
+          "graceful_stop_unsubscribed": 1,
+          "abrupt_kill_orphan_cleared": true,
+          "dual_project_cross_task_rejected_code": "TASK_NOT_FOUND"
+        }
+      }
+    ],
+    "benchmark_evidence": {
+      "lab_disabled": {
+        "state_name": "lab_disabled",
+        "firmware": "t23_bench_synthetic.elf@555555555555",
+        "channels": [
+          "motor_speed",
+          "hidden_curve_var",
+          "motor_current",
+          "fault_flag"
+        ],
+        "configured_interval_ms": 5.0,
+        "configured_rate_hz": 200.0,
+        "duration_s": 0.420584,
+        "upstream_emitted_frames": 80,
+        "upstream_emitted_samples": 320,
+        "upstream_effective_throughput_sps": 760.8472,
+        "upstream_archive_rows_written": 80,
+        "upstream_sampling_blocked": false,
+        "upstream_backpressured": false,
+        "lab_received_batches": 0,
+        "lab_received_samples": 0,
+        "lab_effective_throughput_sps": 0.0,
+        "lab_processed_windows": 0,
+        "latency_segments": [
+          {
+            "segment_name": "upstream_frame_delivery_ms",
+            "clock_source": "host_monotonic_hrtime",
+            "time_source_role": "host_monotonic",
+            "clock_calibrated": true,
+            "cross_clock_domain": false,
+            "sample_count": 80,
+            "min_ms": 0.0264,
+            "p50_ms": 0.0877,
+            "p95_ms": 0.1649,
+            "p99_ms": 0.2059,
+            "max_ms": 0.2059,
+            "notes": "上游宿主进程内单调时钟测量的单帧派发耗时（含归档与独立订阅入队）。"
+          },
+          {
+            "segment_name": "device_sampling_to_host_result_uncalibrated",
+            "clock_source": "device_vs_host_uncalibrated",
+            "time_source_role": "cross_clock_uncalibrated",
+            "clock_calibrated": false,
+            "cross_clock_domain": true,
+            "sample_count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null,
+            "notes": "设备采样时钟与宿主时钟未校准，按规格不计算跨时钟绝对延迟，仅报告同源分段延迟。"
+          }
+        ],
+        "gap_count": 0,
+        "missing_sample_count": 0,
+        "duplicate_batch_count": 0,
+        "duplicate_sample_count": 0,
+        "backlog_max_depth": 0,
+        "backlog_evicted_batches": 0,
+        "backlog_evicted_samples": 0,
+        "upstream_rss_mb_peak": 87.6328,
+        "lab_backend_rss_mb_peak": 0.0,
+        "lab_worker_rss_mb_peak": 0.0,
+        "total_lab_rss_mb_peak": 0.0,
+        "upstream_cpu_time_s": 0.02077,
+        "upstream_cpu_percent": 4.9384,
+        "lab_total_cpu_time_s": 0.0,
+        "lab_total_cpu_percent": 0.0,
+        "notes": "未启用 Lab 后端与任何独立订阅时的上游基线。"
+      },
+      "subscribe_only": {
+        "state_name": "subscribe_only",
+        "firmware": "t23_bench_synthetic.elf@555555555555",
+        "channels": [
+          "motor_speed",
+          "hidden_curve_var",
+          "motor_current",
+          "fault_flag"
+        ],
+        "configured_interval_ms": 5.0,
+        "configured_rate_hz": 200.0,
+        "duration_s": 0.431384,
+        "upstream_emitted_frames": 80,
+        "upstream_emitted_samples": 320,
+        "upstream_effective_throughput_sps": 741.7988,
+        "upstream_archive_rows_written": 80,
+        "upstream_sampling_blocked": false,
+        "upstream_backpressured": false,
+        "lab_received_batches": 80,
+        "lab_received_samples": 320,
+        "lab_effective_throughput_sps": 741.7985,
+        "lab_processed_windows": 0,
+        "latency_segments": [
+          {
+            "segment_name": "upstream_frame_delivery_ms",
+            "clock_source": "host_monotonic_hrtime",
+            "time_source_role": "host_monotonic",
+            "clock_calibrated": true,
+            "cross_clock_domain": false,
+            "sample_count": 80,
+            "min_ms": 0.0705,
+            "p50_ms": 0.1106,
+            "p95_ms": 0.2144,
+            "p99_ms": 0.3392,
+            "max_ms": 0.3392,
+            "notes": "上游宿主进程内单调时钟测量的单帧派发耗时（含归档与独立订阅入队）。"
+          },
+          {
+            "segment_name": "lab_pull_roundtrip_ms",
+            "clock_source": "host_perf_counter",
+            "time_source_role": "host_monotonic",
+            "clock_calibrated": true,
+            "cross_clock_domain": false,
+            "sample_count": 80,
+            "min_ms": 1.9572,
+            "p50_ms": 5.2867,
+            "p95_ms": 6.3007,
+            "p99_ms": 15.5251,
+            "max_ms": 15.5251,
+            "notes": "仅订阅模式下单次非空 lab.pull HTTP 往返耗时（宿主单调时钟）。"
+          },
+          {
+            "segment_name": "device_sampling_to_host_result_uncalibrated",
+            "clock_source": "device_vs_host_uncalibrated",
+            "time_source_role": "cross_clock_uncalibrated",
+            "clock_calibrated": false,
+            "cross_clock_domain": true,
+            "sample_count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null,
+            "notes": "设备采样时钟与宿主时钟未校准，按规格不计算跨时钟绝对延迟，仅报告同源分段延迟。"
+          }
+        ],
+        "gap_count": 0,
+        "missing_sample_count": 0,
+        "duplicate_batch_count": 0,
+        "duplicate_sample_count": 0,
+        "backlog_max_depth": 1,
+        "backlog_evicted_batches": 0,
+        "backlog_evicted_samples": 0,
+        "upstream_rss_mb_peak": 87.6641,
+        "lab_backend_rss_mb_peak": 162.7695,
+        "lab_worker_rss_mb_peak": 0.0,
+        "total_lab_rss_mb_peak": 162.7695,
+        "upstream_cpu_time_s": 0.083647,
+        "upstream_cpu_percent": 19.3904,
+        "lab_total_cpu_time_s": 0.08,
+        "lab_total_cpu_percent": 18.545,
+        "notes": "仅开启 T11/T12 独立订阅增量拉取，不启动分析脚本子进程。"
+      },
+      "analysis_running": {
+        "state_name": "analysis_running",
+        "firmware": "t23_bench_synthetic.elf@555555555555",
+        "channels": [
+          "motor_speed",
+          "hidden_curve_var",
+          "motor_current",
+          "fault_flag"
+        ],
+        "configured_interval_ms": 5.0,
+        "configured_rate_hz": 200.0,
+        "duration_s": 0.433339,
+        "upstream_emitted_frames": 80,
+        "upstream_emitted_samples": 320,
+        "upstream_effective_throughput_sps": 738.4524,
+        "upstream_archive_rows_written": 80,
+        "upstream_sampling_blocked": false,
+        "upstream_backpressured": false,
+        "lab_received_batches": 80,
+        "lab_received_samples": 320,
+        "lab_effective_throughput_sps": 738.4519,
+        "lab_processed_windows": 40,
+        "latency_segments": [
+          {
+            "segment_name": "upstream_frame_delivery_ms",
+            "clock_source": "host_monotonic_hrtime",
+            "time_source_role": "host_monotonic",
+            "clock_calibrated": true,
+            "cross_clock_domain": false,
+            "sample_count": 80,
+            "min_ms": 0.056,
+            "p50_ms": 0.1276,
+            "p95_ms": 0.1982,
+            "p99_ms": 0.2581,
+            "max_ms": 0.2581,
+            "notes": "上游宿主进程内单调时钟测量的单帧派发耗时（含归档与独立订阅入队）。"
+          },
+          {
+            "segment_name": "window_eval_compute_ms",
+            "clock_source": "host_perf_counter",
+            "time_source_role": "host_monotonic",
+            "clock_calibrated": true,
+            "cross_clock_domain": false,
+            "sample_count": 40,
+            "min_ms": 0.0382,
+            "p50_ms": 0.0513,
+            "p95_ms": 0.108,
+            "p99_ms": 0.1209,
+            "max_ms": 0.1209,
+            "notes": "隔离子进程内单次冻结窗口 NumPy 统计求值耗时（宿主单调时钟）。"
+          },
+          {
+            "segment_name": "device_sampling_to_host_result_uncalibrated",
+            "clock_source": "device_vs_host_uncalibrated",
+            "time_source_role": "cross_clock_uncalibrated",
+            "clock_calibrated": false,
+            "cross_clock_domain": true,
+            "sample_count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null,
+            "notes": "设备采样时钟与宿主时钟未校准，按规格不计算跨时钟绝对延迟，仅报告同源分段延迟。"
+          }
+        ],
+        "gap_count": 0,
+        "missing_sample_count": 0,
+        "duplicate_batch_count": 0,
+        "duplicate_sample_count": 0,
+        "backlog_max_depth": 8,
+        "backlog_evicted_batches": 0,
+        "backlog_evicted_samples": 0,
+        "upstream_rss_mb_peak": 75.5117,
+        "lab_backend_rss_mb_peak": 328.7266,
+        "lab_worker_rss_mb_peak": 144.5469,
+        "total_lab_rss_mb_peak": 473.2734,
+        "upstream_cpu_time_s": 0.039939,
+        "upstream_cpu_percent": 9.2166,
+        "lab_total_cpu_time_s": 0.23,
+        "lab_total_cpu_percent": 53.0762,
+        "notes": "开启完整 Lab 后端、持久化 Kernel 与 T16/T18 隔离滚动任务并执行 NumPy 计算。"
+      },
+      "threshold_policy": "deferred_until_real_hardware_baseline",
+      "enforced_thresholds": {},
+      "clock_domains": [
+        {
+          "clock_source": "host_monotonic_hrtime",
+          "time_source_role": "host_monotonic",
+          "time_unit": "ms",
+          "calibrated_against_device": false,
+          "notes": "上游宿主进程内单调时钟，用于测量单帧派发耗时。"
+        },
+        {
+          "clock_source": "host_perf_counter",
+          "time_source_role": "host_monotonic",
+          "time_unit": "ms",
+          "calibrated_against_device": false,
+          "notes": "Lab Python 侧单调时钟，用于测量 lab.pull 往返与单窗口求值耗时。"
+        },
+        {
+          "clock_source": "host_monotonic_aligned",
+          "time_source_role": "host_received",
+          "time_unit": "ms",
+          "calibrated_against_device": false,
+          "notes": "上游采样样本时间戳（宿主接收对齐时间，非设备硬件时钟）。"
+        }
+      ]
+    },
+    "pending_real_hardware_items": [
+      "尚未在真实 MCU + 普通传感器持续采样下，经真实 VS Code EmberProbe MCP 在采样结束前观察至少两个不同窗口更新（含前台忙、关闭波形面板与退出外部 AI 对话）。",
+      "尚未在真实 MCU 物理断连重连、重新刷写固件（真实 ELF 变更）、注入脚本异常与 Lab 退出条件下完成上游原采样零阻塞的 A5 实机签收。",
+      "尚未在真实台架相同固件、通道与采样配置下完成未启用 Lab、仅订阅与运行分析三态实机性能基线采集；实测性能验收阈值须待真实台架基线完成后再行确定。"
+    ],
+    "issues": []
+  }
+}
