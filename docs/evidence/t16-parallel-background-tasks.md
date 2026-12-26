@@ -13,6 +13,9 @@
   - 复用 `POST /v1/tasks`（含 `mode` 时创建快照/滚动/累积隔离分析任务；省略 `mode` 时保持原 T18 行为）、`GET /v1/tasks`、`GET /v1/tasks/<task_id>`、`GET /v1/tasks/<task_id>/results` 与 `POST /v1/tasks/<task_id>/control`（`pause`/`resume`/`stop`/`confirm_recovery`）。
 - **T18 进程隔离与守卫不降级**（[src/emberlab/_task_worker.py](../../src/emberlab/_task_worker.py)、[src/emberlab/_stream_task_runner.py](../../src/emberlab/_stream_task_runner.py)）：
   - 每个快照/滚动/累积任务均运行在专属隔离工作子进程（`emberlab._task_worker --mode stream_eval`）中，享有 T18 全套边界：脱敏环境变量、系统资源限额（Linux `RLIMIT_AS`/`RLIMIT_CPU`、Windows Job Object）、PEP 578 `sys.addaudithook` 路径/进程派生/信号/高危 `ctypes` 守卫、输出与异常脱敏截断及防孤儿退出保护（通过常驻进程级 spawner 线程派生子进程，消除 Linux `PR_SET_PDEATHSIG` 临时 HTTP 线程退出误杀问题）；
+  - 协议通道通过 `os.dup(1)` 迁移至私有 fd 并将 fd 1 重定向至 `devnull` 且带 `EMBERLAB_PROTO_V1:` 帧头，物理隔离脚本 `sys.__stdout__`/`os.write(1)` 噪声；协议异常统一包装为结构化 `WorkerProtocolError` 并记录 `task_failed`；
+  - `start_time`/`end_time` 明确限定仅支持 `recording` 录制源的 `snapshot` 模式（`batch_interval_s` 仅支持 `recording`），对 `bridge_live` 显式校验拒绝，禁止接受后静默忽略；
+  - 并发配额通过锁内原子预留槽位与 `_starting_tasks` 登记防止多线程 TOCTOU 超配额并确保 `shutdown_all` 覆盖启动中任务；对 T17 协调器全部访问经 `_pull_lock` 严格串行化；在途求值期间 `pause` 冻结提交（不覆写 `snapshot` 为 `completed`），`stop` 立即丢弃在途结果与强杀退出码而不伪造故障诊断；
   - Bridge 凭据仅留存在受信任后端数据拉取侧，绝不进入用户脚本子进程环境。
 - **T15 快照固化与离线只读查验**（[src/emberlab/background_tasks.py](../../src/emberlab/background_tasks.py)）：
   - 任务提交时在受控 `runs_dir/tasks/<task_id>/snapshot/` 原子固化 `code.py`（附 SHA-256）、`config.json`、`lab.toml` 与 `channels.toml`；
@@ -21,7 +24,7 @@
   - 实时任务直接调用 `open_live_stream` 与 `LiveStreamTaskCoordinator`（`StreamPolicyConfig`），完整承接 `latest`/`complete`/`stop` + `batch_size` 缺失策略、长轮询超时 `stale` 标记（不伪造缺失样本数）及断连/会话/固件切换 `awaiting_reconfirm` 与显式 `confirm_recovery` 分段恢复（新分段开启时 `cumulative` 自动重置分段累计范围与子进程状态，严禁静默拼接）。
 - **CLI 与测试/验证脚本**：
   - 扩展统一 `emberlab tasks` 子命令（[src/emberlab/cli.py](../../src/emberlab/cli.py)）；
-  - 自动化多进程集成测试：[tests/test_background_tasks.py](../../tests/test_background_tasks.py)（7 项多进程端到端场景）；
+  - 自动化多进程集成测试：[tests/test_background_tasks.py](../../tests/test_background_tasks.py)（10 项多进程端到端与复核回归场景）；
   - 独立可复核验证脚本：[scripts/verify_background_tasks_t16.py](../../scripts/verify_background_tasks_t16.py) 与脱敏结构化证据 [docs/evidence/t16-parallel-tasks-verification.json](./t16-parallel-tasks-verification.json)。
 
 ## 2. 验收项实测覆盖摘要（软件多进程 + 可控回环数据源）
@@ -129,8 +132,8 @@ emberlab tasks . --task-id <task_id> --action stop --reason "结束任务" --jso
 
 - `uv run --locked ruff check .`：通过（0 错误）
 - 全部新增与修改文件 AST 控制流嵌套深度核查：全部函数 `<= 2` 层
-- `uv run --locked pytest -v tests/test_background_tasks.py`：`7 passed`
-- `uv run --locked pytest -q`（全量离线与本地回环回归，含 T13/T14/T15/T16/T17/T18/T19）：`348 passed, 5 skipped`（5 项 skipped 为原有依赖上游外部开发副本环境变量的既有跳过项，未放宽或删除任何测试）
+- `uv run --locked pytest -v tests/test_background_tasks.py`：`10 passed`（含并发配额原子性、T18 统一客户端与 CLI `--reason` 兼容、三类模式在途暂停冻结与在途停止无迟到结果/无伪造故障、`bridge_live` 拒收 `start_time`/`end_time`/`batch_interval_s` 及私有协议 fd 隔离与 `WorkerProtocolError` 包装回归）
+- `uv run --locked pytest -q`（全量离线与本地回环回归，含 T13/T14/T15/T16/T17/T18/T19）：`351 passed, 5 skipped`（5 项 skipped 为原有依赖上游外部开发副本环境变量的既有跳过项，未放宽或删除任何测试）
 - `uv run --locked python scripts/verify_background_tasks_t16.py --output docs/evidence/t16-parallel-tasks-verification.json`：通过（`software_verification_passed = true`、`hardware_executed = false`、`a3_hardware_status = "unverified"`）
 
 ```bash

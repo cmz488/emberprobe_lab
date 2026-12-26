@@ -510,14 +510,14 @@ class BackgroundTaskSummary:
 
 @dataclass(frozen=True)
 class BackgroundTaskDetail:
-    """后台分析任务完整详情，包含固化快照、输入范围、质量、过期、错误、分段与事件。"""
+    """工程后台任务完整详情（同时兼容 T16 流式分析任务与 T18 通用隔离任务）。"""
 
     schema_version: int
     task_id: str
     name: str
     kind: str
-    mode: BackgroundTaskMode
-    source_kind: BackgroundTaskSourceKind
+    mode: BackgroundTaskMode | None
+    source_kind: BackgroundTaskSourceKind | None
     state: BackgroundTaskState
     pause_reason: str | None
     workspace: Path
@@ -526,8 +526,8 @@ class BackgroundTaskDetail:
     artifact_path: str
     backend_id: str
     pid: int
-    gap_policy: GapPolicy
-    batch_size: int
+    gap_policy: GapPolicy | None
+    batch_size: int | None
     window_size: int | None
     stale_after_s: float | None
     channels: tuple[str, ...]
@@ -565,6 +565,9 @@ class BackgroundTaskDetail:
     latest_result: BackgroundTaskResult | None
     events: tuple[BackgroundTaskEvent, ...]
     summary: str
+    raw_result: Mapping[str, object] | None = None
+    exit_code: int | None = None
+    pause_mode: str = "stream_coordinator"
 
     @property
     def status(self) -> BackgroundTaskState:
@@ -573,6 +576,8 @@ class BackgroundTaskDetail:
 
     def read_code_snapshot(self) -> str:
         """只读读取固化在任务目录内的提交时脚本源码快照（校验路径边界且不执行代码）。"""
+        if self.mode is None:
+            raise ValueError(f"通用隔离任务 {self.task_id} 不包含 T16 快照目录。")
         snap = _resolve_safe_run_subpath(
             self.task_dir,
             self.code_snapshot_file,
@@ -632,9 +637,13 @@ class BackgroundTaskDetail:
             "artifact_path": self.artifact_path,
             "backend_id": self.backend_id,
             "pid": self.pid,
-            "pause_mode": "stream_coordinator",
-            "exit_code": None,
-            "result": None if self.latest_result is None else self.latest_result.to_dict(),
+            "pause_mode": self.pause_mode,
+            "exit_code": self.exit_code,
+            "result": (
+                dict(self.raw_result)
+                if self.raw_result is not None
+                else (None if self.latest_result is None else self.latest_result.to_dict())
+            ),
             "gap_policy": self.gap_policy,
             "batch_size": self.batch_size,
             "window_size": self.window_size,
@@ -801,23 +810,57 @@ def _dict_tuple(raw: Any) -> tuple[Mapping[str, object], ...]:
     return tuple(dict(item) for item in raw if isinstance(item, Mapping))
 
 
-def deserialize_task_detail(raw: Mapping[str, Any]) -> BackgroundTaskDetail:
-    """将后端响应或落盘字典反序列化为 BackgroundTaskDetail。"""
+def _parse_task_mode_and_policy(
+    raw: Mapping[str, Any],
+) -> tuple[
+    str,
+    BackgroundTaskMode | None,
+    BackgroundTaskSourceKind | None,
+    GapPolicy | None,
+    int | None,
+]:
+    """区分 T16 流式分析任务与 T18 通用隔离任务并严格校验 T16 必填枚举字段。"""
+    kind = str(raw.get("kind") or "background_analysis")
     mode = raw.get("mode")
     source_kind = raw.get("source_kind")
-    state = raw.get("state") or raw.get("status")
+    is_stream = kind == "background_analysis" or mode is not None
+    if not is_stream:
+        return (kind, None, None, None, None)
     gap_policy = raw.get("gap_policy", "latest")
     if mode not in VALID_TASK_MODES:
         raise ValueError(f"非法的后台任务模式：{mode!r}")
     if source_kind not in VALID_TASK_SOURCE_KINDS:
         raise ValueError(f"非法的后台任务数据源类型：{source_kind!r}")
-    if state not in VALID_TASK_STATES:
-        raise ValueError(f"非法的后台任务状态：{state!r}")
     if gap_policy not in VALID_GAP_POLICIES:
         raise ValueError(f"非法的缺失策略：{gap_policy!r}")
+    return (
+        kind,
+        mode,  # type: ignore[return-value]
+        source_kind,  # type: ignore[return-value]
+        gap_policy,  # type: ignore[return-value]
+        int(raw.get("batch_size") or 1),
+    )
+
+
+def deserialize_task_detail(raw: Mapping[str, Any]) -> BackgroundTaskDetail:
+    """将后端响应或落盘字典反序列化为 BackgroundTaskDetail（兼容 T16 与 T18 通用任务）。"""
+    state = raw.get("state") or raw.get("status")
+    if state not in VALID_TASK_STATES:
+        raise ValueError(f"非法的后台任务状态：{state!r}")
+    kind, mode, source_kind, gap_policy, batch_size = _parse_task_mode_and_policy(raw)
 
     raw_latest = raw.get("latest_result")
     latest_res = deserialize_task_result(raw_latest) if isinstance(raw_latest, Mapping) else None
+    raw_res = raw.get("result")
+    raw_exec_result = raw_res if mode is None and isinstance(raw_res, Mapping) else None
+    raw_err = raw.get("error")
+    if raw_err is None and raw_exec_result is not None:
+        raw_err = raw_exec_result.get("error")
+    parsed_error = _parse_task_error(raw_err)
+    last_error = str(raw["last_error"]) if raw.get("last_error") else None
+    if last_error is None and parsed_error is not None:
+        last_error = f"{parsed_error.ename}: {parsed_error.evalue}"
+
     raw_cov = raw.get("coverage")
     raw_lvst = raw.get("last_valid_sample_time")
     raw_stale_after = raw.get("stale_after_s")
@@ -832,24 +875,26 @@ def deserialize_task_detail(raw: Mapping[str, Any]) -> BackgroundTaskDetail:
     script_src = raw.get("source_script_path")
     if script_src is None:
         script_src = raw.get("script_path")
+    ws_str = str(raw.get("workspace") or ".")
+    tdir_str = str(raw.get("task_dir") or ws_str)
 
     return BackgroundTaskDetail(
         schema_version=int(raw.get("schema_version", BACKGROUND_TASK_SCHEMA_VERSION)),
         task_id=validate_task_id(str(raw["task_id"])),
-        name=str(raw.get("name") or ""),
-        kind=str(raw.get("kind") or "background_analysis"),
-        mode=mode,  # type: ignore[arg-type]
-        source_kind=source_kind,  # type: ignore[arg-type]
+        name=str(raw.get("name") or raw["task_id"]),
+        kind=kind,
+        mode=mode,
+        source_kind=source_kind,
         state=state,  # type: ignore[arg-type]
         pause_reason=str(raw["pause_reason"]) if raw.get("pause_reason") is not None else None,
-        workspace=Path(str(raw["workspace"])),
+        workspace=Path(ws_str),
         project_name=str(raw.get("project_name") or ""),
-        task_dir=Path(str(raw["task_dir"])),
+        task_dir=Path(tdir_str),
         artifact_path=str(raw.get("artifact_path") or ""),
         backend_id=str(raw.get("backend_id") or ""),
         pid=int(raw.get("pid") or 0),
-        gap_policy=gap_policy,  # type: ignore[arg-type]
-        batch_size=int(raw.get("batch_size") or 1),
+        gap_policy=gap_policy,
+        batch_size=batch_size,
         window_size=_parse_optional_int(raw.get("window_size")),
         stale_after_s=(
             float(raw_stale_after) if isinstance(raw_stale_after, (int, float)) else None
@@ -888,11 +933,17 @@ def deserialize_task_detail(raw: Mapping[str, Any]) -> BackgroundTaskDetail:
         segments=_dict_tuple(raw.get("segments")),
         confirmations=_dict_tuple(raw.get("confirmations")),
         pending_confirmation=dict(raw_pending) if isinstance(raw_pending, Mapping) else None,
-        error=_parse_task_error(raw.get("error")),
-        last_error=str(raw["last_error"]) if raw.get("last_error") else None,
+        error=parsed_error,
+        last_error=last_error,
         latest_result=latest_res,
         events=events,
         summary=str(raw.get("summary") or ""),
+        raw_result=dict(raw_exec_result) if raw_exec_result is not None else None,
+        exit_code=_parse_optional_int(raw.get("exit_code")),
+        pause_mode=str(
+            raw.get("pause_mode")
+            or ("stream_coordinator" if mode is not None else "cooperative_checkpoint")
+        ),
     )
 
 
@@ -1227,6 +1278,15 @@ def _build_submit_body(
         input_path,
         channels,
     )
+    if (valid_start is not None or valid_end is not None) and (
+        source_kind != "recording" or mode != "snapshot"
+    ):
+        raise ValueError(
+            "start_time/end_time 仅支持 recording 录制源的 snapshot 模式，"
+            "bridge_live 实时流与 rolling/cumulative 模式不支持固定起止时间参数。"
+        )
+    if source_kind == "bridge_live" and batch_interval_s > 0.0:
+        raise ValueError("batch_interval_s 仅支持 recording 录制源控速，bridge_live 不支持该参数。")
     if config is not None and not isinstance(config, Mapping):
         raise ValueError("config 必须为字典对象（Mapping）。")
     user_cfg = dict(config) if config is not None else {}

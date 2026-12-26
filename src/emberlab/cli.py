@@ -38,7 +38,6 @@ from emberlab.kernel_backend import (
     control_project_task,
     get_audit_log,
     get_backend_status,
-    get_project_task,
     interrupt_kernel,
     restart_kernel,
     runtime_dir_path,
@@ -993,10 +992,7 @@ def _dispatch_task_by_id_cli(ws: Path, args: argparse.Namespace) -> dict[str, ob
         items = get_background_task_results(ws, task_id, limit=args.limit)
         return {"task_id": task_id, "results": [item.to_dict() for item in items]}
     if action == "get":
-        try:
-            return get_background_task(ws, task_id).to_dict()
-        except ValueError:
-            return get_project_task(ws, task_id).to_dict()
+        return get_background_task(ws, task_id).to_dict()
     if action == "confirm-recovery":
         res = confirm_background_task_recovery(
             ws,

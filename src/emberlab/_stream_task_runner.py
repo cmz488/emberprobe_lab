@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from emberlab._task_worker import PROTO_FRAME_PREFIX
 from emberlab.background_tasks import (
     BACKGROUND_TASK_SCHEMA_VERSION,
     TERMINAL_BACKGROUND_STATES,
@@ -117,6 +118,10 @@ class TaskConflictError(RuntimeError):
     def __init__(self, message: str, *, code: str = "TASK_STATE_CONFLICT") -> None:
         super().__init__(message)
         self.code = code
+
+
+class _TaskAbortedSignal(BaseException):
+    """任务已收到停止指令时用于穿透 T17 协调器异常捕获并丢弃在途求值结果的内部控制信号。"""
 
 
 class _WorkerEvalError(RuntimeError):
@@ -275,8 +280,40 @@ class _IsolatedStreamWorkerClient:
             occurred_at=str(raw.get("occurred_at") or utc_now_iso()),
         )
 
+    def _decode_protocol_frame(self, raw_line: str, *, context: str) -> dict[str, Any]:
+        """校验私有协议帧头并解析严格 JSON 对象，任何错位或非 JSON 均转为结构化协议错误。"""
+        stripped = raw_line.strip()
+        if not stripped.startswith(PROTO_FRAME_PREFIX):
+            raise _WorkerEvalError(
+                BackgroundTaskError(
+                    ename="WorkerProtocolError",
+                    evalue=f"{context}收到非法协议帧（缺少帧头标识）。",
+                    occurred_at=utc_now_iso(),
+                )
+            )
+        body = stripped[len(PROTO_FRAME_PREFIX) :]
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise _WorkerEvalError(
+                BackgroundTaskError(
+                    ename="WorkerProtocolError",
+                    evalue=f"{context}协议 JSON 解析失败：{exc}",
+                    occurred_at=utc_now_iso(),
+                )
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise _WorkerEvalError(
+                BackgroundTaskError(
+                    ename="WorkerProtocolError",
+                    evalue=f"{context}返回了非对象协议响应。",
+                    occurred_at=utc_now_iso(),
+                )
+            )
+        return parsed
+
     def _read_handshake_line(self, proc: subprocess.Popen[str]) -> dict[str, Any]:
-        """在限定时间内读取子进程启动就绪握手 JSON 行。"""
+        """在限定时间内读取子进程启动就绪握手协议帧。"""
         result_box: list[str] = []
 
         def _reader() -> None:
@@ -296,11 +333,11 @@ class _IsolatedStreamWorkerClient:
             code = proc.poll()
             self.close()
             raise RuntimeError(f"隔离分析子进程在就绪前意外退出（退出码 {code}）。")
-        parsed = json.loads(line)
-        if not isinstance(parsed, dict):
+        try:
+            return self._decode_protocol_frame(line, context="子进程启动握手")
+        except _WorkerEvalError as exc:
             self.close()
-            raise RuntimeError("隔离分析子进程握手响应格式无效。")
-        return parsed
+            raise RuntimeError(exc.error.evalue) from exc
 
     def start(self) -> int:
         """启动隔离子进程并完成脚本编译与守卫就绪握手，失败时清理进程并抛错。"""
@@ -360,16 +397,7 @@ class _IsolatedStreamWorkerClient:
                     occurred_at=utc_now_iso(),
                 )
             )
-        parsed = json.loads(raw_resp)
-        if not isinstance(parsed, dict):
-            raise _WorkerEvalError(
-                BackgroundTaskError(
-                    ename="WorkerProtocolError",
-                    evalue="隔离分析子进程返回了无效响应。",
-                    occurred_at=utc_now_iso(),
-                )
-            )
-        return parsed
+        return self._decode_protocol_frame(raw_resp, context="隔离分析子进程")
 
     def evaluate_window(
         self,
@@ -556,6 +584,8 @@ class StreamBackgroundTask:
         self._resume_event = threading.Event()
         self._resume_event.set()
         self._shutdown_requested = False
+        self._pending_coord_pause: str | None = None
+        self._pending_coord_resume = False
         self._thread: threading.Thread | None = None
         self._worker: _IsolatedStreamWorkerClient | None = None
         self._coordinator: LiveStreamTaskCoordinator | None = None
@@ -853,18 +883,41 @@ class StreamBackgroundTask:
             raise ValueError(f"{exc.error.ename}: {exc.error.evalue}") from exc
         self._worker = worker
 
+    def _is_aborted_locked_check(self) -> bool:
+        """判断当前任务是否已进入停止流程。"""
+        with self._lock:
+            return self._shutdown_requested or self._state == "stopped"
+
+    def _check_pause_commit_gate(self) -> bool:
+        """检查当前任务是否仍在暂停等待态；若已停止立即抛出中止信号。"""
+        with self._lock:
+            if self._shutdown_requested or self._state in TERMINAL_BACKGROUND_STATES:
+                raise _TaskAbortedSignal("任务已停止，丢弃在途求值结果。")
+            return self._state == "paused"
+
+    def _wait_if_paused_before_commit(self) -> None:
+        """在提交在途求值结果前冻结暂停态并在停止时立即丢弃结果。"""
+        while self._check_pause_commit_gate():
+            self._resume_event.wait(timeout=0.05)
+
     def _eval_window_in_worker(self, window: Window) -> Mapping[str, object]:
-        """将单个冻结窗口发往隔离子进程计算，并在捕获异常时记录结构化诊断。"""
-        assert self._worker is not None
+        """将单个冻结窗口发往隔离子进程计算；暂停时冻结提交，停止时丢弃在途结果与强杀错误。"""
+        if self._is_aborted_locked_check():
+            raise _TaskAbortedSignal("任务已停止，跳过窗口求值。")
+        worker = self._worker
+        if worker is None:
+            raise _TaskAbortedSignal("工作进程已释放。")
         with self._lock:
             reset_flag = self._pending_reset_state
             self._pending_reset_state = False
         try:
-            custom_out, stdout, stderr, truncated = self._worker.evaluate_window(
+            custom_out, stdout, stderr, truncated = worker.evaluate_window(
                 window,
                 reset_state=reset_flag,
             )
         except _WorkerEvalError as exc:
+            if self._is_aborted_locked_check():
+                raise _TaskAbortedSignal("任务已停止，忽略终止子进程产生的退出错误。") from None
             with self._lock:
                 self._captured_error = exc.error
                 self._last_eval_io = (exc.stdout, exc.stderr, exc.truncated)
@@ -877,7 +930,11 @@ class StreamBackgroundTask:
                     details={"task_id": self.task_id},
                 )
             raise
+
+        self._wait_if_paused_before_commit()
         with self._lock:
+            if self._shutdown_requested or self._state in TERMINAL_BACKGROUND_STATES:
+                raise _TaskAbortedSignal("任务已停止，丢弃在途求值结果。")
             self._last_eval_io = (stdout, stderr, truncated)
         return {} if custom_out is None else custom_out
 
@@ -946,15 +1003,32 @@ class StreamBackgroundTask:
             created_at=rec.created_at or utc_now_iso(),
         )
 
+    def _fallback_error_from_last_error_unlocked(self) -> None:
+        """当非停止任务在协调器进入 failed 但未记录结构化 error 时，补齐脱敏故障对象与事件。"""
+        if self._state != "failed" or self._error is not None:
+            return
+        raw_msg = self._last_error or "后台任务执行失败。"
+        ename, _, evalue = raw_msg.partition(":")
+        self._error = BackgroundTaskError(
+            ename=ename.strip() or "TaskExecutionError",
+            evalue=self._safe_text(evalue.strip() if evalue else raw_msg),
+            occurred_at=utc_now_iso(),
+        )
+        self._last_error = f"{self._error.ename}: {self._error.evalue}"
+        self._finished_at = self._error.occurred_at
+        self._record_event_unlocked("task_failed", f"任务脚本执行异常：{self._last_error}")
+
     def _sync_from_coordinator_unlocked(self) -> bool:
-        """从 T17 协调器同步状态、缺口记录、过期状态、分段与新产出结果。"""
+        """在调用方已持有 _pull_lock 且持 _lock 前提下同步 T17 协调器状态与新结果。"""
         if self._coordinator is None or self._coord_task_id is None:
+            return False
+        if self._shutdown_requested or self._state in ("stopped", "completed"):
             return False
         snap: TaskStatusSnapshot = self._coordinator.task_status(self._coord_task_id)
         all_results = self._coordinator.task_results(self._coord_task_id)
         changed = False
 
-        if len(all_results) > self._seen_coord_results:
+        if self._state != "paused" and len(all_results) > self._seen_coord_results:
             for item in all_results[self._seen_coord_results :]:
                 self._result_seq += 1
                 converted = self._convert_coord_result_unlocked(item, sequence=self._result_seq)
@@ -971,7 +1045,7 @@ class StreamBackgroundTask:
             self._segment_id,
             self._pending_confirmation is not None,
         )
-        if self._state not in ("completed", "stopped"):
+        if self._state not in ("paused", "completed", "stopped"):
             self._state = snap.task_state
             self._pause_reason = snap.pause_reason
         self._session_id = snap.session_id
@@ -1005,6 +1079,7 @@ class StreamBackgroundTask:
             self._last_error = f"{self._error.ename}: {self._error.evalue}"
             self._finished_at = self._captured_error.occurred_at
             self._record_event_unlocked("task_failed", f"任务脚本执行异常：{self._last_error}")
+        self._fallback_error_from_last_error_unlocked()
 
         curr_marker = (
             self._state,
@@ -1090,6 +1165,37 @@ class StreamBackgroundTask:
         if self._sync_from_coordinator_unlocked():
             self._persist_unlocked()
 
+    def _apply_pending_coord_transitions_locked(self) -> None:
+        """在持有 _pull_lock 下补齐暂停/恢复控制到 T17 协调器，确保协调器单线程串行访问。"""
+        coord = self._coordinator
+        cid = self._coord_task_id
+        if coord is None or cid is None:
+            return
+        with self._lock:
+            pause_reason = self._pending_coord_pause
+            do_resume = self._pending_coord_resume
+            self._pending_coord_pause = None
+            self._pending_coord_resume = False
+        if pause_reason is not None:
+            with contextlib.suppress(Exception):
+                coord.pause_task(cid, reason=pause_reason)
+        if do_resume:
+            with contextlib.suppress(Exception):
+                coord.resume_task(cid)
+
+    def _try_sync_coordinator_nonblocking(self) -> None:
+        """尝试非阻塞获取 _pull_lock 同步 T17 协调器状态，避免与拉取线程并发读写撕裂。"""
+        if self._coordinator is None:
+            return
+        if not self._pull_lock.acquire(blocking=False):
+            return
+        try:
+            self._apply_pending_coord_transitions_locked()
+            with self._lock:
+                self._sync_and_persist_if_changed_unlocked()
+        finally:
+            self._pull_lock.release()
+
     def _check_before_pull(self) -> str:
         """检查当前任务是否应停止循环、空转刷新过期状态或执行单步拉取。"""
         with self._lock:
@@ -1098,7 +1204,6 @@ class StreamBackgroundTask:
             if self._coordinator is None:
                 return "stop"
             if self._state in ("paused", "awaiting_reconfirm"):
-                self._sync_and_persist_if_changed_unlocked()
                 return "wait"
             return "pull"
 
@@ -1115,7 +1220,7 @@ class StreamBackgroundTask:
     def _record_loop_failure(self, exc: Exception) -> None:
         """记录拉取循环未预期异常并将任务转入 failed 终态落盘。"""
         with self._lock:
-            if self._state in TERMINAL_BACKGROUND_STATES:
+            if self._shutdown_requested or self._state in TERMINAL_BACKGROUND_STATES:
                 return
             err_obj = BackgroundTaskError(
                 ename=type(exc).__name__,
@@ -1130,36 +1235,8 @@ class StreamBackgroundTask:
             self._record_event_unlocked("task_failed", f"后台拉取循环异常：{self._last_error}")
             self._persist_unlocked()
 
-    def _step_pull_once_locked(self) -> bool:
-        """在持拉取锁下执行单步协调器拉取，返回 False 表示应结束循环。"""
-        with self._pull_lock:
-            coord = self._coordinator
-            if coord is None or self._shutdown_requested:
-                return False
-            if self.status != "running":
-                return True
-            coord.step_pull(timeout_ms=self.pull_timeout_ms)
-        return True
-
-    def _run_live_step_once(self) -> bool:
-        """执行单步实时拉取与状态同步（拉取不长时间占用状态锁，保证控制响应）。"""
-        decision = self._check_before_pull()
-        if decision == "stop":
-            return False
-        if decision == "wait":
-            return True
-
-        try:
-            if not self._step_pull_once_locked():
-                return False
-        except RecoveryConfirmationRequiredError:
-            with self._lock:
-                self._sync_and_persist_if_changed_unlocked()
-            return True
-        except Exception as exc:
-            self._record_loop_failure(exc)
-            return False
-
+    def _sync_after_step_pull(self) -> bool:
+        """单步拉取完成后在持状态锁下同步协调器与快照完成态，返回是否继续循环。"""
         with self._lock:
             changed = self._sync_from_coordinator_unlocked()
             if self._complete_snapshot_if_ready_unlocked():
@@ -1168,13 +1245,53 @@ class StreamBackgroundTask:
                 self._persist_unlocked()
             return not self._shutdown_requested and self._state not in TERMINAL_BACKGROUND_STATES
 
+    def _step_pull_once_locked(self) -> bool:
+        """在持拉取锁下执行单步协调器拉取并同步结果，返回 False 表示应结束循环。"""
+        with self._pull_lock:
+            self._apply_pending_coord_transitions_locked()
+            coord = self._coordinator
+            if coord is None or self._shutdown_requested:
+                return False
+            if self.status != "running":
+                self._sync_and_persist_locked()
+                return True
+            coord.step_pull(timeout_ms=self.pull_timeout_ms)
+            self._apply_pending_coord_transitions_locked()
+            return self._sync_after_step_pull()
+
+    def _sync_and_persist_locked(self) -> None:
+        """在持状态锁下同步协调器状态并在发生变更时原子落盘。"""
+        with self._lock:
+            self._sync_and_persist_if_changed_unlocked()
+
+    def _run_live_step_once(self) -> bool:
+        """执行单步实时拉取与状态同步（全程在 _pull_lock 下串行访问 T17 协调器）。"""
+        decision = self._check_before_pull()
+        if decision == "stop":
+            return False
+        if decision == "wait":
+            self._try_sync_coordinator_nonblocking()
+            return True
+
+        try:
+            return self._step_pull_once_locked()
+        except _TaskAbortedSignal:
+            return False
+        except RecoveryConfirmationRequiredError:
+            self._try_sync_coordinator_nonblocking()
+            return True
+        except Exception as exc:
+            self._record_loop_failure(exc)
+            return False
+
     def _cleanup_live_loop(self) -> None:
-        """实时拉取线程退出时按终态释放订阅与隔离子进程并落盘最新状态。"""
+        """实时拉取线程退出时按终态在 _pull_lock 下安全释放订阅与隔离子进程。"""
         with self._lock:
             is_terminal = self._state in TERMINAL_BACKGROUND_STATES
             coord = self._coordinator
         if is_terminal:
-            self._close_coordinator_safe(coord)
+            with self._pull_lock:
+                self._close_coordinator_safe(coord)
             self._close_worker_safe()
         with self._lock:
             self._persist_unlocked()
@@ -1302,10 +1419,15 @@ class StreamBackgroundTask:
         *,
         completed: bool,
     ) -> None:
-        """在隔离子进程中对录制冻结窗口求值并原子落盘结果。"""
+        """在隔离子进程中对录制冻结窗口求值；暂停时冻结提交，停止时丢弃，恢复后再落盘。"""
         custom_map = self._eval_window_in_worker(window)
+        self._wait_if_paused_before_commit()
         with self._lock:
-            if self._shutdown_requested or self._state in TERMINAL_BACKGROUND_STATES:
+            if (
+                self._shutdown_requested
+                or self._state in TERMINAL_BACKGROUND_STATES
+                or self._state == "paused"
+            ):
                 return
             stdout, stderr, truncated = self._last_eval_io
             self._last_eval_io = ("", "", False)
@@ -1407,13 +1529,15 @@ class StreamBackgroundTask:
             self._persist_unlocked()
 
     def _run_recording_worker(self) -> None:
-        """录制源后台推进线程，发生异常时转入 failed 保留最后有效结果并释放子进程。"""
+        """录制源后台推进线程，停止信号安静退出，脚本异常转入 failed 保留最后有效结果。"""
         try:
             assert self._input_abs_path is not None
             dataset = load_recording(self._input_abs_path)
             source = RecordingSource(dataset)
             stream = DataStream(source)
             self._process_recording_batches(source, stream)
+        except _TaskAbortedSignal:
+            return
         except _WorkerEvalError as exc:
             self._mark_recording_failed(exc.error, "任务分析脚本执行异常")
         except Exception as exc:
@@ -1441,14 +1565,13 @@ class StreamBackgroundTask:
         self._thread = worker_thread
         worker_thread.start()
         if self.mode == "snapshot" or self.batch_interval_s <= 0.0:
-            worker_thread.join(timeout=5.0)
+            worker_thread.join(timeout=1.5)
         return self.detail()
 
     def detail(self) -> BackgroundTaskDetail:
-        """返回当前任务最新详情（实时任务同步刷新新鲜度与过期状态）。"""
+        """返回当前任务最新详情（非阻塞同步 T17 状态，避免与拉取线程并发撕裂）。"""
+        self._try_sync_coordinator_nonblocking()
         with self._lock:
-            if self._coordinator is not None and self._sync_from_coordinator_unlocked():
-                self._persist_unlocked()
             return self._build_detail_unlocked()
 
     def to_dict(self) -> dict[str, object]:
@@ -1465,16 +1588,15 @@ class StreamBackgroundTask:
 
     def results(self, *, limit: int | None = None) -> tuple[BackgroundTaskResult, ...]:
         """返回当前任务产出的结果元组，可选按末尾条数截断。"""
+        self._try_sync_coordinator_nonblocking()
         with self._lock:
-            if self._coordinator is not None and self._sync_from_coordinator_unlocked():
-                self._persist_unlocked()
             items = list(self._results)
             if limit is not None and limit >= 0:
                 items = items[-limit:] if limit > 0 else []
             return tuple(items)
 
     def pause(self, *, reason: str, actor: str) -> dict[str, object]:
-        """仅暂停当前任务，不影响同工程其他并行任务与持久化 Kernel。"""
+        """仅暂停当前任务并冻结在途结果提交，不影响同工程其他并行任务与持久化 Kernel。"""
         with self._lock:
             prev = self._state
             if prev in TERMINAL_BACKGROUND_STATES:
@@ -1488,16 +1610,15 @@ class StreamBackgroundTask:
                     code="RECOVERY_CONFIRMATION_REQUIRED",
                 )
             self._resume_event.clear()
-            if self._coordinator is not None and self._coord_task_id is not None:
-                self._coordinator.pause_task(self._coord_task_id, reason=reason)
-                self._sync_from_coordinator_unlocked()
-            else:
-                self._state = "paused"
-                self._pause_reason = "manual"
+            self._state = "paused"
+            self._pause_reason = "manual"
+            self._pending_coord_pause = reason
+            self._pending_coord_resume = False
             self._updated_at = utc_now_iso()
             self._record_event_unlocked("task_paused", f"任务已暂停：{reason}", actor=actor)
             self._persist_unlocked()
             detail = self._build_detail_unlocked()
+        self._try_sync_coordinator_nonblocking()
         return {
             "task_id": self.task_id,
             "action": "pause",
@@ -1509,18 +1630,6 @@ class StreamBackgroundTask:
             ),
             "task": detail.to_dict(),
         }
-
-    def _resume_inner_unlocked(self) -> None:
-        """在持锁状态下恢复协调器或录制任务。"""
-        if self._coordinator is None or self._coord_task_id is None:
-            self._state = "running"
-            self._pause_reason = None
-            return
-        try:
-            self._coordinator.resume_task(self._coord_task_id)
-        except RecoveryConfirmationRequiredError as exc:
-            raise TaskConflictError(str(exc), code="RECOVERY_CONFIRMATION_REQUIRED") from exc
-        self._sync_from_coordinator_unlocked()
 
     def resume(self, *, actor: str) -> dict[str, object]:
         """恢复手动暂停任务；已停止/已完成/已失败或待确认跨会话任务将被拒绝。"""
@@ -1537,12 +1646,16 @@ class StreamBackgroundTask:
                     "必须人工核对后通过 confirm_recovery 开启新分段恢复。",
                     code="RECOVERY_CONFIRMATION_REQUIRED",
                 )
-            self._resume_inner_unlocked()
+            self._pending_coord_pause = None
+            self._pending_coord_resume = True
+            self._state = "running"
+            self._pause_reason = None
             self._resume_event.set()
             self._updated_at = utc_now_iso()
             self._record_event_unlocked("task_resumed", "任务已恢复运行。", actor=actor)
             self._persist_unlocked()
             detail = self._build_detail_unlocked()
+        self._try_sync_coordinator_nonblocking()
         self._wake.set()
         return {
             "task_id": self.task_id,
@@ -1728,6 +1841,11 @@ class StreamBackgroundTask:
             self._coordinator,
         )
 
+    def _close_coord_under_pull_lock(self, coord: LiveStreamTaskCoordinator | None) -> None:
+        """在拉取锁保护下安全关闭协调器连接。"""
+        with self._pull_lock:
+            self._close_coordinator_safe(coord)
+
     def _stop_coord_task_safe(self, coord: LiveStreamTaskCoordinator | None) -> None:
         """尽力通知协调器停止目标任务，忽略已关闭或未注册异常。"""
         if coord is None or self._coord_task_id is None:
@@ -1749,27 +1867,31 @@ class StreamBackgroundTask:
                 return self._stop_terminal_unlocked(prev, is_backend_shutdown=is_backend_shutdown)
 
             self._shutdown_requested = True
+            self._pending_coord_pause = None
+            self._pending_coord_resume = False
             self._resume_event.set()
             coord = self._coordinator
             if is_backend_shutdown and prev == "awaiting_reconfirm":
                 payload, pending_coord = self._stop_reconfirm_on_shutdown_unlocked(prev)
                 self._wake.set()
-                self._close_coordinator_safe(pending_coord)
                 self._close_worker_safe()
+                self._close_coord_under_pull_lock(pending_coord)
                 return payload
 
-            self._stop_coord_task_safe(coord)
             self._state = "stopped"
             self._finished_at = utc_now_iso()
             self._updated_at = self._finished_at
             self._record_event_unlocked("task_stopped", f"任务已停止：{reason}", actor=actor)
             self._persist_unlocked()
 
+        # 先唤醒并终止子进程，使在途求值立刻抛 _TaskAbortedSignal 退出，避免迟到结果或误写 failed。
         self._wake.set()
-        self._close_coordinator_safe(coord)
         self._close_worker_safe()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=3.0)
+        with self._pull_lock:
+            self._stop_coord_task_safe(coord)
+            self._close_coordinator_safe(coord)
         with self._lock:
             self._persist_unlocked()
             detail = self._build_detail_unlocked()

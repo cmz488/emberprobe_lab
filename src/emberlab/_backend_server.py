@@ -385,6 +385,9 @@ class _IsolatedTaskManager:
         self._on_audit = on_audit
         self._lock = threading.Lock()
         self._tasks: dict[str, _ManagedTask | StreamBackgroundTask] = {}
+        self._reserved_slots: set[str] = set()
+        self._starting_tasks: dict[str, StreamBackgroundTask] = {}
+        self._shutting_down = False
 
     def _is_entry_active_unlocked(self, task: _ManagedTask | StreamBackgroundTask) -> bool:
         """判断单个任务条目是否仍占用并发配额（非终态即视为活跃）。"""
@@ -422,25 +425,29 @@ class _IsolatedTaskManager:
             self._refresh_one_unlocked(task)
 
     def _check_capacity_unlocked(self, policy: ExecutionPolicy) -> None:
-        """校验当前工程总活跃任务数（含 T18 与 T16）不超过 max_concurrent_tasks。"""
+        """校验当前工程总活跃与启动预留任务数（含 T18 与 T16）不超过 max_concurrent_tasks。"""
+        if self._shutting_down:
+            raise RuntimeError("工程后端正在停机，拒绝提交新后台任务。")
         self._refresh_all_unlocked()
         active = sum(1 for t in self._tasks.values() if self._is_entry_active_unlocked(t))
-        if active >= policy.limits.max_concurrent_tasks:
+        total_active = active + len(self._reserved_slots)
+        if total_active >= policy.limits.max_concurrent_tasks:
             raise ResourceLimitError(
                 f"工程并发后台任务数已达上限 {policy.limits.max_concurrent_tasks}。",
                 code="RESOURCE_LIMIT_EXCEEDED",
                 details={
                     "limit_name": "max_concurrent_tasks",
-                    "observed": active,
+                    "observed": total_active,
                     "limit": policy.limits.max_concurrent_tasks,
                 },
             )
 
     def active_count(self) -> int:
-        """返回当前工程处于运行、暂停或待确认态的后台任务总数。"""
+        """返回当前工程处于运行、暂停、待确认或启动预留态的后台任务总数。"""
         with self._lock:
             self._refresh_all_unlocked()
-            return sum(1 for t in self._tasks.values() if self._is_entry_active_unlocked(t))
+            active = sum(1 for t in self._tasks.values() if self._is_entry_active_unlocked(t))
+            return active + len(self._reserved_slots)
 
     def summary_counts(self) -> dict[str, int]:
         """汇总当前工程全部任务的运行、暂停、待确认、失败与过期计数。"""
@@ -562,66 +569,102 @@ class _IsolatedTaskManager:
             self._tasks[task_id] = managed
             return managed.to_dict()
 
+    def _reserve_stream_slot(self, policy: ExecutionPolicy) -> str:
+        """在持锁下原子检查并发配额并预留 task_id 槽位，杜绝多线程并发超配额 TOCTOU。"""
+        with self._lock:
+            self._check_capacity_unlocked(policy)
+            task_id = new_task_id()
+            self._reserved_slots.add(task_id)
+            return task_id
+
+    def _release_failed_stream_slot(self, task_id: str, task_dir: Path | None) -> None:
+        """启动失败或停机中止时回滚预留槽位并清理临时快照目录。"""
+        with self._lock:
+            self._reserved_slots.discard(task_id)
+            self._starting_tasks.pop(task_id, None)
+        if task_dir is not None:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+    def _register_starting_stream(self, task_id: str, stream_task: StreamBackgroundTask) -> None:
+        """在启动子进程/拉取前将任务登记至 _starting_tasks，确保 shutdown_all 不遗漏。"""
+        with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("工程后端正在停机，已中止新后台任务启动。")
+            self._starting_tasks[task_id] = stream_task
+
+    def _commit_started_stream(self, task_id: str, stream_task: StreamBackgroundTask) -> bool:
+        """将已启动任务原子移入 _tasks 并释放预留槽位，若期间触发停机返回 False。"""
+        with self._lock:
+            self._starting_tasks.pop(task_id, None)
+            self._reserved_slots.discard(task_id)
+            self._tasks[task_id] = stream_task
+            return not self._shutting_down
+
     def submit_stream(
         self,
         *,
         policy: ExecutionPolicy,
         params: Mapping[str, Any],
     ) -> dict[str, object]:
-        """在并发配额内固化 T15 快照并启动 T16 快照/滚动/累积隔离分析任务。"""
-        with self._lock:
-            self._check_capacity_unlocked(policy)
-            task_id = new_task_id()
-
-        task_dir, code_text, code_sha = prepare_task_snapshots(
-            workspace=self._workspace,
-            task_id=task_id,
-            code_bytes=params["code_bytes"],
-            user_config=params["user_config"],
-        )
-        stream_task = StreamBackgroundTask(
-            task_id=task_id,
-            name=params["name"],
-            mode=params["mode"],
-            source_kind=params["source_kind"],
-            workspace=self._workspace,
-            runtime_dir=self._runtime_dir,
-            project_name=self._project_name,
-            task_dir=task_dir,
-            backend_id=self._backend_id,
-            policy=policy,
-            extra_secrets=self._extra_secrets,
-            gap_policy=params["gap_policy"],
-            batch_size=params["batch_size"],
-            window_size=params["window_size"],
-            start_time=params["start_time"],
-            end_time=params["end_time"],
-            batch_interval_s=params["batch_interval_s"],
-            stale_after_s=params["stale_after_s"],
-            poll_interval_s=params["poll_interval_s"],
-            pull_timeout_ms=params["pull_timeout_ms"],
-            channels=params["channels"],
-            source_script_path=params["script_rel"],
-            code_text=code_text,
-            code_sha256=code_sha,
-            user_config=params["user_config"],
-            input_path=params["input_rel"],
-            input_abs_path=params["input_abs"],
-            bridge_instance=params["bridge_instance"],
-            max_results=params["max_results"],
-            on_audit=self._on_audit,
-        )
+        """在原子配额预留内固化 T15 快照并启动 T16 快照/滚动/累积隔离分析任务。"""
+        task_id = self._reserve_stream_slot(policy)
+        task_dir: Path | None = None
         try:
+            task_dir, code_text, code_sha = prepare_task_snapshots(
+                workspace=self._workspace,
+                task_id=task_id,
+                code_bytes=params["code_bytes"],
+                user_config=params["user_config"],
+            )
+            stream_task = StreamBackgroundTask(
+                task_id=task_id,
+                name=params["name"],
+                mode=params["mode"],
+                source_kind=params["source_kind"],
+                workspace=self._workspace,
+                runtime_dir=self._runtime_dir,
+                project_name=self._project_name,
+                task_dir=task_dir,
+                backend_id=self._backend_id,
+                policy=policy,
+                extra_secrets=self._extra_secrets,
+                gap_policy=params["gap_policy"],
+                batch_size=params["batch_size"],
+                window_size=params["window_size"],
+                start_time=params["start_time"],
+                end_time=params["end_time"],
+                batch_interval_s=params["batch_interval_s"],
+                stale_after_s=params["stale_after_s"],
+                poll_interval_s=params["poll_interval_s"],
+                pull_timeout_ms=params["pull_timeout_ms"],
+                channels=params["channels"],
+                source_script_path=params["script_rel"],
+                code_text=code_text,
+                code_sha256=code_sha,
+                user_config=params["user_config"],
+                input_path=params["input_rel"],
+                input_abs_path=params["input_abs"],
+                bridge_instance=params["bridge_instance"],
+                max_results=params["max_results"],
+                on_audit=self._on_audit,
+            )
+            self._register_starting_stream(task_id, stream_task)
             if params["source_kind"] == "bridge_live":
                 detail = stream_task.start_live(expected_session_id=params["expected_session_id"])
             else:
                 detail = stream_task.start_recording()
         except Exception:
-            shutil.rmtree(task_dir, ignore_errors=True)
+            self._release_failed_stream_slot(task_id, task_dir)
             raise
 
-        with self._lock:
-            self._tasks[task_id] = stream_task
+        if not self._commit_started_stream(task_id, stream_task):
+            with contextlib.suppress(Exception):
+                stream_task.stop(
+                    reason="工程后端停机自动停止活动任务",
+                    actor="system",
+                    is_backend_shutdown=True,
+                )
+            raise RuntimeError("工程后端正在停机，已终止新启动的后台任务。")
         return detail.to_dict()
 
     def list_tasks(self) -> list[dict[str, object]]:
@@ -799,11 +842,12 @@ class _IsolatedTaskManager:
         safe_id: str,
         action: str,
     ) -> dict[str, object]:
-        """在持锁状态下控制 T18 通用隔离子进程任务。"""
+        """在持锁状态下控制 T18 通用隔离子进程任务，返回兼容 T18 与 T16 客户端的统一载荷。"""
         self._refresh_one_unlocked(task)
-        if task.status in TERMINAL_TASK_STATES:
+        prev = task.status
+        if prev in TERMINAL_TASK_STATES:
             raise TaskConflictError(
-                f"任务 {safe_id} 已处于终态（{task.status}），禁止再次控制。",
+                f"任务 {safe_id} 已处于终态（{prev}），禁止再次控制。",
                 code="TASK_TERMINAL",
             )
         if action == "confirm_recovery":
@@ -812,11 +856,18 @@ class _IsolatedTaskManager:
                 code="NO_PENDING_RECOVERY",
             )
         if action == "pause":
-            return self._pause_task_unlocked(task)
-        if action == "resume":
-            return self._resume_task_unlocked(task)
-        self._stop_task_unlocked(task)
-        return task.to_dict()
+            task_dict = self._pause_task_unlocked(task)
+        elif action == "resume":
+            task_dict = self._resume_task_unlocked(task)
+        else:
+            self._stop_task_unlocked(task)
+            task_dict = task.to_dict()
+        merged = dict(task_dict)
+        merged["action"] = action
+        merged["previous_state"] = prev
+        merged["impact_summary"] = str(task_dict.get("summary") or "")
+        merged["task"] = task_dict
+        return merged
 
     def control_task(
         self,
@@ -847,13 +898,19 @@ class _IsolatedTaskManager:
         task.job_handle = None
 
     def shutdown_all(self) -> None:
-        """后端停机时优雅停止当前工程所有活跃任务（T18 + T16）并清理订阅与子进程。"""
+        """后端停机时优雅停止当前工程所有活跃与启动中任务（T18 + T16）并清理订阅与子进程。"""
         with self._lock:
+            self._shutting_down = True
             managed_list = [t for t in self._tasks.values() if isinstance(t, _ManagedTask)]
-            stream_list = [t for t in self._tasks.values() if isinstance(t, StreamBackgroundTask)]
+            stream_by_id: dict[str, StreamBackgroundTask] = {
+                tid: t
+                for tid, t in self._tasks.items()
+                if isinstance(t, StreamBackgroundTask)
+            }
+            stream_by_id.update(self._starting_tasks)
             for task in managed_list:
                 self._cleanup_one_task_unlocked(task)
-        for stask in stream_list:
+        for stask in stream_by_id.values():
             with contextlib.suppress(Exception):
                 stask.stop(
                     reason="工程后端停机自动停止活动任务",
@@ -2237,6 +2294,13 @@ class ProjectKernelBackend:
         )
         if start_time is not None and end_time is not None and start_time > end_time:
             raise ValueError("start_time 不能大于 end_time。")
+        if (start_time is not None or end_time is not None) and (
+            source_kind != "recording" or mode != "snapshot"
+        ):
+            raise ValueError(
+                "start_time/end_time 仅支持 recording 录制源的 snapshot 模式，"
+                "bridge_live 实时流与 rolling/cumulative 模式不支持固定起止时间参数。"
+            )
         batch_interval_s = (
             self._validate_stream_optional_float(
                 0.0 if body.get("batch_interval_s") is None else body["batch_interval_s"],
@@ -2245,6 +2309,10 @@ class ProjectKernelBackend:
             )
             or 0.0
         )
+        if source_kind == "bridge_live" and batch_interval_s > 0.0:
+            raise ValueError(
+                "batch_interval_s 仅支持 recording 录制源控速，bridge_live 不支持该参数。"
+            )
         stale_after_s = self._validate_stream_optional_float(
             body.get("stale_after_s"),
             "stale_after_s",

@@ -343,10 +343,26 @@ def _run_exec_mode(
     return 0 if status in ("completed", "stopped") else 1
 
 
+PROTO_FRAME_PREFIX = "EMBERLAB_PROTO_V1:"
+
+
 def _write_protocol_line(proto_out: TextIO, payload: Mapping[str, object]) -> None:
-    """向父进程协议管道写入单行严格 JSON 响应并立即刷新。"""
-    proto_out.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
+    """向与脚本 stdout 物理隔离的私有协议管道写入带帧头标识的单行严格 JSON。"""
+    line = PROTO_FRAME_PREFIX + json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+    proto_out.write(line)
     proto_out.flush()
+
+
+def _detach_protocol_stdout() -> TextIO:
+    """复制原始标准输出 fd 作为私有协议流，并将 fd 1 重定向到 devnull 隔离脚本噪声。"""
+    sys.stdout.flush()
+    proto_fd = os.dup(1)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull_fd, 1)
+    finally:
+        os.close(devnull_fd)
+    return os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
 
 
 def _source_declares_analyze(code: str) -> bool:
@@ -569,6 +585,8 @@ def _run_stream_eval_mode(
 
     from emberlab.background_tasks import deserialize_window_for_worker
 
+    # 在安装审计守卫前将协议输出迁移到私有 fd，防止 sys.__stdout__/os.write(1) 污染。
+    proto_out = _detach_protocol_stdout()
     done_event = threading.Event()
     _start_parent_watchdog(args.parent_pid, done_event)
     limit_status = apply_process_resource_limits(limits)
@@ -578,7 +596,6 @@ def _run_stream_eval_mode(
         allow_parent_probe_pid=args.parent_pid if args.parent_pid > 0 else None,
     )
 
-    proto_out = sys.stdout
     init_out = io.StringIO()
     init_err = io.StringIO()
     try:
@@ -594,6 +611,7 @@ def _run_stream_eval_mode(
         err_obj, _cut = _format_redacted_error(exc, workspace, args.max_output_chars)
         _write_protocol_line(proto_out, {"ready": False, "error": err_obj})
         done_event.set()
+        proto_out.close()
         return 1
 
     _write_protocol_line(
@@ -628,6 +646,7 @@ def _run_stream_eval_mode(
         _write_protocol_line(proto_out, resp)
 
     done_event.set()
+    proto_out.close()
     return 0
 
 

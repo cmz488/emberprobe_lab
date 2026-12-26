@@ -1492,3 +1492,265 @@ def test_cli_unified_tasks_workflow_and_recording_modes(
     assert p_offline.returncode == 0, p_offline.stderr
     ids = {item["task_id"] for item in json.loads(p_offline.stdout)["tasks"]}
     assert {snap_data["task_id"], cum_id} <= ids
+
+
+def test_concurrent_quota_atomicity_and_t18_unified_client_cli(
+    tmp_path: Path,
+    managed_env: tuple[list[Path], list[_ControllableLoopbackBridge]],
+) -> None:
+    """并发配额应对 T16/T18 混合并发提交原子生效；T18 任务完整兼容统一客户端与 CLI --reason。"""
+    workspaces, _bridges = managed_env
+    ws = _init_project(tmp_path, "proj_quota_t18", workspaces)
+    _append_limits(ws, ["max_concurrent_tasks = 1"])
+    rec = _write_recording_fixture(
+        ws,
+        "rec_q.json",
+        [
+            {
+                "batch_seq": i,
+                "samples": [{"channel_id": "temp", "timestamp": float(i), "value": float(i)}],
+            }
+            for i in range(1, 5)
+        ],
+    )
+    script = _write_script(
+        ws,
+        "slow_q.py",
+        (
+            "import time\n"
+            "def analyze(w, s, c):\n"
+            "    time.sleep(0.3)\n"
+            "    return {'n': w.sample_count}\n"
+        ),
+    )
+    emberlab.start_backend(ws)
+
+    # 1. 5 线程并发混合提交 T16 + T18 任务，严格仅放行 1 个，其余均返回 RESOURCE_LIMIT_EXCEEDED
+    barrier = threading.Barrier(5)
+    accepted: list[str] = []
+    rejected_codes: list[str] = []
+    res_lock = threading.Lock()
+
+    def _race_submit(idx: int) -> None:
+        barrier.wait()
+        try:
+            if idx % 2 == 0:
+                d = emberlab.submit_background_task(
+                    ws, script, mode="rolling", input_path=rec, batch_interval_s=0.8, timeout_s=20.0
+                )
+                tid = d.task_id
+            else:
+                t18 = emberlab.submit_project_task(ws, code="emberlab_sleep(10.0)")
+                tid = t18.task_id
+            with res_lock:
+                accepted.append(tid)
+        except ResourceLimitError as exc:
+            with res_lock:
+                rejected_codes.append(exc.code)
+
+    threads = [threading.Thread(target=_race_submit, args=(i,)) for i in range(5)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30.0)
+
+    assert len(accepted) == 1
+    assert rejected_codes == ["RESOURCE_LIMIT_EXCEEDED"] * 4
+    emberlab.stop_background_task(ws, accepted[0], reason="释放配额")
+
+    # 2. T18 通用任务通过 background_tasks 客户端与 CLI --reason 路径全流程兼容
+    t18_task = emberlab.submit_project_task(ws, code="emberlab_sleep(10.0)")
+    detail = emberlab.get_background_task(ws, t18_task.task_id)
+    assert detail.mode is None and detail.state == "running"
+    paused = emberlab.pause_background_task(ws, t18_task.task_id, reason="统一暂停")
+    assert paused.previous_state == "running" and paused.state == "paused"
+    resumed = emberlab.resume_background_task(ws, t18_task.task_id)
+    assert resumed.previous_state == "paused" and resumed.state == "running"
+    with pytest.raises(emberlab.BackendOperationError) as no_rec:
+        emberlab.confirm_background_task_recovery(
+            ws, t18_task.task_id, confirmed_by="dev", expected_session_id="sess-x"
+        )
+    assert no_rec.value.code == "NO_PENDING_RECOVERY"
+
+    cli_stop = _run_cli(
+        "tasks",
+        str(ws),
+        "--task-id",
+        t18_task.task_id,
+        "--action",
+        "stop",
+        "--reason",
+        "统一CLI停止",
+        "--json",
+        cwd=ws,
+    )
+    assert cli_stop.returncode == 0, cli_stop.stderr
+    stop_payload = json.loads(cli_stop.stdout)
+    assert stop_payload["state"] == "stopped"
+    cli_get = _run_cli(
+        "tasks", str(ws), "--task-id", t18_task.task_id, "--action", "get", "--json", cwd=ws
+    )
+    assert cli_get.returncode == 0, cli_get.stderr
+    assert json.loads(cli_get.stdout)["state"] == "stopped"
+
+
+def test_inflight_pause_and_stop_freeze_results_without_fake_failure(
+    tmp_path: Path,
+    managed_env: tuple[list[Path], list[_ControllableLoopbackBridge]],
+) -> None:
+    """在途求值期间暂停冻结结果且不覆写 snapshot 为 completed；停止不写迟到结果或伪造失败。"""
+    workspaces, bridges = managed_env
+    ws = _init_project(tmp_path, "proj_inflight", workspaces)
+    _append_limits(ws, ["max_concurrent_tasks = 6"])
+    bridge = _ControllableLoopbackBridge(ws, session_id="sess-inflight")
+    bridges.append(bridge)
+    rec = _write_recording_fixture(
+        ws,
+        "rec_inflight.json",
+        [
+            {"batch_seq": 1, "samples": [{"channel_id": "temp", "timestamp": 1.0, "value": 1.0}]},
+            {"batch_seq": 2, "samples": [{"channel_id": "temp", "timestamp": 2.0, "value": 2.0}]},
+        ],
+    )
+    slow08 = _write_script(
+        ws,
+        "slow08.py",
+        (
+            "import time\n"
+            "def analyze(w, s, c):\n"
+            "    time.sleep(0.8)\n"
+            "    return {'n': w.sample_count}\n"
+        ),
+    )
+    slow25 = _write_script(
+        ws,
+        "slow25.py",
+        (
+            "import time\n"
+            "def analyze(w, s, c):\n"
+            "    time.sleep(2.5)\n"
+            "    return {'n': w.sample_count}\n"
+        ),
+    )
+    emberlab.start_backend(ws)
+
+    # 1. 录制 rolling 在途暂停：等待超过求值时间仍为 paused 且 result_count=0，resume 后才提交
+    t_rec_roll = emberlab.submit_background_task(
+        ws, slow08, mode="rolling", input_path=rec, batch_interval_s=0.05
+    )
+    time.sleep(0.2)
+    emberlab.pause_background_task(ws, t_rec_roll.task_id, reason="录制在途暂停")
+    time.sleep(1.0)
+    d_rr = emberlab.get_background_task(ws, t_rec_roll.task_id)
+    assert d_rr.state == "paused" and d_rr.result_count == 0
+    emberlab.resume_background_task(ws, t_rec_roll.task_id)
+    _wait_until(lambda: emberlab.get_background_task(ws, t_rec_roll.task_id).state == "completed")
+    assert emberlab.get_background_task(ws, t_rec_roll.task_id).result_count == 2
+
+    # 2. 录制 snapshot 在途暂停：不覆写为 completed，resume 后才完成
+    t_rec_snap = emberlab.submit_background_task(ws, slow25, mode="snapshot", input_path=rec)
+    emberlab.pause_background_task(ws, t_rec_snap.task_id, reason="快照求值暂停")
+    time.sleep(1.6)
+    d_rs = emberlab.get_background_task(ws, t_rec_snap.task_id)
+    assert d_rs.state == "paused" and d_rs.result_count == 0
+    emberlab.resume_background_task(ws, t_rec_snap.task_id)
+    _wait_until(lambda: emberlab.get_background_task(ws, t_rec_snap.task_id).state == "completed")
+    assert emberlab.get_background_task(ws, t_rec_snap.task_id).result_count == 1
+
+    # 3. 实时 rolling 在途暂停：冻结不提交，resume 后提交
+    t_live_p = emberlab.submit_background_task(
+        ws, slow08, mode="rolling", channels=["sensor.temp"]
+    )
+    bridge.push_batch(10, [(1.0, 1.0)])
+    time.sleep(0.25)
+    emberlab.pause_background_task(ws, t_live_p.task_id, reason="实时求值暂停")
+    time.sleep(1.0)
+    d_lp = emberlab.get_background_task(ws, t_live_p.task_id)
+    assert d_lp.state == "paused" and d_lp.result_count == 0
+    emberlab.resume_background_task(ws, t_live_p.task_id)
+    _wait_until(lambda: emberlab.get_background_task(ws, t_live_p.task_id).result_count == 1)
+    emberlab.stop_background_task(ws, t_live_p.task_id)
+
+    # 4. 实时在途停止（0.8s 短求值与 2.5s 强杀求值）：均零迟到结果、零伪造 error/task_failed
+    for seq, sc in ((11, slow08), (12, slow25)):
+        br_one = _ControllableLoopbackBridge(ws, session_id=f"sess-stop-{seq}")
+        bridges.append(br_one)
+        t_st = emberlab.submit_background_task(ws, sc, mode="rolling", channels=["sensor.temp"])
+        br_one.push_batch(seq, [(float(seq), 1.0)])
+        time.sleep(0.25)
+        emberlab.stop_background_task(ws, t_st.task_id, reason="求值中停止")
+        time.sleep(1.0)
+        d_st = emberlab.get_background_task(ws, t_st.task_id)
+        assert d_st.state == "stopped"
+        assert d_st.result_count == 0
+        assert d_st.error is None
+        assert d_st.last_error is None
+        assert "task_failed" not in [e.kind for e in d_st.events]
+
+
+def test_live_start_end_rejected_and_protocol_stdout_isolation(
+    tmp_path: Path,
+    managed_env: tuple[list[Path], list[_ControllableLoopbackBridge]],
+) -> None:
+    """bridge_live 拒收 start_time/end_time；脚本写 fd 1/sys.__stdout__ 不污染协议。"""
+    workspaces, bridges = managed_env
+    ws = _init_project(tmp_path, "proj_proto_range", workspaces)
+    bridge = _ControllableLoopbackBridge(ws, session_id="sess-proto")
+    bridges.append(bridge)
+    emberlab.start_backend(ws)
+
+    noisy_script = _write_script(
+        ws,
+        "noisy_proto.py",
+        (
+            "import os, sys\n"
+            "def analyze(w, s, c):\n"
+            "    print('NORMAL_STDOUT')\n"
+            "    print('NOISE_SYS_STDOUT', file=sys.__stdout__, flush=True)\n"
+            "    os.write(1, b'NOISE_RAW_FD1\\n')\n"
+            "    return {'n': w.sample_count}\n"
+        ),
+    )
+
+    # 1. bridge_live 传 start_time/end_time 或 batch_interval_s 明确拒绝，禁止静默忽略
+    with pytest.raises(ValueError):
+        emberlab.submit_background_task(
+            ws,
+            noisy_script,
+            mode="snapshot",
+            channels=["sensor.temp"],
+            start_time=1.0,
+            end_time=2.0,
+        )
+    with pytest.raises(ValueError):
+        emberlab.submit_background_task(
+            ws, noisy_script, mode="rolling", channels=["sensor.temp"], batch_interval_s=0.2
+        )
+
+    # 2. sys.__stdout__ 与 os.write(1) 噪声被物理隔离，多批求值均稳定产出且保留正常 print stdout
+    t = emberlab.submit_background_task(
+        ws, noisy_script, mode="rolling", channels=["sensor.temp"]
+    )
+    bridge.push_batch(10, [(1.0, 10.0)])
+    bridge.push_batch(11, [(2.0, 20.0)])
+    _wait_until(lambda: emberlab.get_background_task(ws, t.task_id).result_count == 2)
+    results = emberlab.get_background_task_results(ws, t.task_id)
+    assert [r.custom_output for r in results] == [{"n": 1}, {"n": 1}]
+    assert all("NORMAL_STDOUT" in r.stdout for r in results)
+    assert emberlab.get_background_task(ws, t.task_id).state == "running"
+    emberlab.stop_background_task(ws, t.task_id)
+
+    # 3. 协议帧解析遇缺失帧头或非法 JSON 均包装为结构化 WorkerProtocolError
+    from emberlab._stream_task_runner import (
+        PROTO_FRAME_PREFIX,
+        _IsolatedStreamWorkerClient,
+        _WorkerEvalError,
+    )
+
+    dummy_client = object.__new__(_IsolatedStreamWorkerClient)
+    with pytest.raises(_WorkerEvalError) as bad_prefix:
+        dummy_client._decode_protocol_frame("PROTOCOL_NOISE\n", context="测试")
+    assert bad_prefix.value.error.ename == "WorkerProtocolError"
+    with pytest.raises(_WorkerEvalError) as bad_json:
+        dummy_client._decode_protocol_frame(f"{PROTO_FRAME_PREFIX}{{invalid\n", context="测试")
+    assert bad_json.value.error.ename == "WorkerProtocolError"
