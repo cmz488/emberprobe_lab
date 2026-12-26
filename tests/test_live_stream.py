@@ -1382,11 +1382,14 @@ def test_last_pull_result_strips_batches_tracker_billed_and_close_clears_buffers
     )
     step = stream.pull_once(timeout_ms=0)
     assert step.outcome.ok is True
-    assert step.batches == ()
+    assert len(step.batches) == 1
+    assert len(step.batches[0].samples) == 4096
+    assert step.batches[0].samples[0].value == pytest.approx(0.0)
     assert step.accepted_batch_count == 1
     assert step.accepted_sample_count == 4096
     assert stream.last_pull_result is not None
     assert stream.last_pull_result.batches == ()
+    assert stream.last_pull_result.accepted_sample_count == 4096
 
     usage = stream.cache_usage()
     assert usage.sample_count == 4
@@ -2001,3 +2004,221 @@ def test_transport_disconnect_boundary_stale_verified_recovery_and_timeout_disti
         assert stream.state == "reconfirm_required"
         assert "stale" in stream.freeze_window().quality_flags
         assert any(b.kind == "session_changed" for b in stream.freeze_window().boundaries)
+
+
+def test_variable_length_cursor_and_metadata_budget_enforcement_and_summary_truncation() -> None:
+    """变长游标与订阅元数据按实际 UTF-8 长度计费：预算内受控接收，超预算提交前原子拒绝。"""
+    # 1. 短游标正常拉取，返回值含本轮 accepted batches，内部 _last_pull_result 剥离 batches。
+    short_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-var-short"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq1",
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=1,
+                        cursor="cur:sess-live-01:rev0:seq1",
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 1.0,
+                                "value": 42.0,
+                                "valid": True,
+                                "missing": False,
+                            }
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=short_client,
+        channels=["demo.signal"],
+        consumer_id="c-var-short",
+        cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=4),
+    ) as short_stream:
+        short_step = short_stream.pull_once(timeout_ms=0)
+        assert short_step.outcome.ok is True
+        assert short_step.batches[0].samples[0].value == pytest.approx(42.0)
+        assert short_stream.last_pull_result is not None
+        assert short_stream.last_pull_result.batches == ()
+        short_usage = short_stream.cache_usage()
+        assert short_usage.estimated_bytes <= 4096
+        assert short_usage.tracker_metadata_bytes > 0
+
+    # 2. 预算内中等长游标（~900B）连续多页可接受，且实际留存游标字符总长与计费均 <= 4096。
+    long_c1 = "c1:" + ("a" * 900)
+    long_c2 = "c2:" + ("b" * 900)
+    long_c3 = "c3:" + ("c" * 900)
+    moderate_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-var-mod"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor=long_c1,
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=1,
+                        cursor=long_c1,
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 1.0,
+                                "value": 1.0,
+                                "valid": True,
+                                "missing": False,
+                            }
+                        ],
+                    )
+                ],
+            ),
+            _make_pull_envelope(
+                cursor=long_c1,
+                next_cursor=long_c2,
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=2,
+                        cursor=long_c2,
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 2.0,
+                                "value": 2.0,
+                                "valid": True,
+                                "missing": False,
+                            }
+                        ],
+                    )
+                ],
+            ),
+            _make_pull_envelope(
+                cursor=long_c2,
+                next_cursor=long_c3,
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=3,
+                        cursor=long_c3,
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 3.0,
+                                "value": 3.0,
+                                "valid": True,
+                                "missing": False,
+                            }
+                        ],
+                    )
+                ],
+            ),
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=moderate_client,
+        channels=["demo.signal"],
+        consumer_id="c-var-mod",
+        cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=4),
+    ) as mod_stream:
+        for expected_cursor in (long_c1, long_c2, long_c3):
+            step = mod_stream.pull_once(timeout_ms=0)
+            assert step.outcome.ok is True
+            assert len(step.batches) == 1
+            assert mod_stream.current_cursor == expected_cursor
+            usage = mod_stream.cache_usage()
+            assert usage.estimated_bytes <= 4096
+            retained_cursor_bytes = sum(
+                len(cur.encode("utf-8")) for cur in mod_stream.live_source.tracker.known_cursors
+            )
+            assert retained_cursor_bytes < 4096
+            assert mod_stream.last_pull_result is not None
+            preview = mod_stream.last_pull_result.outcome.next_cursor or ""
+            assert len(preview.encode("utf-8")) <= 96
+
+    # 3. 4KiB 预算下 65536B 游标必须在提交前原子拒绝，原游标、窗口与摘要均无 65k 残留。
+    giant_cursor = "c1:" + ("x" * 65536)
+    giant_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-var-giant"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor=giant_cursor,
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=1,
+                        cursor=giant_cursor,
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 1.0,
+                                "value": 99.0,
+                                "valid": True,
+                                "missing": False,
+                            }
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=giant_client,
+        channels=["demo.signal"],
+        consumer_id="c-var-giant",
+        cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=4),
+    ) as giant_stream:
+        rej = giant_stream.pull_once(timeout_ms=0)
+        assert rej.outcome.ok is False
+        assert rej.outcome.outcome_kind == "capacity_exceeded"
+        assert rej.outcome.error_code == "CACHE_BUDGET_EXCEEDED"
+        assert rej.batches == ()
+        assert giant_stream.current_cursor == "cur:sess-live-01:rev0:seq0"
+        assert giant_stream.sample_count == 0
+        assert giant_stream.freeze_window().sample_count == 0
+        assert giant_stream.cache_usage().estimated_bytes <= 4096
+        assert all(len(c) < 100 for c in giant_stream.live_source.tracker.known_cursors)
+        assert giant_stream.last_pull_result is not None
+        assert len((giant_stream.last_pull_result.outcome.next_cursor or "").encode("utf-8")) <= 96
+        assert len(giant_stream.last_pull_result.outcome.reason.encode("utf-8")) <= 160
+        assert giant_stream.live_source.last_error is not None
+        assert len(giant_stream.live_source.last_error.reason.encode("utf-8")) <= 160
+
+    # 4. 超长初始游标与超长通道名称在 connect 阶段即拒绝并自动 lab.unsubscribe。
+    giant_init_sub = _make_subscribe_envelope(
+        consumer_id="c-init-giant",
+        initial_cursor="init:" + ("z" * 65536),
+    )
+    giant_init_client = emberlab.ContractBridgeRpcClient(subscribe_response=giant_init_sub)
+    with pytest.raises(emberlab.RealtimeCapabilityError) as init_exc:
+        emberlab.open_live_stream(
+            rpc_client=giant_init_client,
+            channels=["demo.signal"],
+            consumer_id="c-init-giant",
+            cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=4),
+        )
+    assert init_exc.value.diagnostic.code == "CACHE_BUDGET_EXCEEDED"
+    assert giant_init_client.method_counts["lab.unsubscribe"] == 1
+
+    giant_name_sub = _make_subscribe_envelope(
+        consumer_id="c-name-giant",
+        channels=[
+            {
+                "channel_id": "signal",
+                "name": "N" * 8192,
+                "variable": "demo.signal",
+                "value_type": "float64",
+                "chart_visible": True,
+                "available": True,
+            }
+        ],
+    )
+    giant_name_client = emberlab.ContractBridgeRpcClient(subscribe_response=giant_name_sub)
+    with pytest.raises(emberlab.RealtimeCapabilityError) as name_exc:
+        emberlab.open_live_stream(
+            rpc_client=giant_name_client,
+            channels=["demo.signal"],
+            consumer_id="c-name-giant",
+            cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=4),
+        )
+    assert name_exc.value.diagnostic.code == "CACHE_BUDGET_EXCEEDED"
+    assert giant_name_client.method_counts["lab.unsubscribe"] == 1

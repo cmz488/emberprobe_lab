@@ -27,7 +27,12 @@ from emberlab.data import (
     SessionBoundary,
     batch_payload_signature,
 )
-from emberlab.window import DataStream, freeze_value, thaw_value
+from emberlab.window import (
+    CacheBudgetExceededError,
+    DataStream,
+    freeze_value,
+    thaw_value,
+)
 
 BRIDGE_CONTRACT_SCHEMA_VERSION = 1
 UPSTREAM_BASELINE_COMMIT = "48c61bceabec9080f1e44303199e3cc0ba06beb1"
@@ -38,6 +43,60 @@ ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES = 224
 ESTIMATED_TRACKER_CURSOR_BYTES = 96
 ESTIMATED_TRACKER_SEQ_BYTES = 32
 ESTIMATED_TRACKER_BOUNDARY_BASE_BYTES = 96
+
+
+def _utf8_len(value: str | None) -> int:
+    """计算可选字符串的 UTF-8 实际字节长度。"""
+    return 0 if value is None else len(value.encode("utf-8"))
+
+
+def _mapping_utf8_bytes(mapping: Mapping[str, object]) -> int:
+    """估算浅层或嵌套映射中所有字符串键值的 UTF-8 字节开销。"""
+    total = 32
+    for key, val in mapping.items():
+        total += _utf8_len(str(key))
+        if isinstance(val, str):
+            total += _utf8_len(val)
+        elif isinstance(val, Mapping):
+            total += _mapping_utf8_bytes(val)
+    return total
+
+
+def subscription_metadata_bytes(subscription: BridgeSubscription) -> int:
+    """按实际 UTF-8 长度估算订阅握手静态元数据（会话、通道、拒绝原因与初始游标）的字节开销。"""
+    session = subscription.session
+    total = (
+        96
+        + _utf8_len(subscription.subscription_id)
+        + _utf8_len(subscription.consumer_id)
+        + _utf8_len(subscription.initial_cursor)
+        + _utf8_len(session.session_id)
+        + _utf8_len(session.source_id)
+        + _utf8_len(session.source_kind)
+        + _utf8_len(session.version)
+        + _utf8_len(session.clock_source)
+        + _utf8_len(session.time_unit)
+        + _utf8_len(session.status)
+        + _utf8_len(session.firmware)
+    )
+    for boundary in session.boundaries:
+        total += ESTIMATED_TRACKER_BOUNDARY_BASE_BYTES + _utf8_len(boundary.kind) + _utf8_len(
+            boundary.reason
+        )
+    for desc in subscription.channel_descriptors:
+        ch = desc.channel
+        total += (
+            64
+            + _utf8_len(ch.channel_id)
+            + _utf8_len(ch.name)
+            + _utf8_len(ch.variable)
+            + _utf8_len(ch.value_type)
+            + _utf8_len(ch.unit)
+            + _utf8_len(ch.quantity)
+        )
+    for rejected in subscription.rejected_channels:
+        total += _mapping_utf8_bytes(rejected)
+    return total
 
 PROPOSED_REALTIME_METHODS: tuple[str, ...] = (
     "lab.subscribe",
@@ -1187,11 +1246,13 @@ class BridgeContinuationTracker:
         self._next_rank = 1
         self._cursor_ranks: dict[str, int] = {subscription.initial_cursor: 0}
         self._cursor_order: deque[str] = deque([subscription.initial_cursor])
+        self._cursor_str_bytes = _utf8_len(subscription.initial_cursor)
         self._batch_cursors: dict[tuple[str, str, int], str] = {}
         self._highest_accepted_seq: int | None = None
         self._history_revision = subscription.history_revision
         self._seen_digests: dict[tuple[str, str, int], str] = {}
         self._history_key_order: deque[tuple[str, str, int]] = deque()
+        self._history_key_str_bytes = 0
         self._accepted_batches: deque[Batch] = deque(maxlen=resolved_retained)
         self._accepted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
         self._retransmitted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
@@ -1292,13 +1353,30 @@ class BridgeContinuationTracker:
         """返回续读期间当前保留的断点与边界列表。"""
         return tuple(self._boundaries)
 
+    @staticmethod
+    def _retained_batch_bytes(batch: Batch) -> int:
+        """估算跟踪器保留单条批次对象（含变长字符串）的字节数。"""
+        base = (
+            96
+            + _utf8_len(batch.session_id)
+            + _utf8_len(batch.subscription_id)
+            + _utf8_len(batch.cursor)
+            + _utf8_len(batch.boundary_reason)
+        )
+        return base + sum(128 + _utf8_len(sample.channel_id) for sample in batch.samples)
+
     @property
     def estimated_metadata_bytes(self) -> int:
-        """返回跟踪器当前保留的去重表、游标链、序号日志与边界估算总字节数。"""
-        history_bytes = len(self._seen_digests) * ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES
-        cursor_bytes = len(self._cursor_order) * ESTIMATED_TRACKER_CURSOR_BYTES
+        """按实际 UTF-8 长度返回跟踪器保留的游标链、去重表、序号日志与边界估算总字节数。"""
+        history_bytes = (
+            len(self._seen_digests) * ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES
+            + self._history_key_str_bytes
+        )
+        cursor_bytes = (
+            len(self._cursor_order) * ESTIMATED_TRACKER_CURSOR_BYTES + self._cursor_str_bytes
+        )
         seq_bytes = len(self._retransmitted_batch_seqs) * ESTIMATED_TRACKER_SEQ_BYTES
-        batch_bytes = sum(len(batch.samples) * 160 + 96 for batch in self._accepted_batches)
+        batch_bytes = sum(self._retained_batch_bytes(batch) for batch in self._accepted_batches)
         return history_bytes + cursor_bytes + seq_bytes + self._boundaries_bytes + batch_bytes
 
     @staticmethod
@@ -1306,8 +1384,8 @@ class BridgeContinuationTracker:
         """估算单条边界对象占用的确定性字节数。"""
         return (
             ESTIMATED_TRACKER_BOUNDARY_BASE_BYTES
-            + len(boundary.kind.encode("utf-8"))
-            + len(boundary.reason.encode("utf-8"))
+            + _utf8_len(boundary.kind)
+            + _utf8_len(boundary.reason)
         )
 
     def _record_boundary(self, boundary: SessionBoundary) -> None:
@@ -1319,8 +1397,30 @@ class BridgeContinuationTracker:
         self._boundaries.append(boundary)
         self._boundaries_bytes += self._boundary_bytes(boundary)
 
+    def _pop_oldest_history_entry(self) -> bool:
+        """弹出最旧一条去重与批次游标记录并同步实际字节计费与淘汰水位线。"""
+        if not self._history_key_order:
+            return False
+        evicted_key = self._history_key_order.popleft()
+        self._seen_digests.pop(evicted_key, None)
+        self._batch_cursors.pop(evicted_key, None)
+        self._history_key_str_bytes -= _utf8_len(evicted_key[0]) + _utf8_len(evicted_key[1])
+        self._evicted_history_count += 1
+        self._advance_evicted_watermark(evicted_key[2])
+        return True
+
+    def _pop_oldest_cursor_entry(self) -> bool:
+        """弹出最旧一条非当前游标并同步实际 UTF-8 字节计费。"""
+        if len(self._cursor_order) <= 1 or self._cursor_order[0] == self._current_cursor:
+            return False
+        oldest_cursor = self._cursor_order.popleft()
+        self._cursor_ranks.pop(oldest_cursor, None)
+        self._cursor_str_bytes -= _utf8_len(oldest_cursor)
+        self._evicted_cursor_count += 1
+        return True
+
     def evict_oldest_metadata_entry(self) -> bool:
-        """在总字节预算压力下淘汰一条最旧的非必需元数据，保留当前游标与最小水位线。"""
+        """在总字节预算压力下淘汰最旧的非必需元数据，始终保留当前游标与最小水位线。"""
         if self._boundaries:
             evicted = self._boundaries.popleft()
             self._boundaries_bytes -= self._boundary_bytes(evicted)
@@ -1329,18 +1429,10 @@ class BridgeContinuationTracker:
         if self._retransmitted_batch_seqs:
             self._retransmitted_batch_seqs.popleft()
             return True
+        if len(self._cursor_order) > 1 and self._pop_oldest_cursor_entry():
+            return True
         if len(self._history_key_order) > 1:
-            evicted_key = self._history_key_order.popleft()
-            self._seen_digests.pop(evicted_key, None)
-            self._batch_cursors.pop(evicted_key, None)
-            self._evicted_history_count += 1
-            self._advance_evicted_watermark(evicted_key[2])
-            return True
-        if len(self._cursor_order) > 2 and self._cursor_order[0] != self._current_cursor:
-            oldest_cursor = self._cursor_order.popleft()
-            self._cursor_ranks.pop(oldest_cursor, None)
-            self._evicted_cursor_count += 1
-            return True
+            return self._pop_oldest_history_entry()
         return False
 
     def clear_retained_metadata(self) -> None:
@@ -1348,8 +1440,10 @@ class BridgeContinuationTracker:
         self._seen_digests.clear()
         self._batch_cursors.clear()
         self._history_key_order.clear()
+        self._history_key_str_bytes = 0
         self._cursor_ranks.clear()
         self._cursor_order.clear()
+        self._cursor_str_bytes = 0
         self._accepted_batches.clear()
         self._accepted_batch_seqs.clear()
         self._retransmitted_batch_seqs.clear()
@@ -1396,20 +1490,12 @@ class BridgeContinuationTracker:
     def _trim_history_metadata(self) -> None:
         """淘汰超出上限的去重摘要与旧游标，保证长时间持续拉取元数据有界。"""
         while len(self._history_key_order) > self._max_history_entries:
-            evicted_key = self._history_key_order.popleft()
-            self._seen_digests.pop(evicted_key, None)
-            self._batch_cursors.pop(evicted_key, None)
-            self._evicted_history_count += 1
-            self._advance_evicted_watermark(evicted_key[2])
+            self._pop_oldest_history_entry()
 
         max_cursors = self._max_history_entries + 1
         while len(self._cursor_order) > max_cursors:
-            oldest_cursor = self._cursor_order[0]
-            if oldest_cursor == self._current_cursor:
+            if not self._pop_oldest_cursor_entry():
                 break
-            self._cursor_order.popleft()
-            self._cursor_ranks.pop(oldest_cursor, None)
-            self._evicted_cursor_count += 1
 
     def _reject(
         self,
@@ -1782,6 +1868,7 @@ class BridgeContinuationTracker:
         for key, digest, batch in new_items:
             self._seen_digests[key] = digest
             self._history_key_order.append(key)
+            self._history_key_str_bytes += _utf8_len(key[0]) + _utf8_len(key[1])
             if self._max_retained_batches > 0:
                 self._accepted_batches.append(batch)
             self._accepted_batch_seqs.append(batch.batch_seq)
@@ -1792,6 +1879,7 @@ class BridgeContinuationTracker:
         for cursor_str, rank in staged_new_ranks.items():
             self._cursor_ranks[cursor_str] = rank
             self._cursor_order.append(cursor_str)
+            self._cursor_str_bytes += _utf8_len(cursor_str)
         self._batch_cursors.update(staged_new_batch_cursors)
         self._highest_accepted_seq = staged_highest
         self._next_rank = staged_next_rank
@@ -1866,6 +1954,16 @@ class BridgeContinuationTracker:
             candidate_batches = tuple(item[2] for item in validated[0])
             try:
                 pre_commit_check(candidate_batches)
+            except CacheBudgetExceededError as exc:
+                return (
+                    self._reject(
+                        "CACHE_BUDGET_EXCEEDED",
+                        str(exc),
+                        outcome_kind="capacity_exceeded",
+                        page=page,
+                    ),
+                    (),
+                )
             except ValueError as exc:
                 return (
                     self._reject(

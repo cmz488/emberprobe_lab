@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from collections import deque
@@ -15,6 +16,8 @@ from emberlab.bridge import DEFAULT_PROBE_TIMEOUT_S, BridgeDescriptor, EmberProb
 from emberlab.bridge_contract import (
     DEFAULT_TRACKER_MAX_BOUNDARIES,
     DEFAULT_TRACKER_MAX_HISTORY,
+    ESTIMATED_TRACKER_CURSOR_BYTES,
+    ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES,
     PROPOSED_REALTIME_METHODS,
     BridgeChannelDescriptor,
     BridgeContinuationOutcome,
@@ -30,10 +33,18 @@ from emberlab.bridge_contract import (
     evaluate_bridge_capabilities,
     parse_bridge_subscription,
     probe_bridge_realtime_capability,
+    subscription_metadata_bytes,
 )
 from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary
 from emberlab.doctor import CheckResult
-from emberlab.window import CacheBudget, DataStream, freeze_value, thaw_value
+from emberlab.window import (
+    ESTIMATED_DEDUP_ENTRY_BYTES,
+    CacheBudget,
+    CacheBudgetExceededError,
+    DataStream,
+    freeze_value,
+    thaw_value,
+)
 
 DEFAULT_PULL_MAX_BATCHES = 8
 DEFAULT_PULL_MAX_SAMPLES = 1024
@@ -44,6 +55,135 @@ TRANSPORT_FAULT_ERROR_CODES = frozenset(
     {"BRIDGE_UNAVAILABLE", "BRIDGE_TIMEOUT", "BRIDGE_RESPONSE_INVALID"}
 )
 ESTIMATED_TRANSPORT_BOUNDARY_BASE_BYTES = 96
+MAX_STORED_CURSOR_PREVIEW_BYTES = 96
+MAX_STORED_REASON_BYTES = 160
+SUMMARY_STORAGE_RESERVE_BYTES = 576
+
+
+def _utf8_len(value: str | None) -> int:
+    """计算可选字符串的 UTF-8 实际字节长度。"""
+    return 0 if value is None else len(value.encode("utf-8"))
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节上限安全截断超长文本，保留总字节数与短摘要，避免永久滞留大字符串。"""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    digest8 = hashlib.sha256(raw).hexdigest()[:8]
+    suffix = f"...[{len(raw)}B:{digest8}]"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    keep = max(0, max_bytes - suffix_bytes)
+    prefix = raw[:keep].decode("utf-8", errors="ignore")
+    return f"{prefix}{suffix}"
+
+
+def _sanitize_optional_str(value: str | None, max_bytes: int) -> str | None:
+    """对可选字符串执行 UTF-8 上限截断。"""
+    return None if value is None else _truncate_utf8(value, max_bytes)
+
+
+def _sanitize_boundary(boundary: SessionBoundary | None) -> SessionBoundary | None:
+    """截断边界 reason，防止滞留超长错误文本。"""
+    if boundary is None:
+        return None
+    return SessionBoundary(
+        kind=_truncate_utf8(boundary.kind, 64),
+        timestamp=boundary.timestamp,
+        received_at=boundary.received_at,
+        reason=_truncate_utf8(boundary.reason, MAX_STORED_REASON_BYTES),
+        batch_seq=boundary.batch_seq,
+    )
+
+
+def _sanitize_outcome(outcome: BridgeContinuationOutcome) -> BridgeContinuationOutcome:
+    """构造仅保留有界游标预览与原因文本的续读摘要，供 _last_outcome/_last_pull_result 常驻。"""
+    return BridgeContinuationOutcome(
+        ok=outcome.ok,
+        outcome_kind=outcome.outcome_kind,
+        interface_status=outcome.interface_status,
+        error_code=outcome.error_code,
+        session_id=_sanitize_optional_str(outcome.session_id, MAX_STORED_CURSOR_PREVIEW_BYTES),
+        subscription_id=_sanitize_optional_str(
+            outcome.subscription_id, MAX_STORED_CURSOR_PREVIEW_BYTES
+        ),
+        cursor=_sanitize_optional_str(outcome.cursor, MAX_STORED_CURSOR_PREVIEW_BYTES),
+        next_cursor=_sanitize_optional_str(outcome.next_cursor, MAX_STORED_CURSOR_PREVIEW_BYTES),
+        history_revision=outcome.history_revision,
+        clock_source=outcome.clock_source,
+        time_source_role=outcome.time_source_role,
+        missing_sample_count=outcome.missing_sample_count,
+        accepted_batch_seqs=outcome.accepted_batch_seqs,
+        retransmitted_batch_seqs=outcome.retransmitted_batch_seqs,
+        retry_same_cursor_safe=outcome.retry_same_cursor_safe,
+        requires_resubscribe=outcome.requires_resubscribe,
+        requires_user_reconfirm=outcome.requires_user_reconfirm,
+        can_masquerade_via_csv=outcome.can_masquerade_via_csv,
+        offline_recording_allowed=outcome.offline_recording_allowed,
+        boundary=_sanitize_boundary(outcome.boundary),
+        reason=_truncate_utf8(outcome.reason, MAX_STORED_REASON_BYTES),
+    )
+
+
+def _sanitize_details(details: Mapping[str, object]) -> dict[str, object]:
+    """截断诊断详情映射中的长字符串，防止拒绝响应在诊断对象中常驻大文本。"""
+    cleaned: dict[str, object] = {}
+    for key, val in details.items():
+        cleaned[key] = (
+            _truncate_utf8(val, MAX_STORED_CURSOR_PREVIEW_BYTES) if isinstance(val, str) else val
+        )
+    return cleaned
+
+
+def _sanitize_diagnostic(
+    diag: RealtimeFailureDiagnostic | None,
+) -> RealtimeFailureDiagnostic | None:
+    """构造有界长度的常驻失败诊断对象。"""
+    if diag is None:
+        return None
+    return RealtimeFailureDiagnostic(
+        code=_truncate_utf8(diag.code, 64),
+        outcome_kind=diag.outcome_kind,
+        reason=_truncate_utf8(diag.reason, MAX_STORED_REASON_BYTES),
+        interface_status=diag.interface_status,
+        missing_realtime_methods=diag.missing_realtime_methods,
+        legacy_snapshot_methods=diag.legacy_snapshot_methods,
+        can_masquerade_via_csv=diag.can_masquerade_via_csv,
+        offline_recording_allowed=diag.offline_recording_allowed,
+        remediation=tuple(_truncate_utf8(tip, MAX_STORED_REASON_BYTES) for tip in diag.remediation),
+        details=_sanitize_details(diag.details),
+    )
+
+
+def _stored_summary_bytes(
+    outcome: BridgeContinuationOutcome | None,
+    diag: RealtimeFailureDiagnostic | None,
+) -> int:
+    """估算常驻 _last_outcome 与 _last_error 字符串的实际 UTF-8 字节数。"""
+    total = 0
+    if outcome is not None:
+        total += (
+            _utf8_len(outcome.cursor)
+            + _utf8_len(outcome.next_cursor)
+            + _utf8_len(outcome.reason)
+        )
+    if diag is not None:
+        total += _utf8_len(diag.code) + _utf8_len(diag.reason)
+    return total
+
+
+def _projected_min_bytes(subscription: BridgeSubscription, cursor: str) -> int:
+    """计算维持当前订阅静态元数据与指定不可淘汰当前游标所需的最小总字节数。"""
+    return (
+        subscription_metadata_bytes(subscription)
+        + ESTIMATED_TRACKER_CURSOR_BYTES
+        + _utf8_len(cursor)
+        + ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES
+        + _utf8_len(subscription.session.session_id)
+        + _utf8_len(subscription.subscription_id)
+        + ESTIMATED_DEDUP_ENTRY_BYTES
+        + SUMMARY_STORAGE_RESERVE_BYTES
+    )
 
 StartPosition = Literal["latest", "earliest"]
 
@@ -171,15 +311,15 @@ class LivePullStepResult:
             object.__setattr__(self, "accepted_sample_count", total_samples)
 
     def without_batches(self) -> LivePullStepResult:
-        """返回剥离原始批次对象后的 O(1) 摘要视图，避免脱离总预算滞留整页样本。"""
+        """返回剥离原始批次对象并截断超长字符串的 O(1) 摘要视图，避免脱离总预算滞留内存。"""
         return LivePullStepResult(
-            outcome=self.outcome,
+            outcome=_sanitize_outcome(self.outcome),
             batches=(),
             has_more=self.has_more,
-            diagnostic=self.diagnostic,
+            diagnostic=_sanitize_diagnostic(self.diagnostic),
             accepted_batch_count=self.accepted_batch_count,
             accepted_sample_count=self.accepted_sample_count,
-            transport_boundary=self.transport_boundary,
+            transport_boundary=_sanitize_boundary(self.transport_boundary),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -1084,6 +1224,35 @@ def _extract_raw_subscribe_identity(
     return (sub_id, consumer)
 
 
+def _validate_subscription_budget(
+    subscription: BridgeSubscription,
+    max_bytes: int | None,
+) -> None:
+    """在握手阶段校验订阅元数据与初始游标最小开销不超过总字节预算。"""
+    if max_bytes is None:
+        return
+    min_bytes = _projected_min_bytes(subscription, subscription.initial_cursor)
+    if min_bytes <= max_bytes:
+        return
+    raise RealtimeCapabilityError(
+        RealtimeFailureDiagnostic(
+            code="CACHE_BUDGET_EXCEEDED",
+            outcome_kind="capacity_exceeded",
+            reason=(
+                f"订阅静态元数据与初始游标最小开销（{min_bytes} 字节）超出总缓存预算 "
+                f"{max_bytes} 字节，已拒绝绑定并释放订阅。"
+            ),
+            interface_status=subscription.interface_status,
+            remediation=_remediation_for_outcome("capacity_exceeded"),
+            details={
+                "min_required_bytes": min_bytes,
+                "max_bytes": max_bytes,
+                "initial_cursor_bytes": _utf8_len(subscription.initial_cursor),
+            },
+        )
+    )
+
+
 def _subscribe_and_validate(
     client: BridgeRpcClient,
     *,
@@ -1091,9 +1260,10 @@ def _subscribe_and_validate(
     channels: list[str | dict[str, object]],
     start_position: StartPosition,
     expected_session_id: str | None,
+    max_bytes: int | None,
     timeout_s: float,
 ) -> BridgeSubscription:
-    """校验实时能力、发起独立订阅并核对消费者、通道归属与显式会话，任一步失败均释放订阅。"""
+    """校验实时能力、发起独立订阅并核对消费者、通道归属、会话与字节预算，失败均释放订阅。"""
     capability = check_realtime_capability(client, timeout_s=timeout_s)
     if not capability.realtime_supported:
         raise RealtimeCapabilityError(_diagnostic_from_capability(capability))
@@ -1117,6 +1287,7 @@ def _subscribe_and_validate(
         _validate_consumer_identity(subscription, consumer_id)
         _validate_subscribed_channels(subscription, channels)
         _validate_expected_session(subscription, expected_session_id)
+        _validate_subscription_budget(subscription, max_bytes)
         return subscription
     except Exception:
         if raw_sub_id is not None:
@@ -1168,6 +1339,7 @@ class BridgeLiveSource:
             max_boundaries=max_boundaries,
             max_retained_batches=0,
         )
+        self._subscription_static_bytes = subscription_metadata_bytes(subscription)
         self._max_transport_boundaries = max_boundaries
         self._transport_boundaries: deque[SessionBoundary] = deque(maxlen=max_boundaries)
         self._transport_boundaries_bytes = 0
@@ -1190,10 +1362,11 @@ class BridgeLiveSource:
         probe: EmberProbeBridgeProbe | None = None,
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         transport: Any = None,
+        max_bytes: int | None = None,
         max_history_entries: int = DEFAULT_TRACKER_MAX_HISTORY,
         max_boundaries: int = DEFAULT_TRACKER_MAX_BOUNDARIES,
     ) -> BridgeLiveSource:
-        """先验能力再创建独立订阅，并校验显式会话绑定与契约字段。"""
+        """先验能力再创建独立订阅，并校验显式会话绑定、预算门槛与契约字段。"""
         normalized_channels = _normalize_subscribe_channels(channels)
         if start_position not in ("latest", "earliest"):
             raise ValueError(f"start_position 必须为 latest 或 earliest：{start_position}")
@@ -1224,6 +1397,7 @@ class BridgeLiveSource:
                 channels=normalized_channels,
                 start_position=start_position,
                 expected_session_id=expected_session_id,
+                max_bytes=max_bytes,
                 timeout_s=timeout_s,
             )
             return cls(
@@ -1325,25 +1499,33 @@ class BridgeLiveSource:
 
     @property
     def estimated_metadata_bytes(self) -> int:
-        """返回底层跟踪器与传输断线边界保留元数据的估算总字节数。"""
-        return self._tracker.estimated_metadata_bytes + self._transport_boundaries_bytes
+        """返回订阅静态元数据、跟踪器游标/去重/边界、传输故障边界与摘要的估算总字节数。"""
+        if self._closed:
+            return 0
+        return (
+            self._subscription_static_bytes
+            + self._tracker.estimated_metadata_bytes
+            + self._transport_boundaries_bytes
+            + _stored_summary_bytes(self._last_outcome, self._last_error)
+        )
 
     @staticmethod
     def _transport_boundary_bytes(boundary: SessionBoundary) -> int:
         """估算单条传输故障边界占用的确定性字节数。"""
         return (
             ESTIMATED_TRANSPORT_BOUNDARY_BASE_BYTES
-            + len(boundary.kind.encode("utf-8"))
-            + len(boundary.reason.encode("utf-8"))
+            + _utf8_len(boundary.kind)
+            + _utf8_len(boundary.reason)
         )
 
     def _record_transport_fault(self, error_code: str, reason: str) -> SessionBoundary:
-        """记录真实传输故障边界（仅记录宿主时间，绝不虚构设备时间）并置断线态。"""
+        """记录真实传输故障边界（仅记录宿主时间，截断超长原因）并置断线态。"""
+        bounded_reason = _truncate_utf8(f"{error_code}: {reason}", MAX_STORED_REASON_BYTES)
         boundary = SessionBoundary(
             kind="transport_disconnected",
             timestamp=None,
             received_at=time.time() * 1000.0,
-            reason=f"{error_code}: {reason}",
+            reason=bounded_reason,
             batch_seq=self._tracker.highest_accepted_seq,
         )
         if len(self._transport_boundaries) == self._max_transport_boundaries:
@@ -1422,8 +1604,8 @@ class BridgeLiveSource:
                 next_cursor=self.current_cursor,
                 reason="实时订阅已关闭，无法继续拉取批次。",
             )
-            diag = _diagnostic_from_outcome(outcome)
-            self._last_outcome = outcome
+            diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
+            self._last_outcome = _sanitize_outcome(outcome)
             self._last_error = diag
             return LivePullStepResult(outcome=outcome, batches=(), has_more=False, diagnostic=diag)
 
@@ -1471,9 +1653,9 @@ class BridgeLiveSource:
                 retry_same_cursor_safe=True,
                 reason=reason,
             )
-            diag = _diagnostic_from_outcome(outcome)
+            diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
             fault_boundary = self._record_transport_fault("BRIDGE_UNAVAILABLE", reason)
-            self._last_outcome = outcome
+            self._last_outcome = _sanitize_outcome(outcome)
             self._last_error = diag
             return LivePullStepResult(
                 outcome=outcome,
@@ -1487,7 +1669,7 @@ class BridgeLiveSource:
             envelope,
             pre_commit_check=pre_commit_check,
         )
-        self._last_outcome = outcome
+        self._last_outcome = _sanitize_outcome(outcome)
         has_more = False
         if outcome.ok:
             # 仅在会话、订阅、历史代次、时钟与游标连续性全部校验通过后才解除断线态。
@@ -1502,13 +1684,13 @@ class BridgeLiveSource:
                 diagnostic=None,
             )
 
-        diag = _diagnostic_from_outcome(outcome)
+        diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
         self._last_error = diag
         fault_boundary: SessionBoundary | None = None
         if outcome.error_code in TRANSPORT_FAULT_ERROR_CODES:
             fault_boundary = self._record_transport_fault(outcome.error_code, outcome.reason)
         return LivePullStepResult(
-            outcome=outcome,
+            outcome=_sanitize_outcome(outcome),
             batches=(),
             has_more=False,
             diagnostic=diag,
@@ -1572,6 +1754,9 @@ class BridgeLiveSource:
             self._tracker.clear_retained_metadata()
             self._transport_boundaries.clear()
             self._transport_boundaries_bytes = 0
+            self._subscription_static_bytes = 0
+            self._last_outcome = None
+            self._last_error = None
             self._transport_disconnected = False
             if self._owns_client:
                 self._rpc_client.close()
@@ -1599,11 +1784,28 @@ class LiveDataStream(DataStream):
         self._live_source = source
         self._last_pull_result: LivePullStepResult | None = None
         super().__init__(source, cache_budget=cache_budget)
+        _validate_subscription_budget(source.subscription, self._budget.max_bytes)
         source.tracker.tighten_metadata_limits(
             max_history_entries=self._effective_max_dedup,
             max_boundaries=self._effective_max_boundaries,
         )
         source.tighten_transport_boundary_limit(self._effective_max_boundaries)
+        self._enforce_budget()
+
+    def _pre_commit_check(self, batches: tuple[Batch, ...]) -> None:
+        """提交前校验批次兼容性并按实际 UTF-8 长度核验不可淘汰游标不超总字节预算。"""
+        self._validate_batches_for_append(batches)
+        max_bytes = self._budget.max_bytes
+        if max_bytes is None or not batches:
+            return
+        for batch in batches:
+            cursor = batch.cursor or ""
+            projected = _projected_min_bytes(self._live_source.subscription, cursor)
+            if projected > max_bytes:
+                raise CacheBudgetExceededError(
+                    f"新批次游标最小开销（{projected} 字节，游标长 {_utf8_len(cursor)} 字节）"
+                    f"超出总缓存预算 {max_bytes} 字节，已原子拒绝且保持原游标不变。"
+                )
 
     @property
     def live_source(self) -> BridgeLiveSource:
@@ -1664,14 +1866,14 @@ class LiveDataStream(DataStream):
         cursor: str | None = None,
         request_timeout_s: float | None = None,
     ) -> LivePullStepResult:
-        """按两阶段原子校验拉取一轮增量批次并写入有界缓存，仅保留 O(1) 步骤摘要。"""
+        """按两阶段原子校验拉取一轮增量批次；向调用方返回本轮批次，内部仅存 O(1) 截断摘要。"""
         step = self._live_source.pull_once(
             max_batches=max_batches,
             max_samples=max_samples,
             timeout_ms=timeout_ms,
             cursor=cursor,
             request_timeout_s=request_timeout_s,
-            pre_commit_check=self._validate_batches_for_append,
+            pre_commit_check=self._pre_commit_check,
         )
         for batch in step.batches:
             self._append_batch_impl(batch)
@@ -1679,10 +1881,9 @@ class LiveDataStream(DataStream):
             self.record_boundary(step.outcome.boundary)
         if step.transport_boundary is not None:
             self.record_boundary(step.transport_boundary)
+        self._last_pull_result = step.without_batches()
         self._enforce_budget()
-        summary = step.without_batches()
-        self._last_pull_result = summary
-        return summary
+        return step
 
     def pull_available(
         self,
@@ -1745,6 +1946,7 @@ def connect_bridge_live_source(
     probe: EmberProbeBridgeProbe | None = None,
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     transport: Any = None,
+    max_bytes: int | None = None,
     max_history_entries: int = DEFAULT_TRACKER_MAX_HISTORY,
     max_boundaries: int = DEFAULT_TRACKER_MAX_BOUNDARIES,
 ) -> BridgeLiveSource:
@@ -1760,6 +1962,7 @@ def connect_bridge_live_source(
         probe=probe,
         timeout_s=timeout_s,
         transport=transport,
+        max_bytes=max_bytes,
         max_history_entries=max_history_entries,
         max_boundaries=max_boundaries,
     )
@@ -1799,6 +2002,7 @@ def open_live_stream(
         probe=probe,
         timeout_s=timeout_s,
         transport=transport,
+        max_bytes=resolved_budget.max_bytes,
         max_history_entries=tracker_history,
         max_boundaries=tracker_boundaries,
     )

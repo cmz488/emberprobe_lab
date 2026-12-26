@@ -46,6 +46,10 @@ ESTIMATED_COMBINED_HISTORY_SLOT_BYTES = 512
 ESTIMATED_COMBINED_BOUNDARY_SLOT_BYTES = 256
 
 
+class CacheBudgetExceededError(ValueError):
+    """单次提交所需的最小不可淘汰状态已超出总字节预算时抛出的异常。"""
+
+
 def _validate_positive_int(value: object, label: str) -> int:
     """校验并返回非布尔正整数。"""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
