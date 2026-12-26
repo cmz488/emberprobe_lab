@@ -202,14 +202,18 @@ def _verify_task_and_fault_isolation(
     """验证任务隔离、Kernel 重启、内存耗尽、崩溃与后端强杀均不串扰工程 B。"""
     b_tick = ws_b / "emberlab" / "runs" / "beta_hb.txt"
     hb_code = (
+        "import contextlib\n"
         "from pathlib import Path\n"
         f"p = Path({str(b_tick)!r})\n"
+        "tmp = p.with_suffix('.tmp')\n"
         "p.parent.mkdir(parents=True, exist_ok=True)\n"
         "step = 0\n"
         "while True:\n"
         "    step += 1\n"
         "    emberlab_checkpoint()\n"
-        "    p.write_text(str(step), encoding='utf-8')\n"
+        "    with contextlib.suppress(OSError):\n"
+        "        tmp.write_text(str(step), encoding='utf-8')\n"
+        "        tmp.replace(p)\n"
         "    emberlab_sleep(0.05)\n"
     )
     task_b = emberlab.submit_project_task(ws_b, code=hb_code)
@@ -232,14 +236,17 @@ def _verify_task_and_fault_isolation(
     orphan_task = emberlab.submit_project_task(
         ws_a,
         code=(
-            "import time\n"
+            "import contextlib, time\n"
             "from pathlib import Path\n"
             f"p = Path({str(orphan_tick)!r})\n"
+            "tmp = p.with_suffix('.tmp')\n"
             "p.parent.mkdir(parents=True, exist_ok=True)\n"
             "i = 0\n"
             "while True:\n"
             "    i += 1\n"
-            "    p.write_text(str(i), encoding='utf-8')\n"
+            "    with contextlib.suppress(OSError):\n"
+            "        tmp.write_text(str(i), encoding='utf-8')\n"
+            "        tmp.replace(p)\n"
             "    time.sleep(0.03)\n"
         ),
     )

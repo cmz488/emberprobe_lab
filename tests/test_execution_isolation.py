@@ -96,10 +96,11 @@ def _spawn_cli(
 
 
 def _read_tick(path: Path) -> int | None:
-    """安全读取心跳文件中的整数计数值，遇并发截断空文本时返回 None 重试。"""
-    if not path.is_file():
+    """安全读取心跳文件中的整数计数值，遇并发读写或截断空文本时返回 None 重试。"""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
         return None
-    raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     return int(raw) if raw.isdigit() else None
 
 
@@ -365,14 +366,18 @@ def test_dual_project_parallel_isolation_variables_tasks_artifacts_credentials(
     tick_a = ws_a / "emberlab" / "runs" / "tick_a.txt"
     tick_b = ws_b / "emberlab" / "runs" / "tick_b.txt"
     loop_template = (
+        "import contextlib\n"
         "from pathlib import Path\n"
         "tick_file = Path({tick_path!r})\n"
+        "tmp_file = tick_file.with_suffix('.tmp')\n"
         "tick_file.parent.mkdir(parents=True, exist_ok=True)\n"
         "step = 0\n"
         "while True:\n"
         "    step += 1\n"
         "    emberlab_checkpoint()\n"
-        "    tick_file.write_text(str(step), encoding='utf-8')\n"
+        "    with contextlib.suppress(OSError):\n"
+        "        tmp_file.write_text(str(step), encoding='utf-8')\n"
+        "        tmp_file.replace(tick_file)\n"
         "    emberlab_sleep(0.05)\n"
     )
     script_a.write_text(loop_template.format(tick_path=str(tick_a)), encoding="utf-8")
@@ -886,14 +891,18 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
     b_tick = ws_b / "emberlab" / "runs" / "b_heartbeat.txt"
     a_tick = ws_a / "emberlab" / "runs" / "a_heartbeat.txt"
     hb_code = (
+        "import contextlib\n"
         "from pathlib import Path\n"
         "p = Path({path!r})\n"
+        "tmp = p.with_suffix('.tmp')\n"
         "p.parent.mkdir(parents=True, exist_ok=True)\n"
         "idx = 0\n"
         "while True:\n"
         "    idx += 1\n"
         "    emberlab_checkpoint()\n"
-        "    p.write_text(str(idx), encoding='utf-8')\n"
+        "    with contextlib.suppress(OSError):\n"
+        "        tmp.write_text(str(idx), encoding='utf-8')\n"
+        "        tmp.replace(p)\n"
         "    emberlab_sleep(0.05)\n"
     )
     task_a = emberlab.submit_project_task(ws_a, code=hb_code.format(path=str(a_tick)))
@@ -1023,14 +1032,17 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
 
     orphan_tick = ws_a / "emberlab" / "runs" / "orphan_check.txt"
     non_coop_code = (
-        "import time\n"
+        "import contextlib, time\n"
         "from pathlib import Path\n"
         f"p = Path({str(orphan_tick)!r})\n"
+        "tmp = p.with_suffix('.tmp')\n"
         "p.parent.mkdir(parents=True, exist_ok=True)\n"
         "n = 0\n"
         "while True:\n"
         "    n += 1\n"
-        "    p.write_text(str(n), encoding='utf-8')\n"
+        "    with contextlib.suppress(OSError):\n"
+        "        tmp.write_text(str(n), encoding='utf-8')\n"
+        "        tmp.replace(p)\n"
         "    time.sleep(0.03)\n"
     )
     orphan_task = emberlab.submit_project_task(ws_a, code=non_coop_code)
