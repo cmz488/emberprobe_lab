@@ -12,12 +12,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from emberlab.doctor import CheckResult, DiagnosticReport, diagnose
+from emberlab.isolation import AuditEvent
 from emberlab.kernel_backend import (
-    DEFAULT_EXECUTE_TIMEOUT_S,
     DEFAULT_START_TIMEOUT_S,
     DEFAULT_STOP_TIMEOUT_S,
     BackendStatus,
     BackendStopResult,
+    IsolatedTaskInfo,
     KernelBackendError,
     KernelExecutionResult,
     KernelInterruptResult,
@@ -25,12 +26,17 @@ from emberlab.kernel_backend import (
     PersistentKernelClient,
     ProjectAuthorizationError,
     connect_kernel,
+    control_project_task,
+    get_audit_log,
     get_backend_status,
+    get_project_task,
     interrupt_kernel,
+    list_project_tasks,
     restart_kernel,
     runtime_dir_path,
     start_backend,
     stop_backend,
+    submit_project_task,
 )
 from emberlab.mcp_bridge import run_mcp_dispatch_stdio
 from emberlab.project import InitResult, init_project
@@ -159,6 +165,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="执行单段 Python 代码（传 '-' 从标准输入读取整段代码）；省略则进入交互会话",
     )
     connect_parser.add_argument(
+        "--script",
+        default=None,
+        help="提交并执行当前工程受控目录内的 Python 脚本路径（与 -c 互斥）",
+    )
+    connect_parser.add_argument(
+        "--artifact",
+        default=None,
+        help="可选：将执行脱敏记录写入工程 runs 目录内的产物路径",
+    )
+    connect_parser.add_argument(
         "--auto-start",
         action="store_true",
         help="若工程后端尚未运行，连接前先按需启动",
@@ -166,8 +182,53 @@ def _build_parser() -> argparse.ArgumentParser:
     connect_parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_EXECUTE_TIMEOUT_S,
-        help="单次代码执行超时秒数",
+        default=None,
+        help="单次代码执行超时秒数（省略时自动按工程配额与默认值取较小值）",
+    )
+
+    tasks_parser = subparsers.add_parser(
+        "tasks",
+        help="提交、查询或控制当前工程隔离后台任务（列表、暂停、恢复、停止）",
+    )
+    _add_workspace_and_json_args(tasks_parser, "已初始化的工程工作区目录（默认当前目录）")
+    tasks_parser.add_argument(
+        "--submit-code",
+        default=None,
+        help="提交一段代码作为工程隔离后台任务",
+    )
+    tasks_parser.add_argument(
+        "--submit-script",
+        default=None,
+        help="提交工程内受控脚本作为后台任务",
+    )
+    tasks_parser.add_argument(
+        "--artifact",
+        default=None,
+        help="可选：指定工程 runs 目录内的任务产物路径",
+    )
+    tasks_parser.add_argument("--task-id", default=None, help="要查询或控制的单工程任务标识")
+    tasks_parser.add_argument(
+        "--action",
+        choices=("get", "pause", "resume", "stop"),
+        default=None,
+        help="对指定 --task-id 执行的操作",
+    )
+    tasks_parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="提交任务时若工程后端未运行则先按需启动",
+    )
+
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="查看当前工程最近的安全拒绝与生命周期脱敏审计日志",
+    )
+    _add_workspace_and_json_args(audit_parser, "已初始化的工程工作区目录（默认当前目录）")
+    audit_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="最多返回的最近审计事件条数（默认 50）",
     )
 
     interrupt_parser = subparsers.add_parser(
@@ -229,8 +290,8 @@ def _build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_EXECUTE_TIMEOUT_S,
-        help="单次脚本或代码执行超时秒数",
+        default=None,
+        help="单次脚本或代码执行超时秒数（省略时遵循工程上限默认）",
     )
 
     runs_parser = subparsers.add_parser(
@@ -578,7 +639,11 @@ def _run_restart(args: argparse.Namespace) -> int:
     return 0
 
 
-def _handle_repl_command(client: PersistentKernelClient, stripped: str, timeout_s: float) -> bool:
+def _handle_repl_command(
+    client: PersistentKernelClient,
+    stripped: str,
+    timeout_s: float | None,
+) -> bool:
     """处理交互会话内的单行控制指令或代码执行，返回 False 表示退出会话。"""
     if stripped in (":quit", ":exit"):
         return False
@@ -619,7 +684,7 @@ def _is_source_complete(source: str) -> bool:
 def _flush_repl_buffer(
     client: PersistentKernelClient,
     buffer: list[str],
-    timeout_s: float,
+    timeout_s: float | None,
 ) -> None:
     """提交当前交互缓冲区中的多行代码并清空缓冲。"""
     if not buffer:
@@ -638,7 +703,7 @@ def _process_repl_line(
     client: PersistentKernelClient,
     buffer: list[str],
     raw: str,
-    timeout_s: float,
+    timeout_s: float | None,
 ) -> bool:
     """处理单行交互输入（控制指令、单行语句或多行复合语句缓冲）。"""
     stripped = raw.strip()
@@ -660,7 +725,7 @@ def _process_repl_line(
     return True
 
 
-def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
+def _run_repl_session(client: PersistentKernelClient, timeout_s: float | None) -> int:
     """运行持久化 Kernel 交互连接会话，支持多行语句，退出时仅断开终端而不停止后端。"""
     status = client.status()
     print(
@@ -695,12 +760,23 @@ def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
 
 
 def _execute_connect_session(args: argparse.Namespace) -> int:
-    """在建立持久化 Kernel 连接后分派交互会话或单次代码执行。"""
+    """在建立持久化 Kernel 连接后分派交互会话、受控脚本或单次代码执行。"""
     with connect_kernel(Path(args.workspace), auto_start=args.auto_start) as client:
-        if args.code is None:
+        if args.script is None and args.code is None:
             return _run_repl_session(client, args.timeout)
-        snippet = sys.stdin.read() if args.code == "-" else args.code
-        result = client.execute(snippet, timeout_s=args.timeout)
+        if args.script is not None:
+            result = client.execute_script(
+                args.script,
+                timeout_s=args.timeout,
+                artifact_path=args.artifact,
+            )
+        else:
+            snippet = sys.stdin.read() if args.code == "-" else args.code
+            result = client.execute(
+                snippet,
+                timeout_s=args.timeout,
+                artifact_path=args.artifact,
+            )
 
     if args.as_json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
@@ -710,10 +786,15 @@ def _execute_connect_session(args: argparse.Namespace) -> int:
 
 
 def _run_connect(args: argparse.Namespace) -> int:
-    """执行 emberlab connect 子命令（单次代码片段或交互连接会话）。"""
-    if args.code is None and args.as_json:
+    """执行 emberlab connect 子命令（单次代码片段、受控脚本或交互连接会话）。"""
+    if args.code is not None and args.script is not None:
         return _print_error(
-            ValueError("交互会话模式不支持 --json，请通过 -c/--code 提交单次代码片段。"),
+            ValueError("-c/--code 与 --script 不能同时指定。"),
+            as_json=args.as_json,
+        )
+    if args.code is None and args.script is None and args.as_json:
+        return _print_error(
+            ValueError("交互会话模式不支持 --json，请通过 -c/--code 或 --script 提交执行。"),
             as_json=True,
         )
 
@@ -721,6 +802,101 @@ def _run_connect(args: argparse.Namespace) -> int:
         return _execute_connect_session(args)
     except (KernelBackendError, ValueError) as exc:
         return _print_error(exc, as_json=args.as_json)
+
+
+def _format_task_text(task: IsolatedTaskInfo) -> str:
+    """将单条工程隔离后台任务信息渲染为中文说明。"""
+    lines = [
+        f"任务标识：{task.task_id} | 状态：{task.status} | 类型：{task.kind}",
+        f"工程：{task.project_name} ({task.workspace}) | 产物：{task.artifact_path}",
+    ]
+    if task.script_path:
+        lines.append(f"脚本：{task.script_path}")
+    if task.summary:
+        lines.append(f"说明：{task.summary}")
+    return "\n".join(lines)
+
+
+def _format_audit_text(events: tuple[AuditEvent, ...]) -> str:
+    """将脱敏审计事件列表渲染为简洁中文文本。"""
+    if not events:
+        return "当前工程暂无审计事件记录。"
+    return "\n".join(
+        f"[{ev.timestamp}] {ev.outcome.upper()} {ev.event_type} ({ev.code}) "
+        f"target={ev.target} | {ev.summary}"
+        for ev in events
+    )
+
+
+def _dispatch_tasks_action(args: argparse.Namespace) -> dict[str, object] | list[dict[str, object]]:
+    """根据子命令参数执行后台任务提交、查询、控制或列表。"""
+    ws = Path(args.workspace)
+    if args.submit_code is not None or args.submit_script is not None:
+        task = submit_project_task(
+            ws,
+            code=args.submit_code,
+            script_path=args.submit_script,
+            artifact_path=args.artifact,
+            auto_start=args.auto_start,
+        )
+        return task.to_dict()
+    if args.task_id:
+        action = args.action or "get"
+        task = (
+            get_project_task(ws, args.task_id)
+            if action == "get"
+            else control_project_task(ws, args.task_id, action)
+        )
+        return task.to_dict()
+    return [item.to_dict() for item in list_project_tasks(ws)]
+
+
+def _run_tasks(args: argparse.Namespace) -> int:
+    """执行 emberlab tasks 子命令。"""
+    if args.submit_code is not None and args.submit_script is not None:
+        return _print_error(
+            ValueError("--submit-code 与 --submit-script 不能同时指定。"),
+            as_json=args.as_json,
+        )
+    try:
+        payload = _dispatch_tasks_action(args)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        output = {"tasks": payload} if isinstance(payload, list) else payload
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0
+    if isinstance(payload, list):
+        if not payload:
+            print("当前工程暂无隔离后台任务。")
+            return 0
+        for item in payload:
+            print(f"{item['task_id']} [{item['status']}] {item['kind']} -> {item['artifact_path']}")
+        return 0
+    task_obj = IsolatedTaskInfo(**{**payload, "workspace": Path(str(payload["workspace"]))})  # type: ignore[arg-type]
+    print(_format_task_text(task_obj))
+    return 0
+
+
+def _run_audit(args: argparse.Namespace) -> int:
+    """执行 emberlab audit 子命令，输出脱敏审计日志。"""
+    try:
+        events = get_audit_log(Path(args.workspace), limit=args.limit)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {"events": [ev.to_dict() for ev in events]},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(_format_audit_text(events))
+    return 0
 
 
 def _resolve_cli_workspace_path(workspace: Path, raw_path: str) -> Path:
@@ -916,6 +1092,8 @@ COMMAND_DISPATCH = {
     "status": _run_status,
     "stop": _run_stop,
     "connect": _run_connect,
+    "tasks": _run_tasks,
+    "audit": _run_audit,
     "interrupt": _run_interrupt,
     "restart": _run_restart,
     "submit": _run_submit,

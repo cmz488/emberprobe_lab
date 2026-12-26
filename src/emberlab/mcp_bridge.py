@@ -16,6 +16,7 @@ from typing import Any
 from emberlab.bridge import DEFAULT_PROBE_TIMEOUT_S, BridgeDescriptor, EmberProbeBridgeProbe
 from emberlab.bridge_contract import UPSTREAM_BASELINE_COMMIT
 from emberlab.doctor import CheckResult
+from emberlab.isolation import redact_mapping, redact_text
 from emberlab.kernel_backend import (
     DEFAULT_EXECUTE_TIMEOUT_S,
     DEFAULT_START_TIMEOUT_S,
@@ -709,7 +710,11 @@ def _handle_execute(workspace: Path, params: Mapping[str, Any]) -> dict[str, obj
     raw_auto = params.get("autoStart", True)
     if not isinstance(raw_auto, bool):
         raise ValueError("autoStart 必须为布尔值。")
-    timeout_s = _parse_timeout_param(params, DEFAULT_EXECUTE_TIMEOUT_S)
+    timeout_s = (
+        None
+        if params.get("timeoutSeconds") is None
+        else _parse_timeout_param(params, DEFAULT_EXECUTE_TIMEOUT_S)
+    )
     max_preview = _parse_preview_chars(params)
 
     # 先校验授权与文件边界，防止越界脚本或未授权目录触发按需启动后端。
@@ -757,14 +762,14 @@ def _handle_execute(workspace: Path, params: Mapping[str, Any]) -> dict[str, obj
 
 
 def _sanitize_error_details(details: Mapping[str, object]) -> dict[str, object]:
-    """过滤错误详情中的敏感字段，防止凭据或令牌经 MCP/Bridge 泄露。"""
+    """过滤并脱敏错误详情中的敏感字段与凭据文本，防止凭据或令牌经 MCP/Bridge 泄露。"""
     forbidden = ("token", "secret", "authorization", "password")
     cleaned: dict[str, object] = {}
     for key, val in details.items():
         if any(word in str(key).lower() for word in forbidden):
             continue
         cleaned[str(key)] = val
-    return cleaned
+    return redact_mapping(cleaned)
 
 
 def _load_single_run_for_mcp(workspace: Path, safe_id: str) -> SolidifiedRunResult:
@@ -842,10 +847,11 @@ def _handle_stop(workspace: Path, params: Mapping[str, Any]) -> dict[str, object
 
 def _classify_exception(exc: Exception) -> LabMcpError:
     """将内部异常映射为无凭据的结构化 LabMcpError。"""
+    safe_msg = redact_text(str(exc))
     if isinstance(exc, ProjectAuthorizationError):
         return LabMcpError(
             code=exc.code,
-            message=str(exc),
+            message=safe_msg,
             category="lab_authorization",
             retryable=False,
             details=_sanitize_error_details(exc.details),
@@ -853,7 +859,7 @@ def _classify_exception(exc: Exception) -> LabMcpError:
     if isinstance(exc, BackendNotRunningError):
         return LabMcpError(
             code="BACKEND_NOT_RUNNING",
-            message=str(exc),
+            message=safe_msg,
             category="lab_state",
             retryable=False,
             details=_sanitize_error_details(exc.details),
@@ -862,7 +868,7 @@ def _classify_exception(exc: Exception) -> LabMcpError:
         retryable = exc.code in ("KERNEL_BUSY", "START_LOCK_TIMEOUT", "BACKEND_TIMEOUT")
         return LabMcpError(
             code=exc.code,
-            message=str(exc),
+            message=safe_msg,
             category="lab_runtime",
             retryable=retryable,
             details=_sanitize_error_details(exc.details),
@@ -870,13 +876,13 @@ def _classify_exception(exc: Exception) -> LabMcpError:
     if isinstance(exc, ValueError):
         return LabMcpError(
             code="INVALID_PARAMS",
-            message=str(exc),
+            message=safe_msg,
             category="input",
             retryable=False,
         )
     return LabMcpError(
         code="LAB_BRIDGE_FAILED",
-        message=str(exc),
+        message=safe_msg,
         category="lab_runtime",
         retryable=False,
     )
