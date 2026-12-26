@@ -1594,6 +1594,44 @@ def test_concurrent_quota_atomicity_and_t18_unified_client_cli(
     assert json.loads(cli_get.stdout)["state"] == "stopped"
 
 
+def _stop_inflight_live_task_and_assert(
+    ws: Path,
+    bridges: list[_ControllableLoopbackBridge],
+    gated_script: Path,
+    sync_dir: Path,
+    *,
+    seq: int,
+    release_via_pause_gate: bool,
+) -> None:
+    """运行单次实时在途停止用例（门禁丢弃 vs 阻塞强杀），核验零迟到结果与零伪造失败。"""
+    br_one = _ControllableLoopbackBridge(ws, session_id=f"sess-stop-{seq}")
+    bridges.append(br_one)
+    st_started = sync_dir / f"st_{seq}_started.flag"
+    st_release = sync_dir / f"st_{seq}_release.flag"
+    t_st = emberlab.submit_background_task(
+        ws,
+        gated_script,
+        mode="rolling",
+        channels=["sensor.temp"],
+        config={"started_file": str(st_started), "release_file": str(st_release)},
+    )
+    br_one.push_batch(seq, [(float(seq), 1.0)])
+    _wait_until(st_started.is_file, timeout_s=15.0)
+    if release_via_pause_gate:
+        # 先冻结提交门禁再放行求值，确保子进程已返回结果并停在提交前，再停止丢弃该在途结果。
+        emberlab.pause_background_task(ws, t_st.task_id, reason="停止前冻结门禁")
+        st_release.write_text("go", encoding="utf-8")
+        time.sleep(0.25)
+    emberlab.stop_background_task(ws, t_st.task_id, reason="求值中停止")
+    time.sleep(0.4)
+    d_st = emberlab.get_background_task(ws, t_st.task_id)
+    assert d_st.state == "stopped"
+    assert d_st.result_count == 0
+    assert d_st.error is None
+    assert d_st.last_error is None
+    assert "task_failed" not in [e.kind for e in d_st.events]
+
+
 def test_inflight_pause_and_stop_freeze_results_without_fake_failure(
     tmp_path: Path,
     managed_env: tuple[list[Path], list[_ControllableLoopbackBridge]],
@@ -1612,80 +1650,105 @@ def test_inflight_pause_and_stop_freeze_results_without_fake_failure(
             {"batch_seq": 2, "samples": [{"channel_id": "temp", "timestamp": 2.0, "value": 2.0}]},
         ],
     )
-    slow08 = _write_script(
+    sync_dir = ws / "emberlab" / "runs" / "inflight_sync"
+    sync_dir.mkdir(parents=True, exist_ok=True)
+    # 通过工程内握手文件精确同步进入/放行首次求值，避免依赖固定 sleep 时序竞态
+    gated_script = _write_script(
         ws,
-        "slow08.py",
+        "gated_inflight.py",
         (
             "import time\n"
+            "from pathlib import Path\n"
             "def analyze(w, s, c):\n"
-            "    time.sleep(0.8)\n"
-            "    return {'n': w.sample_count}\n"
-        ),
-    )
-    slow25 = _write_script(
-        ws,
-        "slow25.py",
-        (
-            "import time\n"
-            "def analyze(w, s, c):\n"
-            "    time.sleep(2.5)\n"
-            "    return {'n': w.sample_count}\n"
+            "    step = int(s.get('step', 0)) + 1\n"
+            "    s['step'] = step\n"
+            "    if step == 1:\n"
+            "        started = c.get('started_file')\n"
+            "        if started:\n"
+            "            Path(started).write_text('started', encoding='utf-8')\n"
+            "        release = c.get('release_file')\n"
+            "        deadline = time.monotonic() + float(c.get('max_wait_s', 15.0))\n"
+            "        while release and not Path(release).is_file():\n"
+            "            if time.monotonic() >= deadline:\n"
+            "                break\n"
+            "            time.sleep(0.02)\n"
+            "    return {'n': w.sample_count, 'step': step}\n"
         ),
     )
     emberlab.start_backend(ws)
 
-    # 1. 录制 rolling 在途暂停：等待超过求值时间仍为 paused 且 result_count=0，resume 后才提交
+    # 1. 录制 rolling 在途暂停：进入首次求值后暂停，放行返回仍冻结 result_count=0，resume 后提交
+    rr_started = sync_dir / "rr_started.flag"
+    rr_release = sync_dir / "rr_release.flag"
     t_rec_roll = emberlab.submit_background_task(
-        ws, slow08, mode="rolling", input_path=rec, batch_interval_s=0.05
+        ws,
+        gated_script,
+        mode="rolling",
+        input_path=rec,
+        batch_interval_s=0.05,
+        config={"started_file": str(rr_started), "release_file": str(rr_release)},
     )
-    time.sleep(0.2)
+    _wait_until(rr_started.is_file, timeout_s=15.0)
     emberlab.pause_background_task(ws, t_rec_roll.task_id, reason="录制在途暂停")
-    time.sleep(1.0)
+    rr_release.write_text("go", encoding="utf-8")
+    time.sleep(0.4)
     d_rr = emberlab.get_background_task(ws, t_rec_roll.task_id)
     assert d_rr.state == "paused" and d_rr.result_count == 0
     emberlab.resume_background_task(ws, t_rec_roll.task_id)
     _wait_until(lambda: emberlab.get_background_task(ws, t_rec_roll.task_id).state == "completed")
     assert emberlab.get_background_task(ws, t_rec_roll.task_id).result_count == 2
 
-    # 2. 录制 snapshot 在途暂停：不覆写为 completed，resume 后才完成
-    t_rec_snap = emberlab.submit_background_task(ws, slow25, mode="snapshot", input_path=rec)
+    # 2. 录制 snapshot 在途暂停：放行求值后仍保持 paused 不覆写为 completed，resume 后才完成
+    rs_started = sync_dir / "rs_started.flag"
+    rs_release = sync_dir / "rs_release.flag"
+    t_rec_snap = emberlab.submit_background_task(
+        ws,
+        gated_script,
+        mode="snapshot",
+        input_path=rec,
+        config={"started_file": str(rs_started), "release_file": str(rs_release)},
+    )
+    _wait_until(rs_started.is_file, timeout_s=15.0)
     emberlab.pause_background_task(ws, t_rec_snap.task_id, reason="快照求值暂停")
-    time.sleep(1.6)
+    rs_release.write_text("go", encoding="utf-8")
+    time.sleep(0.4)
     d_rs = emberlab.get_background_task(ws, t_rec_snap.task_id)
     assert d_rs.state == "paused" and d_rs.result_count == 0
     emberlab.resume_background_task(ws, t_rec_snap.task_id)
     _wait_until(lambda: emberlab.get_background_task(ws, t_rec_snap.task_id).state == "completed")
     assert emberlab.get_background_task(ws, t_rec_snap.task_id).result_count == 1
 
-    # 3. 实时 rolling 在途暂停：冻结不提交，resume 后提交
+    # 3. 实时 rolling 在途暂停：放行求值后冻结不提交，resume 后提交
+    lp_started = sync_dir / "lp_started.flag"
+    lp_release = sync_dir / "lp_release.flag"
     t_live_p = emberlab.submit_background_task(
-        ws, slow08, mode="rolling", channels=["sensor.temp"]
+        ws,
+        gated_script,
+        mode="rolling",
+        channels=["sensor.temp"],
+        config={"started_file": str(lp_started), "release_file": str(lp_release)},
     )
     bridge.push_batch(10, [(1.0, 1.0)])
-    time.sleep(0.25)
+    _wait_until(lp_started.is_file, timeout_s=15.0)
     emberlab.pause_background_task(ws, t_live_p.task_id, reason="实时求值暂停")
-    time.sleep(1.0)
+    lp_release.write_text("go", encoding="utf-8")
+    time.sleep(0.4)
     d_lp = emberlab.get_background_task(ws, t_live_p.task_id)
     assert d_lp.state == "paused" and d_lp.result_count == 0
     emberlab.resume_background_task(ws, t_live_p.task_id)
     _wait_until(lambda: emberlab.get_background_task(ws, t_live_p.task_id).result_count == 1)
     emberlab.stop_background_task(ws, t_live_p.task_id)
 
-    # 4. 实时在途停止（0.8s 短求值与 2.5s 强杀求值）：均零迟到结果、零伪造 error/task_failed
-    for seq, sc in ((11, slow08), (12, slow25)):
-        br_one = _ControllableLoopbackBridge(ws, session_id=f"sess-stop-{seq}")
-        bridges.append(br_one)
-        t_st = emberlab.submit_background_task(ws, sc, mode="rolling", channels=["sensor.temp"])
-        br_one.push_batch(seq, [(float(seq), 1.0)])
-        time.sleep(0.25)
-        emberlab.stop_background_task(ws, t_st.task_id, reason="求值中停止")
-        time.sleep(1.0)
-        d_st = emberlab.get_background_task(ws, t_st.task_id)
-        assert d_st.state == "stopped"
-        assert d_st.result_count == 0
-        assert d_st.error is None
-        assert d_st.last_error is None
-        assert "task_failed" not in [e.kind for e in d_st.events]
+    # 4. 实时在途停止（返回停在门禁被丢弃 vs 阻塞强杀）：均零迟到结果、零伪造 error/task_failed
+    for seq, release_via_pause_gate in ((11, True), (12, False)):
+        _stop_inflight_live_task_and_assert(
+            ws,
+            bridges,
+            gated_script,
+            sync_dir,
+            seq=seq,
+            release_via_pause_gate=release_via_pause_gate,
+        )
 
 
 def test_live_start_end_rejected_and_protocol_stdout_isolation(

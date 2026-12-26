@@ -10,6 +10,7 @@ import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from emberlab._cli_online import register_online_subcommands, run_verify_online
 from emberlab._cli_takeover import (
@@ -66,6 +67,7 @@ from emberlab.replay import (
     ReplayToleranceConfig,
     replay_run,
 )
+from emberlab.report_models import ExportedReportBundle, ReportReplayVerificationResult
 from emberlab.run_store import (
     RunSummary,
     SolidifiedRunResult,
@@ -553,9 +555,116 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="目标 Lab Bridge 方法名（如 lab.status / lab.execute）",
     )
+    _add_report_subparser(subparsers)
     register_takeover_subcommands(subparsers)
     register_online_subcommands(subparsers)
     return parser
+
+
+def _add_report_common_replay_args(parser: argparse.ArgumentParser) -> None:
+    """为 report export/verify 子命令添加共享的容差与重放边界参数。"""
+    parser.add_argument(
+        "--abs-tol",
+        type=float,
+        default=DEFAULT_REPLAY_ABS_TOL,
+        help="数值绝对容差",
+    )
+    parser.add_argument(
+        "--rel-tol",
+        type=float,
+        default=DEFAULT_REPLAY_REL_TOL,
+        help="数值相对容差",
+    )
+    parser.add_argument(
+        "--tolerance",
+        default=None,
+        help="可选：预登记容差配置（JSON 或工程内文件）",
+    )
+    parser.add_argument(
+        "--require-input",
+        action="store_true",
+        help="要求父运行具备固化输入副本",
+    )
+    parser.add_argument(
+        "--require-integrity",
+        action="store_true",
+        help="要求父运行具备 integrity.json 完整性清单",
+    )
+    parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        default=True,
+        help="按需启动后端",
+    )
+    parser.add_argument(
+        "--no-auto-start",
+        action="store_false",
+        dest="auto_start",
+        help="禁止自动启动后端",
+    )
+    parser.add_argument("--timeout", type=float, default=None, help="重放执行超时秒数")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以 JSON 格式输出结果",
+    )
+
+
+def _add_report_subparser(subparsers: Any) -> None:
+    """注册 emberlab report 子命令（export 导出与 verify 离线重放复核）。"""
+    report_parser = subparsers.add_parser(
+        "report",
+        help="导出独立阻尼报告或一阶模型 PID 对照报告，并离线重放复核指标与候选排序",
+    )
+    rep_sub = report_parser.add_subparsers(dest="report_action", required=True)
+
+    exp_parser = rep_sub.add_parser(
+        "export",
+        help="从工程固化运行或已有报告 JSON 导出中文 Markdown、结构化 JSON 与静态图",
+    )
+    exp_parser.add_argument(
+        "workspace", nargs="?", default=".", help="工程工作区目录（默认当前目录）"
+    )
+    src_grp = exp_parser.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--run-id", default=None, help="从授权工程指定固化运行导出报告")
+    src_grp.add_argument("--from-json", default=None, help="从已导出的报告 JSON 文件重新渲染导出")
+    exp_parser.add_argument("--output-dir", default=None, help="报告产物输出目录")
+    exp_parser.add_argument("--replay-run-id", default=None, help="可选：关联既有 T21 重放子运行")
+    exp_parser.add_argument(
+        "--with-replay",
+        action="store_true",
+        help="导出前先复用 T21 离线重放接口执行重放并附加父子运行差异报告",
+    )
+    exp_parser.add_argument("--no-figures", action="store_true", help="跳过静态图表重新生成")
+    _add_report_common_replay_args(exp_parser)
+
+    ver_parser = rep_sub.add_parser(
+        "verify",
+        help="脱离硬件离线复算阻尼/一阶/PID 指标与候选排序，并可选复用 T21 复核父子重放差异",
+    )
+    ver_parser.add_argument(
+        "workspace",
+        nargs="?",
+        default=".",
+        help="工程工作区目录（使用 --run-id 时生效）",
+    )
+    ver_parser.add_argument("--report", default=None, help="要离线复核的报告 JSON 文件路径")
+    ver_parser.add_argument("--run-id", default=None, help="要复核的父运行标识 run_id")
+    ver_parser.add_argument("--replay-run-id", default=None, help="可选：关联既有 T21 重放子运行")
+    ver_parser.add_argument(
+        "--run-replay", action="store_true", help="执行 T21 离线重放并比对父子报告"
+    )
+    ver_parser.add_argument("--output", default="", help="可选：将复核结果 JSON 写入指定路径")
+    ver_parser.add_argument(
+        "--markdown", default="", help="可选：将复核结果中文 Markdown 写入指定路径"
+    )
+    ver_parser.add_argument(
+        "--require-complete-evidence",
+        action="store_true",
+        help="若存在必需补测项（incomplete_evidence）则返回非零退出码",
+    )
+    _add_report_common_replay_args(ver_parser)
 
 
 def _print_error(exc: Exception, *, as_json: bool) -> int:
@@ -1512,6 +1621,152 @@ def _run_replay(args: argparse.Namespace) -> int:
     return _replay_exit_code(result)
 
 
+def _format_report_export_text(bundle: ExportedReportBundle) -> str:
+    """将报告导出结果渲染为简洁中文终端摘要。"""
+    lines = [
+        f"已导出报告：{bundle.report_id}（类型：{bundle.report_kind}）",
+        f"输出目录：{bundle.output_dir}",
+        f"Markdown：{bundle.markdown_path}",
+        f"JSON：{bundle.json_path}",
+        f"静态图数量：{len(bundle.figures)}",
+    ]
+    for fig in bundle.figures:
+        lines.append(f"  - {fig.rel_path} ({fig.title})")
+    if bundle.replay_reference is not None:
+        rr = bundle.replay_reference
+        lines.append(
+            f"关联 T21 重放：parent={rr.parent_run_id} | child={rr.replay_run_id or '-'} | "
+            f"verdict={rr.verdict} | within_tolerance={rr.within_tolerance}"
+        )
+    return "\n".join(lines)
+
+
+def _format_report_verify_text(result: ReportReplayVerificationResult) -> str:
+    """将报告离线复核结果渲染为简洁中文终端摘要。"""
+    lines = [
+        f"报告离线复核：{result.report_id}（类型：{result.report_kind}）",
+        f"结论：{result.verdict} | 通过：{result.passed} | 硬件访问：{result.hardware_accessed}",
+        f"指标复算：{result.metrics_verified} | 排序复核：{result.ranking_verified} | "
+        f"静态图：{result.figures_verified} | T21 重放：{result.replay_verified}",
+        f"证据来源：{result.evidence_origin} | 真机实测：{result.hardware_measured}",
+    ]
+    if result.mismatches:
+        lines.append("偏差与失败项：")
+        for item in result.mismatches:
+            lines.append(f"  - {item}")
+    if result.retest_requirements:
+        lines.append(f"补测需求（{len(result.retest_requirements)} 项）：")
+        for req in result.retest_requirements:
+            lines.append(f"  - [{req.priority}] {req.code}：{req.reason}")
+    lines.append(f"说明：{result.summary}")
+    return "\n".join(lines)
+
+
+def _build_report_tolerance(args: argparse.Namespace, ws: Path) -> ReplayToleranceConfig:
+    """为 emberlab report 子命令解析预登记容差配置。"""
+    if args.tolerance is not None and str(args.tolerance).strip():
+        raw_tol = _parse_cli_config(args.tolerance, ws) or {}
+        return ReplayToleranceConfig.from_mapping(raw_tol)
+    return ReplayToleranceConfig(abs_tol=args.abs_tol, rel_tol=args.rel_tol)
+
+
+def _execute_report_export(args: argparse.Namespace) -> ExportedReportBundle:
+    """按 --from-json 或 --run-id 执行报告导出并返回产物清单。"""
+    from emberlab.reports import export_report, export_report_from_run
+
+    ws = Path(args.workspace)
+    if args.from_json is not None:
+        if args.with_replay or args.replay_run_id is not None:
+            raise ValueError("--from-json 模式不能与 --with-replay 或 --replay-run-id 同时使用。")
+        if not args.output_dir:
+            raise ValueError("--from-json 模式必须显式提供 --output-dir。")
+        src_path = Path(args.from_json).expanduser().resolve()
+        payload = json.loads(src_path.read_text(encoding="utf-8"))
+        return export_report(
+            payload,
+            Path(args.output_dir),
+            include_figures=not args.no_figures,
+        )
+    tol = _build_report_tolerance(args, ws)
+    return export_report_from_run(
+        ws,
+        str(args.run_id),
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        replay_run_id=args.replay_run_id,
+        run_replay=args.with_replay,
+        tolerance=tol,
+        require_input=args.require_input,
+        require_integrity_manifest=args.require_integrity,
+        include_figures=not args.no_figures,
+        auto_start=args.auto_start,
+        timeout_s=args.timeout,
+    )
+
+
+def _run_report_export(args: argparse.Namespace) -> int:
+    """执行 emberlab report export 子命令。"""
+    try:
+        bundle = _execute_report_export(args)
+    except (KernelBackendError, ValueError, OSError, json.JSONDecodeError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_report_export_text(bundle))
+    return 0
+
+
+def _run_report_verify(args: argparse.Namespace) -> int:
+    """执行 emberlab report verify 子命令（纯离线零硬件调用）。"""
+    from emberlab.report_render import render_report_verification_markdown
+    from emberlab.report_verify import verify_report_offline
+
+    try:
+        ws = Path(args.workspace)
+        tol = _build_report_tolerance(args, ws)
+        result = verify_report_offline(
+            Path(args.report) if args.report else None,
+            tolerance=tol,
+            workspace=ws if args.run_id else None,
+            parent_run_id=args.run_id,
+            replay_run_id=args.replay_run_id,
+            run_replay=args.run_replay,
+            require_input=args.require_input,
+            require_integrity_manifest=args.require_integrity,
+            auto_start=args.auto_start,
+            timeout_s=args.timeout,
+        )
+    except (KernelBackendError, ValueError, OSError, json.JSONDecodeError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    json_text = json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json_text + "\n", encoding="utf-8")
+    if args.markdown:
+        md_path = Path(args.markdown).expanduser().resolve()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_report_verification_markdown(result), encoding="utf-8")
+
+    if args.as_json:
+        print(json_text)
+    else:
+        print(_format_report_verify_text(result))
+
+    if args.require_complete_evidence:
+        return 0 if result.verdict == "verified" else 1
+    return 0 if result.passed else 1
+
+
+def _run_report(args: argparse.Namespace) -> int:
+    """分发 emberlab report 子命令。"""
+    if args.report_action == "export":
+        return _run_report_export(args)
+    return _run_report_verify(args)
+
+
 def _run_mcp_dispatch(args: argparse.Namespace) -> int:
     """执行 emberlab mcp-dispatch 子命令，面向现有 EmberProbe Bridge 转发单次计算请求。"""
     raw = sys.stdin.read()
@@ -1534,6 +1789,7 @@ COMMAND_DISPATCH = {
     "submit": _run_submit,
     "runs": _run_runs,
     "replay": _run_replay,
+    "report": _run_report,
     "inspect-vars": run_inspect_vars,
     "export": run_export,
     "verify-raw": _run_verify_raw,

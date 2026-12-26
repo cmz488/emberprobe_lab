@@ -2153,3 +2153,21 @@ def estimate_free_decay_damping(
         created_at=_utc_now_iso(),
         window_time_range=io_validation.window_time_range,
     )
+
+
+def evaluate_physical_damping(
+    *,
+    model: DampingModel,
+    uncertainty: DampingUncertainty,
+    output_unit: str,
+    time_unit: str,
+    constraints: PhysicalConstraints | None,
+) -> tuple[PhysicalDampingEstimate | None, tuple[str, ...], list[str]]:
+    """公开有量纲物理阻尼复算入口：仅在标定物理约束完备时推导阻尼系数与刚度。"""
+    return _evaluate_physical_damping(
+        model=model,
+        uncertainty=uncertainty,
+        output_unit=output_unit,
+        time_unit=time_unit,
+        constraints=constraints,
+    )
