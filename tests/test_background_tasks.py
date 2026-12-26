@@ -1601,9 +1601,9 @@ def _stop_inflight_live_task_and_assert(
     sync_dir: Path,
     *,
     seq: int,
-    release_during_stop: bool,
+    release_via_pause_gate: bool,
 ) -> None:
-    """运行单次实时在途停止用例，核验零迟到结果且无伪造失败。"""
+    """运行单次实时在途停止用例（门禁丢弃 vs 阻塞强杀），核验零迟到结果与零伪造失败。"""
     br_one = _ControllableLoopbackBridge(ws, session_id=f"sess-stop-{seq}")
     bridges.append(br_one)
     st_started = sync_dir / f"st_{seq}_started.flag"
@@ -1617,15 +1617,12 @@ def _stop_inflight_live_task_and_assert(
     )
     br_one.push_batch(seq, [(float(seq), 1.0)])
     _wait_until(st_started.is_file, timeout_s=15.0)
-    timer: threading.Timer | None = None
-    if release_during_stop:
-        timer = threading.Timer(0.15, lambda p=st_release: p.write_text("go", encoding="utf-8"))
-        timer.start()
-    try:
-        emberlab.stop_background_task(ws, t_st.task_id, reason="求值中停止")
-    finally:
-        if timer is not None:
-            timer.cancel()
+    if release_via_pause_gate:
+        # 先冻结提交门禁再放行求值，确保子进程已返回结果并停在提交前，再停止丢弃该在途结果。
+        emberlab.pause_background_task(ws, t_st.task_id, reason="停止前冻结门禁")
+        st_release.write_text("go", encoding="utf-8")
+        time.sleep(0.25)
+    emberlab.stop_background_task(ws, t_st.task_id, reason="求值中停止")
     time.sleep(0.4)
     d_st = emberlab.get_background_task(ws, t_st.task_id)
     assert d_st.state == "stopped"
@@ -1742,15 +1739,15 @@ def test_inflight_pause_and_stop_freeze_results_without_fake_failure(
     _wait_until(lambda: emberlab.get_background_task(ws, t_live_p.task_id).result_count == 1)
     emberlab.stop_background_task(ws, t_live_p.task_id)
 
-    # 4. 实时在途停止（停止窗口内释放返回 vs 阻塞强杀）：均零迟到结果、零伪造 error/task_failed
-    for seq, release_during_stop in ((11, True), (12, False)):
+    # 4. 实时在途停止（返回停在门禁被丢弃 vs 阻塞强杀）：均零迟到结果、零伪造 error/task_failed
+    for seq, release_via_pause_gate in ((11, True), (12, False)):
         _stop_inflight_live_task_and_assert(
             ws,
             bridges,
             gated_script,
             sync_dir,
             seq=seq,
-            release_during_stop=release_during_stop,
+            release_via_pause_gate=release_via_pause_gate,
         )
 
 
