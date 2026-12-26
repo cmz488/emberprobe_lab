@@ -27,12 +27,14 @@
     "target_ticket": "T19",
     "implemented_in_baseline": false,
     "toolset": "lab",
+    "idempotent_hint_semantics": "idempotent 严格对应上游 EmberProbe MCP annotations.idempotentHint（仅只读无副作用方法为 true）；lab_start 与 lab_stop 属状态变更操作，repeatable_state_call 为 true（重复调用安全返回 already_running / already_stopped），传输超时仍须先查 lab_status。",
     "tools": [
       {
         "mcp_tool": "lab_status",
         "bridge_method": "lab.status",
         "read_only": true,
         "idempotent": true,
+        "repeatable_state_call": true,
         "auto_starts_lab": false,
         "allowed_params": []
       },
@@ -41,6 +43,7 @@
         "bridge_method": "lab.start",
         "read_only": false,
         "idempotent": false,
+        "repeatable_state_call": true,
         "auto_starts_lab": true,
         "allowed_params": ["timeoutSeconds"]
       },
@@ -49,6 +52,7 @@
         "bridge_method": "lab.execute",
         "read_only": false,
         "idempotent": false,
+        "repeatable_state_call": false,
         "auto_starts_lab": true,
         "allowed_params": [
           "code",
@@ -67,6 +71,7 @@
         "bridge_method": "lab.results",
         "read_only": true,
         "idempotent": true,
+        "repeatable_state_call": true,
         "auto_starts_lab": false,
         "allowed_params": ["runId", "limit", "maxPreviewChars"]
       },
@@ -75,6 +80,7 @@
         "bridge_method": "lab.interrupt",
         "read_only": false,
         "idempotent": false,
+        "repeatable_state_call": false,
         "auto_starts_lab": false,
         "allowed_params": []
       },
@@ -83,6 +89,7 @@
         "bridge_method": "lab.restart",
         "read_only": false,
         "idempotent": false,
+        "repeatable_state_call": false,
         "auto_starts_lab": false,
         "allowed_params": ["timeoutSeconds"]
       },
@@ -91,6 +98,7 @@
         "bridge_method": "lab.stop",
         "read_only": false,
         "idempotent": false,
+        "repeatable_state_call": true,
         "auto_starts_lab": false,
         "allowed_params": ["timeoutSeconds"]
       }

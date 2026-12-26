@@ -323,6 +323,7 @@ def test_mcp_compute_contract_catalog_and_capability_detection() -> None:
         assert entry["bridge_method"] == spec.bridge_method
         assert entry["read_only"] is spec.read_only
         assert entry["idempotent"] is spec.idempotent
+        assert entry["repeatable_state_call"] is spec.repeatable_state_call
         assert tuple(entry["allowed_params"]) == spec.allowed_params
         assert MCP_TOOL_TO_BRIDGE_METHOD[spec.name] == spec.bridge_method
         assert BRIDGE_METHOD_TO_MCP_TOOL[spec.bridge_method] == spec.name
@@ -717,3 +718,113 @@ def test_mcp_security_boundaries_and_upstream_works_without_lab(
                 json={"method": upstream_method, "params": {}},
             )
             assert r_up.status_code == 200 and r_up.json()["ok"] is True
+
+
+def _assert_expected_subset(actual: Any, expected: Any, *, case_id: str, path: str = "") -> None:
+    """递归校验响应字典满足契约夹具声明的全部预期字段（含嵌套对象如 error.ename）。"""
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), f"{case_id} {path} 期望对象，实际 {actual!r}"
+        for key, exp_val in expected.items():
+            sub_path = f"{path}.{key}" if path else key
+            assert key in actual, f"{case_id} 缺少预期字段 {sub_path}"
+            _assert_expected_subset(actual[key], exp_val, case_id=case_id, path=sub_path)
+        return
+    assert actual == expected, f"{case_id} 字段 {path} 不匹配：期望 {expected!r}，实际 {actual!r}"
+
+
+def _prepare_contract_case_workspace(ws: Path) -> None:
+    """在授权测试工程内准备契约夹具所需的脚本与录制数据副本。"""
+    rec_dest = ws / "emberlab" / "recorded_temp.json"
+    shutil.copyfile(emberlab.sample_recording_path(), rec_dest)
+    script_dest = ws / "emberlab" / "scripts" / "analyze.py"
+    script_dest.write_text(
+        "ds = emberlab_ctx.load_recording()\n"
+        "scale = float(emberlab_ctx.config.get('scale', 1.0))\n"
+        "emberlab_ctx.record_result({'dataset_id': ds.dataset_id, 'scale': scale})\n"
+        "print(f'contract_script_ok={scale:.1f}')\n",
+        encoding="utf-8",
+    )
+
+
+def _select_case_bridge(
+    case: dict[str, Any],
+    *,
+    auth_bridge: _LoopbackEmberProbeBridge,
+    uninit_bridge: _LoopbackEmberProbeBridge,
+    no_lab_bridge: _LoopbackEmberProbeBridge,
+) -> _LoopbackEmberProbeBridge:
+    """按契约样例场景选择对应的本地回环 Bridge 实例。"""
+    if case.get("lab_installed") is False:
+        return no_lab_bridge
+    if case["id"] == "reject_uninitialized_project":
+        return uninit_bridge
+    return auth_bridge
+
+
+def _verify_single_contract_case(
+    http_client: httpx.Client,
+    case: dict[str, Any],
+    bridge: _LoopbackEmberProbeBridge,
+) -> None:
+    """经本地回环 Bridge 实际执行单条契约夹具并断言响应与上游回退契约。"""
+    case_id = str(case["id"])
+    assert MCP_TOOL_TO_BRIDGE_METHOD[case["mcp_tool"]] == case["bridge_method"]
+    headers = {"Authorization": f"Bearer {bridge.token}", "X-EmberProbe-Channel": "mcp"}
+    resp = http_client.post(
+        bridge.endpoint,
+        headers=headers,
+        json={"method": case["bridge_method"], "params": case["params"]},
+    )
+    body = resp.json()
+    assert body.get("ok") is case["expected_ok"], f"{case_id} ok 状态不符：{body}"
+    if case["expected_ok"]:
+        _assert_expected_subset(body["result"], case.get("expected_fields", {}), case_id=case_id)
+        return
+
+    assert body["error"]["code"] == case["expected_error_code"], f"{case_id} 错误码不符：{body}"
+    for upstream_method in case.get("upstream_methods_must_remain_ok", []):
+        r_up = http_client.post(
+            bridge.endpoint,
+            headers=headers,
+            json={"method": upstream_method, "params": {}},
+        )
+        assert r_up.status_code == 200 and r_up.json()["ok"] is True
+
+
+def test_mcp_compute_contract_cases_executed_end_to_end(
+    tmp_path: Path,
+    managed_resources: tuple[list[Path], list[_LoopbackEmberProbeBridge]],
+) -> None:
+    """逐例执行 compute_contract_cases.json 全部共享契约样例，防止夹具与实现静默漂移。"""
+    workspaces, bridges = managed_resources
+    ws_auth = _init_project(tmp_path, "proj_contract_auth", workspaces)
+    _prepare_contract_case_workspace(ws_auth)
+    ws_uninit = tmp_path / "proj_contract_uninit"
+    ws_uninit.mkdir()
+
+    auth_bridge = _LoopbackEmberProbeBridge(
+        workspace=ws_auth,
+        instance_id="48c61bce0000000000000000000019c1",
+    )
+    uninit_bridge = _LoopbackEmberProbeBridge(
+        workspace=ws_uninit,
+        instance_id="48c61bce0000000000000000000019c2",
+    )
+    no_lab_bridge = _LoopbackEmberProbeBridge(
+        workspace=ws_auth,
+        instance_id="48c61bce0000000000000000000019c3",
+        lab_installed=False,
+    )
+    bridges.extend([auth_bridge, uninit_bridge, no_lab_bridge])
+
+    cases = load_mcp_compute_contract_bundle()["cases"]["cases"]
+    assert len(cases) >= 9
+    with httpx.Client(trust_env=False, timeout=90.0) as http_client:
+        for case in cases:
+            target = _select_case_bridge(
+                case,
+                auth_bridge=auth_bridge,
+                uninit_bridge=uninit_bridge,
+                no_lab_bridge=no_lab_bridge,
+            )
+            _verify_single_contract_case(http_client, case, target)

@@ -90,7 +90,12 @@ BRIDGE_METHOD_TO_MCP_TOOL: Mapping[str, str] = MappingProxyType(
 
 @dataclass(frozen=True)
 class LabMcpToolSpec:
-    """单个复用现有 EmberProbe MCP 暴露的 Lab 工具契约说明。"""
+    """单个复用现有 EmberProbe MCP 暴露的 Lab 工具契约说明。
+
+    注：idempotent 严格对齐上游 MCP annotations.idempotentHint（仅只读无副作用方法为 True，
+    超时可安全重试）；repeatable_state_call 表示领域重复调用是否安全（如 lab_start/lab_stop
+    返回 already_running/already_stopped，但超时后仍须先查 lab_status）。
+    """
 
     name: str
     bridge_method: str
@@ -98,6 +103,7 @@ class LabMcpToolSpec:
     description: str
     read_only: bool
     idempotent: bool
+    repeatable_state_call: bool
     allowed_params: tuple[str, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -109,6 +115,7 @@ class LabMcpToolSpec:
             "description": self.description,
             "read_only": self.read_only,
             "idempotent": self.idempotent,
+            "repeatable_state_call": self.repeatable_state_call,
             "allowed_params": list(self.allowed_params),
         }
 
@@ -121,24 +128,33 @@ MCP_LAB_TOOL_CATALOG: tuple[LabMcpToolSpec, ...] = (
         description="查询选中授权工程的 Lab 后端与持久化 Kernel 状态（只读，不自动启动）。",
         read_only=True,
         idempotent=True,
+        repeatable_state_call=True,
         allowed_params=(),
     ),
     LabMcpToolSpec(
         name="lab_start",
         bridge_method="lab.start",
         title="Start EmberProbe Lab backend",
-        description="在选中授权工程手动或按需启动（或幂等复用）Lab 后端与持久化 Kernel。",
+        description=(
+            "在选中授权工程手动或按需启动（重复调用复用原实例并返回 already_running=true；"
+            "属状态变更操作，超时须先查 lab_status）。"
+        ),
         read_only=False,
         idempotent=False,
+        repeatable_state_call=True,
         allowed_params=("timeoutSeconds",),
     ),
     LabMcpToolSpec(
         name="lab_execute",
         bridge_method="lab.execute",
         title="Execute Lab snippet or script",
-        description="在选中授权工程提交临时代码片段或工程内正式脚本，默认按需启动并返回可追踪的执行标识、摘要、产物与错误。",
+        description=(
+            "在选中授权工程提交临时代码片段或工程内正式脚本，默认按需启动并返回可追踪的执行标识、"
+            "摘要、产物与错误。"
+        ),
         read_only=False,
         idempotent=False,
+        repeatable_state_call=False,
         allowed_params=(
             "code",
             "scriptPath",
@@ -155,9 +171,13 @@ MCP_LAB_TOOL_CATALOG: tuple[LabMcpToolSpec, ...] = (
         name="lab_results",
         bridge_method="lab.results",
         title="Read Lab run summaries and artifacts",
-        description="只读查询选中授权工程的固化运行摘要列表或单次运行的详细结果、错误、日志与图表产物引用（离线可读，不执行代码）。",
+        description=(
+            "只读查询选中授权工程的固化运行摘要列表或单次运行的详细结果、错误、日志与图表产物引用"
+            "（离线可读，不执行代码）。"
+        ),
         read_only=True,
         idempotent=True,
+        repeatable_state_call=True,
         allowed_params=("runId", "limit", "maxPreviewChars"),
     ),
     LabMcpToolSpec(
@@ -170,6 +190,7 @@ MCP_LAB_TOOL_CATALOG: tuple[LabMcpToolSpec, ...] = (
         ),
         read_only=False,
         idempotent=False,
+        repeatable_state_call=False,
         allowed_params=(),
     ),
     LabMcpToolSpec(
@@ -182,6 +203,7 @@ MCP_LAB_TOOL_CATALOG: tuple[LabMcpToolSpec, ...] = (
         ),
         read_only=False,
         idempotent=False,
+        repeatable_state_call=False,
         allowed_params=("timeoutSeconds",),
     ),
     LabMcpToolSpec(
@@ -189,11 +211,12 @@ MCP_LAB_TOOL_CATALOG: tuple[LabMcpToolSpec, ...] = (
         bridge_method="lab.stop",
         title="Stop Lab project backend",
         description=(
-            "仅停止选中授权工程的 Lab 后端与持久化 Kernel "
-            "并清理该工程运行态与凭据，不影响其他工程。"
+            "仅停止选中授权工程的 Lab 后端与持久化 Kernel 并清理运行态与凭据"
+            "（重复调用返回 already_stopped=true；超时须先查 lab_status），不影响其他工程。"
         ),
         read_only=False,
         idempotent=False,
+        repeatable_state_call=True,
         allowed_params=("timeoutSeconds",),
     ),
 )

@@ -1,5 +1,5 @@
 diff --git a/scripts/test-groups.js b/scripts/test-groups.js
-index de9f054..eaf167a 100644
+index 515283d..ab33db6 100644
 --- a/scripts/test-groups.js
 +++ b/scripts/test-groups.js
 @@ -82,6 +82,7 @@ const TEST_GROUPS = Object.freeze({
@@ -7,14 +7,14 @@ index de9f054..eaf167a 100644
          "jlink-driver-choice.test.js",
          "jlink-probe-ready.test.js",
 +        "lab-compute-service.test.js",
+         "lab-stream-service.test.js",
          "large-object-read-budget.test.js",
          "layered-sampling.test.js",
-         "layout-expansion-host.test.js",
 diff --git a/src/agent/client.js b/src/agent/client.js
-index baa6368..7359f51 100644
+index baa6368..6cf78f5 100644
 --- a/src/agent/client.js
 +++ b/src/agent/client.js
-@@ -842,6 +842,54 @@ const DIAGNOSTICS = {
+@@ -842,6 +842,60 @@ const DIAGNOSTICS = {
          "当前 XR-DAP 探针固件或 RTT 控制块配置不支持在 XR-DAP 上直接运行 RTT。",
          ["配置精确 RTT 控制块地址或固件符号，或切换回 OpenOCD 采样后再启动 RTT。"],
          false
@@ -66,10 +66,16 @@ index baa6368..7359f51 100644
 +        "Lab 计算转发进程超过预算未返回，实际执行状态未知。",
 +        ["先调用 {{method:lab.status}} 与 {{method:lab.results}} 核对实际状态，不要盲目重复提交。"],
 +        false
++    ],
++    LAB_REQUEST_ABORTED: [
++        "lab_runtime",
++        "上游 Bridge 连接在 Lab 转发完成前已中止。",
++        ["先调用 {{method:lab.status}} 确认当前工程后端状态后再决定后续操作。"],
++        false
      ]
  };
 
-@@ -867,7 +915,9 @@ const READ_ONLY_METHODS = new Set([
+@@ -867,7 +921,9 @@ const READ_ONLY_METHODS = new Set([
      "variables.list",
      "watch.list",
      "chart.panels.list",
@@ -80,7 +86,7 @@ index baa6368..7359f51 100644
  ]);
 
  // Observation methods do not change the target, workspace or extension state, but may touch hardware or install a USB
-@@ -941,7 +991,12 @@ const STATUS_QUERY_FOR = {
+@@ -941,7 +997,12 @@ const STATUS_QUERY_FOR = {
      "sampling.configure": "sampling.status",
      "debug.breakpoints.update": "debug.breakpoints.list",
      "peripherals.write": "peripherals.read",
@@ -94,7 +100,7 @@ index baa6368..7359f51 100644
  };
 
  function isReadOnlyMethod(method) {
-@@ -1122,6 +1177,8 @@ function send(located, channel, method, params, budget, signal) {
+@@ -1122,6 +1183,8 @@ function send(located, channel, method, params, budget, signal) {
  function requestBudget(method, timeoutMs) {
      let defaultMs = DRIVER_SETUP_METHODS.has(method) ? 360000 : 20000;
      if (method === "config.set") defaultMs = 120000;
@@ -104,39 +110,39 @@ index baa6368..7359f51 100644
      return Math.max(1000, Math.min(2147483647, Number(timeoutMs) || defaultMs));
  }
 diff --git a/src/composition.js b/src/composition.js
-index acd86ad..fd5fc91 100644
+index 6f4daec..7f3748d 100644
 --- a/src/composition.js
 +++ b/src/composition.js
 @@ -31,6 +31,7 @@ const { AgentFlashService } = require("./services/agentFlashService");
  const { FaultService } = require("./services/faultService");
  const { AgentService } = require("./services/agentService");
- const { AgentPermissions } = require("./services/agentPermissions");
+ const { LabStreamService } = require("./services/labStreamService");
 +const { LabComputeService } = require("./services/labComputeService");
+ const { AgentPermissions } = require("./services/agentPermissions");
  const { createAgentRoutes } = require("./services/agentRoutes");
  const { ElfService } = require("./services/elfService");
- const { OpenOcdStatusService } = require("./services/openocdStatusService");
-@@ -667,6 +668,7 @@ function createServices(host, context, { vscode }) {
+@@ -665,6 +666,7 @@ function createServices(host, context, { vscode }) {
+             nativeFlash
+         }),
+         labStreamService: new LabStreamService(host),
++        labComputeService: new LabComputeService(host),
+         backendRegistry,
          backendRouter,
          runtimeSampleHold: new RuntimeSampleHold(),
-         samplingCoordinator: new SamplingCoordinator(),
-+        labComputeService: new LabComputeService(host),
-         rtosViewService: new RtosViewService(debugBridge, {
-             isBackendUnsupported: () =>
-                 host._samplingConfiguration?.status().capabilities?.rtos?.state === "unsupported"
 diff --git a/src/mainViewProvider.js b/src/mainViewProvider.js
-index a0f7ef0..4b9e90f 100644
+index f3878ad..4955db4 100644
 --- a/src/mainViewProvider.js
 +++ b/src/mainViewProvider.js
-@@ -224,6 +224,7 @@ class MainViewProvider {
+@@ -223,6 +223,7 @@ class MainViewProvider {
+         this._bridgeRegistry = services.bridgeRegistry;
          this._agentService = services.agentService;
+         this._labStreamService = services.labStreamService;
++        this._labComputeService = services.labComputeService;
          this._mcpRegistration = services.mcpRegistration;
          this._legacySkillsCleanup = services.legacySkillsCleanup;
-+        this._labComputeService = services.labComputeService;
          this._latestSidebarSamples = this._liveWatchService.latestSidebarSamples;
-         this.samplingFrequencyConfigurationChanged();
-         this.registerCommandHandlers();
 diff --git a/src/mcp/tools.js b/src/mcp/tools.js
-index 3c612b9..3396966 100644
+index 3c612b9..851ab7e 100644
 --- a/src/mcp/tools.js
 +++ b/src/mcp/tools.js
 @@ -14,7 +14,7 @@ const AGENT_CONFIG_SCHEMAS = Object.fromEntries(
@@ -168,7 +174,7 @@ index 3c612b9..3396966 100644
 +        toolset: "lab",
 +        title: "Start EmberProbe Lab backend",
 +        description:
-+            "Start or idempotently reuse the Lab backend and persistent Kernel in the selected authorized workspace.",
++            "Start or reuse the Lab backend and persistent Kernel in the selected authorized workspace (repeated calls report already_running=true; state-changing on timeout, query lab_status before retrying).",
 +        methods: ["lab.start"],
 +        inputSchema: object({
 +            timeoutSeconds: {
@@ -277,7 +283,7 @@ index 3c612b9..3396966 100644
 +        toolset: "lab",
 +        title: "Stop Lab project backend",
 +        description:
-+            "Stop only the selected workspace's Lab backend and persistent Kernel and clean up its runtime state.",
++            "Stop only the selected workspace's Lab backend and persistent Kernel and clean up its runtime state (repeated calls report already_stopped=true; state-changing on timeout, query lab_status before retrying).",
 +        methods: ["lab.stop"],
 +        inputSchema: object({
 +            timeoutSeconds: {
@@ -295,8 +301,24 @@ index 3c612b9..3396966 100644
      }
  ];
 
+@@ -1251,8 +1391,13 @@ function withoutApproval(result) {
+ }
+
+ // Bridge routes deliberately not exposed as MCP tools (the drift test requires every route to be mapped or listed
+-// here).
+-const EXCLUDED_METHODS = Object.freeze([]);
++// here). T11 Lab 数据流拉取路由仅供 Python 后端经 Bridge 主动拉取，不直接暴露为外部 MCP 工具。
++const EXCLUDED_METHODS = Object.freeze([
++    "lab.subscribe",
++    "lab.pull",
++    "lab.history.query",
++    "lab.unsubscribe"
++]);
+
+ function annotations(tool) {
+     const observation = tool.methods.every((method) => OBSERVATION_METHODS.has(method)) && !tool.mutates;
 diff --git a/src/services/agentRoutes.js b/src/services/agentRoutes.js
-index 6a706b2..364ced3 100644
+index 603b0fd..fe39e21 100644
 --- a/src/services/agentRoutes.js
 +++ b/src/services/agentRoutes.js
 @@ -4,6 +4,7 @@ const { matchesUsbIds, normalizeInventoryQuery } = require("../hardware/probePro
@@ -307,7 +329,7 @@ index 6a706b2..364ced3 100644
  const { createDefaultBackendRegistry } = require("../backends");
 
  const FEATURES = {
-@@ -63,6 +64,8 @@ function createAgentRoutes(host, probes = listProbes) {
+@@ -64,6 +65,8 @@ function createAgentRoutes(host, probes = listProbes) {
              bridge: host._debugBridge,
              group: host._sidebarDataBreakpoints
          }));
@@ -316,7 +338,7 @@ index 6a706b2..364ced3 100644
      const routes = {
          "config.get": async (params) => {
              const snapshot = await host._configurationSnapshot();
-@@ -264,7 +267,15 @@ function createAgentRoutes(host, probes = listProbes) {
+@@ -270,7 +273,15 @@ function createAgentRoutes(host, probes = listProbes) {
              if (params?.type !== "data") return host._debugControlService.updateBreakpoints(params || {});
              if (!externalDebug()) host._samplingConfiguration?.assertAvailable("dataBreakpoints");
              return dataBreakpoints().update(params);
@@ -335,10 +357,10 @@ index 6a706b2..364ced3 100644
          const handle = routes[method];
 diff --git a/src/services/labComputeService.js b/src/services/labComputeService.js
 new file mode 100644
-index 0000000..0d72e3d
+index 0000000..4a3e45b
 --- /dev/null
 +++ b/src/services/labComputeService.js
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,268 @@
 +"use strict";
 +
 +/**
@@ -495,6 +517,9 @@ index 0000000..0d72e3d
 +        if (params !== null && (typeof params !== "object" || Array.isArray(params))) {
 +            throw makeLabError("INVALID_PARAMS", "请求参数必须为 JSON 对象。", { category: "input" });
 +        }
++        if (context?.aborted) {
++            throw makeLabError("LAB_REQUEST_ABORTED", "上游 Bridge 连接已中止。", { retryable: false });
++        }
 +        const workspace = this._resolveWorkspace();
 +        const { command, baseArgs } = this._resolveCommandSpec();
 +        const timeoutMs = computeTimeoutMs(method, params || {});
@@ -506,11 +531,15 @@ index 0000000..0d72e3d
 +        const env = { ...this._env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
 +        return new Promise((resolve, reject) => {
 +            let settled = false;
++            let timer = null;
++            let unsubscribeAbort = null;
 +            const finish = (err, value) => {
 +                if (settled) return;
 +                settled = true;
-+                clearTimeout(timer);
-+                unsubscribeAbort?.();
++                if (timer !== null) clearTimeout(timer);
++                const unsub = unsubscribeAbort;
++                unsubscribeAbort = null;
++                if (typeof unsub === "function") unsub();
 +                if (err) reject(err);
 +                else resolve(value);
 +            };
@@ -528,7 +557,7 @@ index 0000000..0d72e3d
 +                    /* 忽略已退出进程 */
 +                }
 +            };
-+            const timer = setTimeout(() => {
++            timer = setTimeout(() => {
 +                killChild();
 +                finish(
 +                    makeLabError("LAB_BRIDGE_TIMEOUT", `Lab 计算转发超出预算（${timeoutMs}ms）。`, {
@@ -538,10 +567,18 @@ index 0000000..0d72e3d
 +                    })
 +                );
 +            }, timeoutMs);
-+            const unsubscribeAbort = context?.onAbort?.(() => {
-+                killChild();
-+                finish(makeLabError("LAB_REQUEST_ABORTED", "上游 Bridge 连接已中止。", { retryable: false }));
-+            });
++            if (typeof context?.onAbort === "function") {
++                const reg = context.onAbort(() => {
++                    killChild();
++                    finish(makeLabError("LAB_REQUEST_ABORTED", "上游 Bridge 连接已中止。", { retryable: false }));
++                });
++                // 若 onAbort 同步触发回调，settled 已为 true，需立即释放订阅句柄。
++                if (settled) {
++                    if (typeof reg === "function") reg();
++                    return;
++                }
++                unsubscribeAbort = reg;
++            }
 +
 +            const stdoutChunks = [];
 +            const stderrChunks = [];
@@ -593,10 +630,10 @@ index 0000000..0d72e3d
 +    labNotInstalledError
 +};
 diff --git a/test/agent-routes.test.js b/test/agent-routes.test.js
-index 6dcee69..e54fed8 100644
+index 8585da7..a233a9f 100644
 --- a/test/agent-routes.test.js
 +++ b/test/agent-routes.test.js
-@@ -148,7 +148,14 @@ const { scenario } = require("./helpers/scenario");
+@@ -152,7 +152,14 @@ const { scenario } = require("./helpers/scenario");
              "rtt.start",
              "rtt.stop",
              "rtt.write",
@@ -614,17 +651,18 @@ index 6dcee69..e54fed8 100644
      // Data breakpoints go to the sidebar's watchpoint group in the built-in debugger, not to VS Code breakpoints;
 diff --git a/test/lab-compute-service.test.js b/test/lab-compute-service.test.js
 new file mode 100644
-index 0000000..a6bc1a0
+index 0000000..8df9fea
 --- /dev/null
 +++ b/test/lab-compute-service.test.js
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,254 @@
 +"use strict";
 +
 +/**
 + * v0.1 T19 上游零硬件单元测试：验证 LabComputeService 转发、未安装 Lab 降级、
-+ * 上游既有能力保持可用、工作区锁定及 MCP 工具元数据一致性。
++ * 上游既有能力保持可用、Bridge 上下文同步/异步中止边界及 T11+T19 路由/MCP 工具元数据一致性。
 + */
 +const assert = require("assert");
++const { EventEmitter } = require("events");
 +const fs = require("fs");
 +const os = require("os");
 +const path = require("path");
@@ -638,6 +676,19 @@ index 0000000..a6bc1a0
 +    diagnosticForError
 +} = require("../src/agent/client");
 +const tools = require("../src/mcp/tools");
++
++function createFakeChild() {
++    const child = new EventEmitter();
++    child.stdout = new EventEmitter();
++    child.stderr = new EventEmitter();
++    child.stdin = new EventEmitter();
++    child.stdin.end = () => {};
++    child.killed = false;
++    child.kill = () => {
++        child.killed = true;
++    };
++    return child;
++}
 +
 +async function run() {
 +    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ep-t19-unit-"));
@@ -670,7 +721,7 @@ index 0000000..a6bc1a0
 +        const vars = await routes["variables.list"]({});
 +        assert.strictEqual(vars.total, 1);
 +
-+        // 2. 验证 MCP 工具目录映射、路由双射、只读注解与状态查询超时诊断表一致。
++        // 2. 验证 T11+T19 合并后的 MCP 工具目录、路由双射、只读注解与状态查询超时诊断表一致。
 +        const allRoutes = Object.keys(createAgentRoutes({}, () => []));
 +        const mappedMethods = new Set();
 +        for (const tool of tools.TOOLS) {
@@ -686,6 +737,9 @@ index 0000000..a6bc1a0
 +                mappedMethods.has(method) || tools.EXCLUDED_METHODS.includes(method),
 +                `route ${method} is neither mapped nor excluded`
 +            );
++        }
++        for (const excluded of tools.EXCLUDED_METHODS) {
++            assert.ok(allRoutes.includes(excluded), `stale exclusion ${excluded}`);
 +        }
 +        assert.ok(tools.TOOLSETS.includes("lab"), "TOOLSETS must include lab");
 +        const labTools = tools.TOOLS.filter((item) => item.toolset === "lab");
@@ -733,7 +787,84 @@ index 0000000..a6bc1a0
 +        assert.strictEqual(diag.error.code, "LAB_NOT_INSTALLED");
 +        assert.strictEqual(diag.error.retryable, false);
 +
-+        // 3. 验证通过模拟子进程转发严格传递 Bridge 锁定工作区并透传结构化结果与错误。
++        // 3. 验证 Bridge 上下文已中止或同步/异步触发 onAbort 时稳定返回 LAB_REQUEST_ABORTED 且回收子进程。
++        let spawnCount = 0;
++        const preAbortedSvc = new LabComputeService(
++            { _commandContext: () => ({ cwd: tmpDir }) },
++            {
++                command: "emberlab",
++                spawn: () => {
++                    spawnCount += 1;
++                    return createFakeChild();
++                }
++            }
++        );
++        await assert.rejects(
++            () =>
++                preAbortedSvc.call("lab.status", {}, {
++                    aborted: true,
++                    onAbort(fn) {
++                        fn();
++                        return () => {};
++                    }
++                }),
++            (err) => err && err.code === "LAB_REQUEST_ABORTED"
++        );
++        assert.strictEqual(spawnCount, 0, "pre-aborted context must not spawn child process");
++
++        let syncChild = null;
++        let syncUnsubCalled = false;
++        const syncAbortSvc = new LabComputeService(
++            { _commandContext: () => ({ cwd: tmpDir }) },
++            {
++                command: "emberlab",
++                spawn: () => {
++                    syncChild = createFakeChild();
++                    return syncChild;
++                }
++            }
++        );
++        await assert.rejects(
++            () =>
++                syncAbortSvc.call("lab.status", {}, {
++                    aborted: false,
++                    onAbort(fn) {
++                        fn();
++                        return () => {
++                            syncUnsubCalled = true;
++                        };
++                    }
++                }),
++            (err) => err && err.code === "LAB_REQUEST_ABORTED"
++        );
++        assert.ok(syncChild && syncChild.killed, "sync abort must kill spawned child");
++        assert.strictEqual(syncUnsubCalled, true, "sync abort must still invoke returned unsubscribe");
++
++        let asyncChild = null;
++        let triggerAsyncAbort = null;
++        const asyncAbortSvc = new LabComputeService(
++            { _commandContext: () => ({ cwd: tmpDir }) },
++            {
++                command: "emberlab",
++                spawn: () => {
++                    asyncChild = createFakeChild();
++                    return asyncChild;
++                }
++            }
++        );
++        const pending = asyncAbortSvc.call("lab.status", {}, {
++            aborted: false,
++            onAbort(fn) {
++                triggerAsyncAbort = fn;
++                return () => {};
++            }
++        });
++        assert.strictEqual(typeof triggerAsyncAbort, "function");
++        triggerAsyncAbort();
++        await assert.rejects(() => pending, (err) => err && err.code === "LAB_REQUEST_ABORTED");
++        assert.ok(asyncChild && asyncChild.killed, "async abort must kill spawned child");
++
++        // 4. 验证通过模拟子进程转发严格传递 Bridge 锁定工作区并透传结构化结果与错误。
 +        const fakeBin = path.join(tmpDir, "fake_lab.js");
 +        fs.writeFileSync(
 +            fakeBin,

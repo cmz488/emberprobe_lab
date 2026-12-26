@@ -30,8 +30,14 @@ from emberlab.mcp_bridge import PROPOSED_COMPUTE_BRIDGE_METHODS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HARNESS_PATH = REPO_ROOT / "scripts" / "upstream_t19_harness.cjs"
+T11_PATCH_PATH = (
+    REPO_ROOT
+    / "upstream"
+    / "emberprobe-48c61bce"
+    / "0001-t11-lab-independent-stream-subscription.patch"
+)
 UPSTREAM_PATCH_DIR = REPO_ROOT / "upstream" / "emberprobe-48c61bce-t19"
-PATCH_PATH = UPSTREAM_PATCH_DIR / "0001-t19-mcp-lab-compute-forwarding.patch"
+PATCH_PATH = UPSTREAM_PATCH_DIR / "0002-t19-mcp-lab-compute-forwarding.patch"
 BASELINE_MANIFEST_PATH = UPSTREAM_PATCH_DIR / "baseline-manifest.json"
 
 
@@ -94,6 +100,11 @@ def resolve_upstream_paths(
     dev_dir = Path(dev_text).expanduser().resolve()
     if not (dev_dir / "package.json").is_file():
         raise ValueError(f"无效的上游开发副本目录（缺少 package.json）：{dev_dir}")
+    if not (dev_dir / "src" / "services" / "labStreamService.js").is_file():
+        raise ValueError(
+            "开发副本缺少 src/services/labStreamService.js，"
+            f"请先依次应用 T11 与 T19 补丁：{dev_dir}"
+        )
     if not (dev_dir / "src" / "services" / "labComputeService.js").is_file():
         raise ValueError(
             f"开发副本缺少 src/services/labComputeService.js，请先应用 T19 补丁：{dev_dir}"
@@ -123,33 +134,44 @@ def _run_upstream_node_tests(copy_dir: Path, upstream_tests: list[str]) -> None:
             raise RuntimeError(f"上游零硬件测试失败 {rel}：{proc.stderr or proc.stdout}")
 
 
+def _apply_patch_checked(copy_dir: Path, patch_path: Path, label: str) -> None:
+    """校验并应用单份上游补丁，冲突时立即抛出明确错误。"""
+    check_proc = subprocess.run(
+        ["git", "apply", "--check", str(patch_path)],
+        cwd=copy_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check_proc.returncode != 0:
+        raise RuntimeError(f"{label} git apply --check 失败：{check_proc.stderr}")
+    apply_proc = subprocess.run(
+        ["git", "apply", str(patch_path)],
+        cwd=copy_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if apply_proc.returncode != 0:
+        raise RuntimeError(f"{label} git apply 失败：{apply_proc.stderr}")
+
+
 def verify_patch_reproducibility(base_dir: Path) -> dict[str, Any]:
-    """在 /tmp 临时副本上验证 T19 最小补丁可零冲突应用并通过上游零硬件测试。"""
+    """在 /tmp 临时副本上验证 T11 与 T19 补丁可按顺序零冲突叠加并通过上游全部零硬件测试。"""
     identity = verify_baseline_identity(base_dir)
     tmp_root = Path(tempfile.mkdtemp(prefix="emberlab-t19-repro-"))
     try:
         copy_dir = tmp_root / "ep-copy"
-        shutil.copytree(base_dir, copy_dir, ignore=shutil.ignore_patterns(".git"))
-        check_proc = subprocess.run(
-            ["git", "apply", "--check", str(PATCH_PATH)],
-            cwd=copy_dir,
-            capture_output=True,
-            text=True,
-            check=False,
+        shutil.copytree(
+            base_dir,
+            copy_dir,
+            ignore=shutil.ignore_patterns(".git", "website", "media"),
         )
-        if check_proc.returncode != 0:
-            raise RuntimeError(f"T19 补丁 git apply --check 失败：{check_proc.stderr}")
-        apply_proc = subprocess.run(
-            ["git", "apply", str(PATCH_PATH)],
-            cwd=copy_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if apply_proc.returncode != 0:
-            raise RuntimeError(f"T19 补丁 git apply 失败：{apply_proc.stderr}")
+        _apply_patch_checked(copy_dir, T11_PATCH_PATH, "T11 补丁")
+        _apply_patch_checked(copy_dir, PATCH_PATH, "T19 补丁")
 
         upstream_tests = [
+            "test/lab-stream-service.test.js",
             "test/lab-compute-service.test.js",
             "test/agent-routes.test.js",
             "test/bridge-security.test.js",
@@ -158,6 +180,11 @@ def verify_patch_reproducibility(base_dir: Path) -> dict[str, Any]:
         _run_upstream_node_tests(copy_dir, upstream_tests)
         return {
             "git_apply_clean": True,
+            "stacked_with_t11": True,
+            "patch_series": [
+                str(T11_PATCH_PATH.relative_to(REPO_ROOT).as_posix()),
+                str(PATCH_PATH.relative_to(REPO_ROOT).as_posix()),
+            ],
             "baseline_identity": identity,
             "upstream_tests_passed": upstream_tests,
         }

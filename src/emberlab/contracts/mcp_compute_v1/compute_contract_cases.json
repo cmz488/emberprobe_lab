@@ -60,8 +60,11 @@
       },
       "expected_ok": true,
       "expected_fields": {
+        "mode": "snippet",
         "status": "failed",
-        "error_ename": "ZeroDivisionError"
+        "error": {
+          "ename": "ZeroDivisionError"
+        }
       }
     },
     {

@@ -15,7 +15,7 @@ from emberlab.bridge_contract import UPSTREAM_BASELINE_COMMIT
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_DIR = REPO_ROOT / "upstream" / "emberprobe-48c61bce-t19"
-PATCH_PATH = UPSTREAM_DIR / "0001-t19-mcp-lab-compute-forwarding.patch"
+PATCH_PATH = UPSTREAM_DIR / "0002-t19-mcp-lab-compute-forwarding.patch"
 MANIFEST_PATH = UPSTREAM_DIR / "baseline-manifest.json"
 LICENSE_PATH = UPSTREAM_DIR / "LICENSE"
 README_PATH = UPSTREAM_DIR / "README.md"
@@ -86,7 +86,7 @@ def test_t19_upstream_patch_is_minimal_whitespace_clean_and_preserves_license() 
 
     entries = {item.name for item in UPSTREAM_DIR.iterdir()}
     assert entries == {
-        "0001-t19-mcp-lab-compute-forwarding.patch",
+        "0002-t19-mcp-lab-compute-forwarding.patch",
         "LICENSE",
         "README.md",
         "baseline-manifest.json",
@@ -95,6 +95,8 @@ def test_t19_upstream_patch_is_minimal_whitespace_clean_and_preserves_license() 
     readme_text = README_PATH.read_text(encoding="utf-8")
     assert UPSTREAM_BASELINE_COMMIT in readme_text
     assert "v0.9.7 beta" in readme_text
+    assert "0001-t11-lab-independent-stream-subscription.patch" in readme_text
+    assert "0002-t19-mcp-lab-compute-forwarding.patch" in readme_text
     assert "--dev-dir" in readme_text and "--base-dir" in readme_text
 
 
@@ -112,6 +114,7 @@ def test_t19_verifier_rejects_missing_invalid_or_unverified_paths(tmp_path: Path
     fake_dev = tmp_path / "fake-dev"
     (fake_dev / "src" / "services").mkdir(parents=True)
     (fake_dev / "package.json").write_text('{"version":"0.9.7"}', encoding="utf-8")
+    (fake_dev / "src" / "services" / "labStreamService.js").write_text("", encoding="utf-8")
     (fake_dev / "src" / "services" / "labComputeService.js").write_text("", encoding="utf-8")
 
     with pytest.raises(ValueError, match="显式指定的上游基线目录不存在"):
@@ -151,7 +154,10 @@ def test_t19_evidence_records_build_version_diff_origin_and_unverified_scope() -
     repro = data["patch_reproducibility"]
     assert repro is not None
     assert repro["git_apply_clean"] is True
+    assert repro["stacked_with_t11"] is True
     assert repro["baseline_identity"]["verified"] is True
+    assert "test/lab-stream-service.test.js" in repro["upstream_tests_passed"]
+    assert "test/lab-compute-service.test.js" in repro["upstream_tests_passed"]
 
 
 def test_t19_real_dev_copy_loopback_integration() -> None:

@@ -10,7 +10,7 @@
     "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
     "package_version": "0.9.7",
     "build_version_label": "v0.9.7 beta",
-    "patch_file": "upstream/emberprobe-48c61bce-t19/0001-t19-mcp-lab-compute-forwarding.patch",
+    "patch_file": "upstream/emberprobe-48c61bce-t19/0002-t19-mcp-lab-compute-forwarding.patch",
     "compute_bridge_methods": [
       "lab.status",
       "lab.start",
@@ -31,9 +31,9 @@
     {
       "scenario": "on_demand_execution_artifacts_and_human_takeover",
       "passed": true,
-      "snippet_run_id": "run-20261226T034234Z-210ffd16",
-      "script_run_id": "run-20261226T034235Z-afdb53bc",
-      "error_run_id": "run-20261226T034236Z-5171cbcf",
+      "snippet_run_id": "run-20261226T040638Z-caf85e3c",
+      "script_run_id": "run-20261226T040639Z-d7cbcc6d",
+      "error_run_id": "run-20261226T040640Z-6878ad9f",
       "human_shared_kernel_verified": true
     },
     {
@@ -47,6 +47,11 @@
   ],
   "patch_reproducibility": {
     "git_apply_clean": true,
+    "stacked_with_t11": true,
+    "patch_series": [
+      "upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch",
+      "upstream/emberprobe-48c61bce-t19/0002-t19-mcp-lab-compute-forwarding.patch"
+    ],
     "baseline_identity": {
       "verified": true,
       "expected_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
@@ -54,6 +59,7 @@
       "verified_files_count": 13
     },
     "upstream_tests_passed": [
+      "test/lab-stream-service.test.js",
       "test/lab-compute-service.test.js",
       "test/agent-routes.test.js",
       "test/bridge-security.test.js",
