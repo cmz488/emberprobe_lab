@@ -81,9 +81,11 @@ class _TaskControlChannel:
         """应用单条控制指令，收到 STOP 返回 True 结束监听循环。"""
         if cmd == "PAUSE":
             self._resume_event.clear()
-        elif cmd == "RESUME":
+            return False
+        if cmd == "RESUME":
             self._resume_event.set()
-        elif cmd == "STOP":
+            return False
+        if cmd == "STOP":
             self._stop_event.set()
             self._resume_event.set()
             return True

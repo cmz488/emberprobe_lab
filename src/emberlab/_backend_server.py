@@ -1506,6 +1506,7 @@ class ProjectKernelBackend:
     def _build_exec_result_dict(
         self,
         *,
+        policy: ExecutionPolicy,
         exec_id: str,
         kernel_id: str,
         kernel_gen: int,
@@ -1515,11 +1516,14 @@ class ProjectKernelBackend:
         aborted: bool,
         setup_exc: Exception | None,
     ) -> dict[str, object]:
-        """将执行采集结果或启动期异常汇总为统一的终态落盘字典。"""
+        """将执行采集结果或启动期异常脱敏截断并汇总为统一的终态落盘字典。"""
         duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
+        secrets_tuple = (self.token,)
+        max_chars = policy.limits.max_output_chars
         if collector is None:
             ename = type(setup_exc).__name__ if setup_exc else "KernelExecutionError"
-            evalue = str(setup_exc) if setup_exc else "执行前上下文准备失败。"
+            raw_evalue = str(setup_exc) if setup_exc else "执行前上下文准备失败。"
+            evalue = redact_text(raw_evalue, extra_secrets=secrets_tuple)[:max_chars]
             return {
                 "execution_id": exec_id,
                 "status": "error",
@@ -1531,7 +1535,7 @@ class ProjectKernelBackend:
                 "kernel_id": kernel_id,
                 "kernel_generation": kernel_gen,
                 "duration_ms": duration_ms,
-                "truncated": False,
+                "truncated": len(raw_evalue) > max_chars,
                 "summary": f"运行准备或发送阶段失败：{ename}。",
             }
         status, summary = self._finalize_execution_status(
@@ -1540,18 +1544,25 @@ class ProjectKernelBackend:
             timed_out=timed_out,
             aborted_by_lifecycle=aborted,
         )
+        sanitized_result: str | None = None
+        cut_result = False
+        if collector.result_text is not None:
+            sanitized_result = redact_text(collector.result_text, extra_secrets=secrets_tuple)
+            cut_result = len(sanitized_result) > max_chars
+            sanitized_result = sanitized_result[:max_chars]
+        sanitized_err, cut_err = self._sanitize_error_obj(collector.error, max_chars)
         return {
             "execution_id": exec_id,
             "status": status,
             "execution_count": collector.execution_count,
-            "stdout": "".join(collector.stdout_chunks),
-            "stderr": "".join(collector.stderr_chunks),
-            "result_text": collector.result_text,
-            "error": collector.error,
+            "stdout": redact_text("".join(collector.stdout_chunks), extra_secrets=secrets_tuple),
+            "stderr": redact_text("".join(collector.stderr_chunks), extra_secrets=secrets_tuple),
+            "result_text": sanitized_result,
+            "error": sanitized_err,
             "kernel_id": kernel_id,
             "kernel_generation": kernel_gen,
             "duration_ms": duration_ms,
-            "truncated": collector.truncated,
+            "truncated": collector.truncated or cut_result or cut_err,
             "summary": summary,
         }
 
@@ -1572,6 +1583,7 @@ class ProjectKernelBackend:
 
     def _submit_run_locked(
         self,
+        policy: ExecutionPolicy,
         submission: ValidatedSubmission,
         exec_id: str,
         timeout_s: float,
@@ -1597,7 +1609,7 @@ class ProjectKernelBackend:
             msg_id = client.execute(prepared.code_text, store_history=True, allow_stdin=False)
             collector = _ExecutionCollector(
                 msg_id,
-                max_output_chars=self.policy.limits.max_output_chars,
+                max_output_chars=policy.limits.max_output_chars,
             )
             timed_out, aborted = self._poll_execution(
                 client,
@@ -1618,6 +1630,7 @@ class ProjectKernelBackend:
             self._finish_execution(exec_id, kernel_gen, ec)
 
         exec_dict = self._build_exec_result_dict(
+            policy=policy,
             exec_id=exec_id,
             kernel_id=kernel_id,
             kernel_gen=kernel_gen,
@@ -1628,14 +1641,30 @@ class ProjectKernelBackend:
             setup_exc=setup_exc,
         )
         solidified = finalize_solidified_run(prepared, exec_dict)
+        raw_err = exec_dict.get("error")
+        self._record_execution_audit(
+            exec_id=exec_id,
+            status=str(exec_dict["status"]),
+            summary=str(exec_dict["summary"]),
+            script_rel=submission.source_rel_path,
+            kernel_gen=kernel_gen,
+            artifact_path=solidified.run_dir,
+            error_obj=raw_err if isinstance(raw_err, dict) else None,
+        )
         return solidified.to_dict()
 
     def submit_run(self, body: dict[str, Any]) -> dict[str, object]:
-        """校验提交边界、按总期限排队并在持久化 Kernel 中固化执行脚本或临时代码。"""
+        """校验提交与工程资源边界、按总期限排队并在持久化 Kernel 中固化执行。"""
         mode = body.get("mode")
         if mode not in ("snippet", "script"):
             raise ValueError("mode 必须为 'snippet' 或 'script'。")
-        timeout_s = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_EXECUTE_TIMEOUT_S)
+        policy = self._refresh_policy()
+        raw_timeout = body.get("timeout_s")
+        timeout_s = (
+            min(DEFAULT_EXECUTE_TIMEOUT_S, policy.limits.max_execute_timeout_s)
+            if raw_timeout is None
+            else _parse_positive_timeout(raw_timeout, DEFAULT_EXECUTE_TIMEOUT_S)
+        )
 
         submission = validate_submission(
             self.workspace,
@@ -1646,6 +1675,12 @@ class ProjectKernelBackend:
             input_path=body.get("input_path"),
             config=body.get("config"),
             selection=body.get("selection"),
+        )
+        self._validate_execute_limits(
+            policy,
+            code=submission.code_text,
+            timeout_s=timeout_s,
+            is_script=(mode == "script"),
         )
 
         start_ts = time.monotonic()
@@ -1663,7 +1698,7 @@ class ProjectKernelBackend:
                     f"持久化 Kernel 排队耗尽请求期限（{timeout_s:.2f}s），"
                     "已取消本次提交且未创建运行快照。"
                 )
-            return self._submit_run_locked(submission, exec_id, remaining, start_ts)
+            return self._submit_run_locked(policy, submission, exec_id, remaining, start_ts)
         finally:
             self._execute_lock.release()
 

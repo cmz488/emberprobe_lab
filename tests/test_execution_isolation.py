@@ -1191,3 +1191,107 @@ def test_bridge_registry_credential_isolation_across_projects(tmp_path: Path) ->
     serialized = json.dumps(mismatch.to_dict(), ensure_ascii=False)
     assert tok_b not in serialized
     assert tok_a not in serialized
+
+
+def test_mcp_compute_enforces_t18_limits_guard_audit_and_task_isolation(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """验证合并 T19 后 MCP lab.execute 与 T15 固化路径受 T18 配额、守卫与双工程隔离约束。"""
+    ws_a = _init_project(tmp_path, "mcp_iso_alpha", managed_workspaces)
+    ws_b = _init_project(tmp_path, "mcp_iso_beta", managed_workspaces)
+    _append_limits(
+        ws_a,
+        [
+            "max_execute_timeout_s = 15.0",
+            "max_code_bytes = 2048",
+            "max_output_chars = 512",
+        ],
+    )
+
+    st_a = emberlab.dispatch_lab_bridge_call(ws_a, "lab.start", {})
+    st_b = emberlab.dispatch_lab_bridge_call(ws_b, "lab.start", {})
+    assert st_a.ok is True and st_b.ok is True
+    b_pid = int(st_b.result["pid"])
+
+    assert emberlab.dispatch_lab_bridge_call(
+        ws_b,
+        "lab.execute",
+        {"code": "b_mcp_secret = 'BETA_INTACT'"},
+    ).ok is True
+    tick_b = ws_b / "emberlab" / "runs" / "mcp_b_tick.txt"
+    task_b = emberlab.submit_project_task(
+        ws_b,
+        code=(
+            "from pathlib import Path\n"
+            f"p = Path({str(tick_b)!r})\n"
+            "tmp = p.with_suffix('.tmp')\n"
+            "i = 0\n"
+            "while True:\n"
+            "    i += 1\n"
+            "    tmp.write_text(str(i), encoding='utf-8')\n"
+            "    tmp.replace(p)\n"
+            "    emberlab_sleep(0.05)\n"
+        ),
+    )
+    _wait_until(lambda: tick_b.is_file(), timeout_s=8.0)
+
+    # 省略 timeoutSeconds 时自动收敛至工程上限，显式超限与超长代码被 RESOURCE_LIMIT_EXCEEDED 拒绝。
+    ok_default = emberlab.dispatch_lab_bridge_call(ws_a, "lab.execute", {"code": "1 + 2"})
+    assert ok_default.ok is True and ok_default.result["result_text"] == "3"
+
+    err_timeout = emberlab.dispatch_lab_bridge_call(
+        ws_a,
+        "lab.execute",
+        {"code": "1 + 1", "timeoutSeconds": 60.0},
+    )
+    assert err_timeout.ok is False and err_timeout.error is not None
+    assert err_timeout.error.code == "RESOURCE_LIMIT_EXCEEDED"
+
+    err_size = emberlab.dispatch_lab_bridge_call(
+        ws_a,
+        "lab.execute",
+        {"code": "x = '" + ("a" * 3000) + "'"},
+    )
+    assert err_size.ok is False and err_size.error is not None
+    assert err_size.error.code == "RESOURCE_LIMIT_EXCEEDED"
+
+    # MCP 返回的 result_text 遵循 max_output_chars 截断并标记 output_truncated。
+    big_res = emberlab.dispatch_lab_bridge_call(ws_a, "lab.execute", {"code": "'M' * 4000"})
+    assert big_res.ok is True
+    assert len(str(big_res.result["result_text"])) <= 512
+    assert big_res.result["output_truncated"] is True
+
+    # MCP 内越界读他工程 backend.json 与跨工程 os.kill 均被守卫拒绝并写入脱敏审计。
+    b_state = backend_state_path(ws_b)
+    read_b = emberlab.dispatch_lab_bridge_call(
+        ws_a,
+        "lab.execute",
+        {"code": f"open({str(b_state)!r}, encoding='utf-8').read()"},
+    )
+    assert read_b.ok is True and read_b.result["status"] == "failed"
+    assert read_b.result["error"]["ename"] == "PermissionError"
+
+    kill_b = emberlab.dispatch_lab_bridge_call(
+        ws_a,
+        "lab.execute",
+        {"code": f"import os, signal\nos.kill({b_pid}, signal.SIGTERM)"},
+    )
+    assert kill_b.ok is True and kill_b.result["status"] == "failed"
+    assert kill_b.result["error"]["ename"] == "PermissionError"
+
+    audit_a = emberlab.get_audit_log(ws_a, limit=50)
+    assert any(ev.code == "RUNTIME_GUARD_REJECTED" for ev in audit_a)
+    assert any(ev.code == "RESOURCE_LIMIT_EXCEEDED" for ev in audit_a)
+
+    # 重启并停止工程 A 后，工程 B 后端、交互变量与后台任务均保持完好。
+    assert emberlab.dispatch_lab_bridge_call(ws_a, "lab.restart", {}).ok is True
+    assert emberlab.dispatch_lab_bridge_call(ws_a, "lab.stop", {}).ok is True
+
+    b_status = emberlab.dispatch_lab_bridge_call(ws_b, "lab.status", {})
+    assert b_status.ok is True and b_status.result["running"] is True
+    assert int(b_status.result["pid"]) == b_pid
+    b_check = emberlab.dispatch_lab_bridge_call(ws_b, "lab.execute", {"code": "b_mcp_secret"})
+    assert b_check.ok is True and b_check.result["result_text"] == "'BETA_INTACT'"
+    assert emberlab.get_project_task(ws_b, task_b.task_id).status == "running"
+    emberlab.control_project_task(ws_b, task_b.task_id, "stop")

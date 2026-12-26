@@ -6,9 +6,9 @@
 
 ## 1. 本地验证环境与基线
 
-- 合并基线：`origin/main`（`082776c`，含 T13 / T14 / T15 / T17）
+- 合并基线：`origin/main`（`42ba5f2`，含 T13 / T14 / T15 / T17 / T19）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
-- 自动化测试入口：[tests/test_execution_isolation.py](../../tests/test_execution_isolation.py)（6 项单元与真实跨进程集成测试）与全量回归测试（含 `test_persistent_kernel_cli.py`、`test_stream_resilience.py` 等）
+- 自动化测试入口：[tests/test_execution_isolation.py](../../tests/test_execution_isolation.py)（7 项单元与真实跨进程集成测试，含合并 T19 后 MCP `lab.execute` 与 T15 固化路径受 T18 配额/守卫/审计/任务隔离回归）与全量回归测试（`342 passed, 4 skipped`，含 T19 上游无设备开发副本回环、T15 脚本固化、T14 持久 Kernel 与 T17 流式韧性）
 - 独立验证脚本：[scripts/verify_isolation_t18.py](../../scripts/verify_isolation_t18.py)（对全部关键隔离/拒绝/故障项逐项断言，任意退化均返回非零退出码）
 - 脱敏结构化证据：[docs/evidence/t18-isolation-verification.json](./t18-isolation-verification.json)
 
@@ -38,12 +38,10 @@
 
 ## 5. 跨平台 CI 验证记录
 
-以下 GitHub Actions 跨平台全量验证对应代码提交 `460b8b1cc9ea0daa3c0ad5651776e6e6c3aaea66`（PR `#42`，四项检查全绿；后续提交仅同步本节 CI 链接与脱敏证据文档）：
-
-| 触发事件 | 运行链接 | `ubuntu-latest` | `windows-latest` | 覆盖结果 |
-| --- | --- | --- | --- | --- |
-| `push` | [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497) | [SUCCESS (Job 160445846398)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846398) | [SUCCESS (Job 160445846013)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846013) | 双平台 `ruff`、`pytest`（`332 passed, 4 skipped`，含 T13/T14/T15/T17/T18 全量）与 `smoke_install_and_doctor.py` 全绿 |
-| `pull_request` | [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661) | [SUCCESS (Job 160445856481)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856481) | [SUCCESS (Job 160445856192)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856192) | 双平台 `ruff`、`pytest`（`332 passed, 4 skipped`，含 T13/T14/T15/T17/T18 全量）与 `smoke_install_and_doctor.py` 全绿 |
+- 合并 T19 前代码提交 `460b8b1cc9ea0daa3c0ad5651776e6e6c3aaea66`（PR `#42`）四项检查全绿：
+  - `push` [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497)：`ubuntu-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846398) / `windows-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846013)（双平台 `332 passed, 4 skipped`）
+  - `pull_request` [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661)：`ubuntu-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856481) / `windows-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856192)（双平台 `332 passed, 4 skipped`）
+- 合并 `origin/main`（`42ba5f2`，T19）后本次提交的四项双平台 CI 结果待推送跑完后回填。
 
 ## 6. 复现命令
 

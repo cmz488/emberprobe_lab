@@ -1472,7 +1472,7 @@ class PersistentKernelClient:
         input_path: Path | str | None = None,
         config: Mapping[str, object] | None = None,
         selection: Mapping[str, object] | None = None,
-        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+        timeout_s: float | None = None,
     ) -> Any:
         """通过当前连接在持久化 Kernel 中执行临时代码片段并固化运行记录。"""
         self._ensure_open()
@@ -1497,7 +1497,7 @@ class PersistentKernelClient:
         input_path: Path | str | None = None,
         config: Mapping[str, object] | None = None,
         selection: Mapping[str, object] | None = None,
-        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+        timeout_s: float | None = None,
     ) -> Any:
         """通过当前连接在持久化 Kernel 中执行正式脚本并固化独立快照与运行记录。"""
         self._ensure_open()

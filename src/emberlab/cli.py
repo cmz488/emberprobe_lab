@@ -14,7 +14,6 @@ from pathlib import Path
 from emberlab.doctor import CheckResult, DiagnosticReport, diagnose
 from emberlab.isolation import AuditEvent
 from emberlab.kernel_backend import (
-    DEFAULT_EXECUTE_TIMEOUT_S,
     DEFAULT_START_TIMEOUT_S,
     DEFAULT_STOP_TIMEOUT_S,
     BackendStatus,
@@ -39,6 +38,7 @@ from emberlab.kernel_backend import (
     stop_backend,
     submit_project_task,
 )
+from emberlab.mcp_bridge import run_mcp_dispatch_stdio
 from emberlab.project import InitResult, init_project
 from emberlab.raw_verification import (
     RawAcceptanceReport,
@@ -290,8 +290,8 @@ def _build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_EXECUTE_TIMEOUT_S,
-        help="单次脚本或代码执行超时秒数",
+        default=None,
+        help="单次脚本或代码执行超时秒数（省略时遵循工程上限默认）",
     )
 
     runs_parser = subparsers.add_parser(
@@ -333,6 +333,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-hardware",
         action="store_true",
         help="启用真机验收门禁：若缺少真实 MCU/普通传感器成对验证则返回非零退出码",
+    )
+
+    mcp_dispatch_parser = subparsers.add_parser(
+        "mcp-dispatch",
+        help="供现有 EmberProbe Agent Bridge 调用的 Lab 计算转发子命令（从 stdin 读取 JSON 参数）",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--workspace",
+        required=True,
+        help="由 EmberProbe Bridge 锁定的选中授权工程路径",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--method",
+        required=True,
+        help="目标 Lab Bridge 方法名（如 lab.status / lab.execute）",
     )
     return parser
 
@@ -747,14 +762,14 @@ def _run_repl_session(client: PersistentKernelClient, timeout_s: float | None) -
 def _execute_connect_session(args: argparse.Namespace) -> int:
     """在建立持久化 Kernel 连接后分派交互会话、受控脚本或单次代码执行。"""
     with connect_kernel(Path(args.workspace), auto_start=args.auto_start) as client:
+        if args.script is None and args.code is None:
+            return _run_repl_session(client, args.timeout)
         if args.script is not None:
             result = client.execute_script(
                 args.script,
                 timeout_s=args.timeout,
                 artifact_path=args.artifact,
             )
-        elif args.code is None:
-            return _run_repl_session(client, args.timeout)
         else:
             snippet = sys.stdin.read() if args.code == "-" else args.code
             result = client.execute(
@@ -1062,6 +1077,14 @@ def _run_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_mcp_dispatch(args: argparse.Namespace) -> int:
+    """执行 emberlab mcp-dispatch 子命令，面向现有 EmberProbe Bridge 转发单次计算请求。"""
+    raw = sys.stdin.read()
+    sys.stdout.write(run_mcp_dispatch_stdio(args.workspace, args.method, raw) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 COMMAND_DISPATCH = {
     "init": _run_init,
     "doctor": _run_doctor,
@@ -1076,6 +1099,7 @@ COMMAND_DISPATCH = {
     "submit": _run_submit,
     "runs": _run_runs,
     "verify-raw": _run_verify_raw,
+    "mcp-dispatch": _run_mcp_dispatch,
 }
 
 
