@@ -31,6 +31,14 @@ from emberlab.io_validation import (
     LoopMode,
     validate_window_io,
 )
+from emberlab.live_stream import (
+    DEFAULT_PULL_MAX_BATCHES,
+    DEFAULT_PULL_MAX_SAMPLES,
+    DEFAULT_PULL_TIMEOUT_MS,
+    BridgeLiveSource,
+    LiveDataStream,
+    LivePullStepResult,
+)
 from emberlab.model_validation import (
     IdentifiableResult,
     InitialOutputMode,
@@ -56,6 +64,8 @@ from emberlab.pid_tuning import (
     tune_pid_candidates,
 )
 from emberlab.window import (
+    CacheBudget,
+    CacheUsage,
     ChannelSeries,
     DataStream,
     Window,
@@ -105,9 +115,15 @@ class Experiment:
         object.__setattr__(self, "channels", _normalize_optional_channels(self.channels))
         object.__setattr__(self, "config", freeze_value(dict(self.config)))
 
-    def create_run(self, source: Source, *, run_id: str | None = None) -> Run:
+    def create_run(
+        self,
+        source: Source,
+        *,
+        run_id: str | None = None,
+        cache_budget: CacheBudget | None = None,
+    ) -> Run:
         """基于当前实验定义与数据源创建一次可追溯运行。"""
-        return Run(source=source, experiment=self, run_id=run_id)
+        return Run(source=source, experiment=self, run_id=run_id, cache_budget=cache_budget)
 
 
 @dataclass(frozen=True)
@@ -427,6 +443,7 @@ class Run:
         source: Source,
         experiment: Experiment,
         run_id: str | None = None,
+        cache_budget: CacheBudget | None = None,
     ) -> None:
         if experiment.channels is not None:
             unknown = [cid for cid in experiment.channels if cid not in source.channels]
@@ -437,7 +454,11 @@ class Run:
 
         self._run_id = run_id.strip() if run_id is not None else f"run-{uuid.uuid4().hex[:12]}"
         self._experiment = experiment
-        self._stream = DataStream(source)
+        self._stream: DataStream = (
+            LiveDataStream(source, cache_budget=cache_budget)
+            if isinstance(source, BridgeLiveSource)
+            else DataStream(source, cache_budget=cache_budget)
+        )
         self._windows: list[Window] = []
         self._windows_by_id: dict[str, Window] = {}
         self._results: list[AnalysisResult] = []
@@ -528,6 +549,50 @@ class Run:
     def append_batch(self, batch: Batch) -> None:
         """向当前运行的数据流追加新批次，不影响已冻结快照。"""
         self._stream.append_batch(batch)
+
+    def cache_usage(self) -> CacheUsage:
+        """返回当前运行数据流的缓存预算与淘汰统计快照。"""
+        return self._stream.cache_usage()
+
+    def pull_once(
+        self,
+        *,
+        max_batches: int = DEFAULT_PULL_MAX_BATCHES,
+        max_samples: int = DEFAULT_PULL_MAX_SAMPLES,
+        timeout_ms: int = DEFAULT_PULL_TIMEOUT_MS,
+        cursor: str | None = None,
+        request_timeout_s: float | None = None,
+    ) -> LivePullStepResult:
+        """从绑定的实时契约源拉取一轮增量批次（仅适用于实时数据源）。"""
+        if not isinstance(self._stream, LiveDataStream):
+            raise ValueError("当前运行绑定的不是实时契约数据源，无法执行 pull_once")
+        return self._stream.pull_once(
+            max_batches=max_batches,
+            max_samples=max_samples,
+            timeout_ms=timeout_ms,
+            cursor=cursor,
+            request_timeout_s=request_timeout_s,
+        )
+
+    def pull_available(
+        self,
+        *,
+        max_pulls: int = 8,
+        max_batches: int = DEFAULT_PULL_MAX_BATCHES,
+        max_samples: int = DEFAULT_PULL_MAX_SAMPLES,
+        timeout_ms: int = 0,
+        request_timeout_s: float | None = None,
+    ) -> tuple[LivePullStepResult, ...]:
+        """连续拉取当前可用增量批次（仅适用于实时数据源）。"""
+        if not isinstance(self._stream, LiveDataStream):
+            raise ValueError("当前运行绑定的不是实时契约数据源，无法执行 pull_available")
+        return self._stream.pull_available(
+            max_pulls=max_pulls,
+            max_batches=max_batches,
+            max_samples=max_samples,
+            timeout_ms=timeout_ms,
+            request_timeout_s=request_timeout_s,
+        )
 
     def freeze_window(
         self,
@@ -628,6 +693,8 @@ class Run:
         )
         valid_fraction = (valid_count / sample_count) if sample_count > 0 else None
         extra_flags = [flag for stat in stats_map.values() for flag in stat.quality_flags]
+        if "stale" in window.quality_flags:
+            extra_flags.append("stale")
         quality_flags = merge_quality_flags(base_flags, extra_flags)
 
         effective_selection = {
@@ -863,12 +930,13 @@ def create_run(
     description: str = "",
     config: Mapping[str, object] | None = None,
     run_id: str | None = None,
+    cache_budget: CacheBudget | None = None,
 ) -> Run:
     """公开实验运行入口：绑定数据源并创建可冻结窗口与计算的 Run。"""
     if experiment is not None:
         if channels is not None:
             raise ValueError("已传入 experiment 时，请通过 Experiment.channels 指定默认通道")
-        return experiment.create_run(source, run_id=run_id)
+        return experiment.create_run(source, run_id=run_id, cache_budget=cache_budget)
 
     resolved_experiment = Experiment(
         name=name,
@@ -876,4 +944,4 @@ def create_run(
         description=description,
         config=config or {},
     )
-    return resolved_experiment.create_run(source, run_id=run_id)
+    return resolved_experiment.create_run(source, run_id=run_id, cache_budget=cache_budget)
