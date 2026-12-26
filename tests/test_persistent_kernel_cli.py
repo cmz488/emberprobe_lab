@@ -198,7 +198,9 @@ def test_cli_cross_terminal_variable_persistence_and_repl_disconnect(
     repl_input = (
         "import math\n"
         "gain_kp = 2.5\n"
-        "def scale_value(x): return gain_kp * x\n"
+        "def scale_value(x):\n"
+        "    return gain_kp * x\n"
+        "\n"
         ":status\n"
         ":quit\n"
     )
@@ -660,3 +662,112 @@ def test_auto_start_sdk_disconnect_and_symlink_rejection(
         sym_status = _run_cli("status", str(ws_sym), "--json", cwd=ws_sym)
         assert sym_status.returncode == 1
         assert json.loads(sym_status.stderr)["error"]["code"] == "STATE_SYMLINK_REJECTED"
+
+
+def test_cli_queued_execute_timeout_cancels_without_late_side_effects(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """排队超时被拒收的 execute 不得在锁释放后延迟执行，且单次执行自身超时保持生效。"""
+    ws = _init_isolated_project(tmp_path, "rig_queue_timeout", managed_workspaces)
+    assert _run_cli("start", str(ws), "--json", cwd=ws).returncode == 0
+
+    busy_flag = ws / "busy_a.flag"
+    late_marker = ws / "must_not_exist.flag"
+    code_a = (
+        "import pathlib, time\n"
+        f"pathlib.Path({str(busy_flag)!r}).write_text('a', encoding='utf-8')\n"
+        "time.sleep(15)\n"
+    )
+    proc_a = _spawn_cli("connect", str(ws), "-c", code_a, "--json", cwd=ws)
+    try:
+        _wait_until(busy_flag.is_file, timeout_s=10.0)
+
+        code_b = (
+            "import pathlib\n"
+            f"pathlib.Path({str(late_marker)!r}).write_text('executed', encoding='utf-8')\n"
+        )
+        t0 = time.monotonic()
+        proc_b = _run_cli(
+            "connect",
+            str(ws),
+            "-c",
+            code_b,
+            "--timeout",
+            "0.2",
+            "--json",
+            cwd=ws,
+            timeout=10.0,
+        )
+        elapsed_b = time.monotonic() - t0
+        assert proc_b.returncode == 1
+        assert elapsed_b < 5.0
+        err_b = json.loads(proc_b.stderr)
+        assert err_b["ok"] is False
+        assert err_b["error"]["code"] == "KERNEL_BUSY"
+        assert not late_marker.exists()
+
+        int_res = _run_cli("interrupt", str(ws), "--json", cwd=ws)
+        assert int_res.returncode == 0, int_res.stderr
+        stdout_a, stderr_a = proc_a.communicate(timeout=10.0)
+        assert proc_a.returncode == 130, stderr_a
+        assert json.loads(stdout_a)["status"] == "interrupted"
+    finally:
+        if proc_a.poll() is None:
+            proc_a.kill()
+            proc_a.wait(timeout=5.0)
+
+    time.sleep(0.4)
+    assert not late_marker.exists()
+
+    after_queue = json.loads(_run_cli("status", str(ws), "--json", cwd=ws).stdout)
+    assert after_queue["kernel_state"] == "idle"
+    assert after_queue["execution_count"] == 1
+
+    self_timeout = _run_cli(
+        "connect",
+        str(ws),
+        "-c",
+        "import time; time.sleep(15)",
+        "--timeout",
+        "0.8",
+        "--json",
+        cwd=ws,
+        timeout=15.0,
+    )
+    assert self_timeout.returncode == 1
+    st_json = json.loads(self_timeout.stdout)
+    assert st_json["status"] == "timeout"
+
+    still_ok = _run_cli("connect", str(ws), "-c", "print('ok_after_timeout')", "--json", cwd=ws)
+    assert still_ok.returncode == 0, still_ok.stderr
+    assert json.loads(still_ok.stdout)["stdout"].strip() == "ok_after_timeout"
+
+
+def test_kernel_launcher_interrupt_bridge_wakes_main_thread_sleep() -> None:
+    """Windows 中断协同桥应在收到中断触发后立即唤醒主线程 sleep 并抛出 KeyboardInterrupt。"""
+    import threading
+
+    import ipykernel.parentpoller as parentpoller
+
+    from emberlab import _kernel_launcher
+
+    orig_sleep = time.sleep
+    orig_int = parentpoller.interrupt_main
+    try:
+        _kernel_launcher.install_windows_interrupt_bridge()
+
+        def _trigger() -> None:
+            orig_sleep(0.15)
+            parentpoller.interrupt_main()
+
+        thread = threading.Thread(target=_trigger, daemon=True)
+        thread.start()
+        t0 = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            time.sleep(10.0)
+        assert time.monotonic() - t0 < 2.0
+        thread.join(timeout=2.0)
+    finally:
+        time.sleep = orig_sleep
+        parentpoller.interrupt_main = orig_int

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codeop
 import importlib.metadata
 import json
 import sys
@@ -428,50 +429,98 @@ def _handle_repl_command(client: PersistentKernelClient, stripped: str, timeout_
     return True
 
 
-def _read_repl_line(is_tty: bool) -> str | None:
+def _read_repl_line(is_tty: bool, *, continuation: bool = False) -> str | None:
     """读取交互会话的一行输入，EOF 时返回 None。"""
     if is_tty:
+        prompt = "......> " if continuation else "emberlab> "
         try:
-            return input("emberlab> ")
+            return input(prompt)
         except EOFError:
             return None
     line = sys.stdin.readline()
     return None if line == "" else line.rstrip("\r\n")
 
 
+def _is_source_complete(source: str) -> bool:
+    """判断缓冲代码是否已构成完整语句或显式语法错误（不完整返回 False）。"""
+    try:
+        return codeop.compile_command(source, symbol="exec") is not None
+    except (SyntaxError, OverflowError, ValueError):
+        return True
+
+
+def _flush_repl_buffer(
+    client: PersistentKernelClient,
+    buffer: list[str],
+    timeout_s: float,
+) -> None:
+    """提交当前交互缓冲区中的多行代码并清空缓冲。"""
+    if not buffer:
+        return
+    code = "\n".join(buffer)
+    buffer.clear()
+    try:
+        result = client.execute(code, timeout_s=timeout_s)
+    except KernelBackendError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return
+    _emit_execution_text(result)
+
+
+def _process_repl_line(
+    client: PersistentKernelClient,
+    buffer: list[str],
+    raw: str,
+    timeout_s: float,
+) -> bool:
+    """处理单行交互输入（控制指令、单行语句或多行复合语句缓冲）。"""
+    stripped = raw.strip()
+    if not buffer and not stripped:
+        return True
+    if not buffer and stripped.startswith(":"):
+        try:
+            return _handle_repl_command(client, stripped, timeout_s)
+        except KernelBackendError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return True
+    if buffer and not stripped:
+        _flush_repl_buffer(client, buffer, timeout_s)
+        return True
+
+    buffer.append(raw)
+    if _is_source_complete("\n".join(buffer)):
+        _flush_repl_buffer(client, buffer, timeout_s)
+    return True
+
+
 def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
-    """运行持久化 Kernel 交互连接会话，退出时仅断开终端而不停止后端。"""
+    """运行持久化 Kernel 交互连接会话，支持多行语句，退出时仅断开终端而不停止后端。"""
     status = client.status()
     print(
         f"已连接到工程持久化 Kernel：{status.project_name} | "
         f"后端 {status.backend_id} | Kernel {status.kernel_id} (代次 {status.kernel_generation})"
     )
     print(
-        "提示：输入 Python 语句执行，或使用 :status / :interrupt / :restart / :quit；"
-        "断开终端不停止后端。"
+        "提示：输入 Python 语句执行（多行块以空行结束），"
+        "或使用 :status / :interrupt / :restart / :quit；断开终端不停止后端。"
     )
 
     is_tty = bool(sys.stdin.isatty())
+    buffer: list[str] = []
     while True:
         try:
-            raw = _read_repl_line(is_tty)
+            raw = _read_repl_line(is_tty, continuation=bool(buffer))
         except KeyboardInterrupt:
+            buffer.clear()
             print(
                 "\n提示：已取消当前输入；如需中断 Kernel 计算请输入 :interrupt，"
                 "退出请输入 :quit。"
             )
             continue
         if raw is None:
+            _flush_repl_buffer(client, buffer, timeout_s)
             break
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            keep_going = _handle_repl_command(client, stripped, timeout_s)
-        except KernelBackendError as exc:
-            print(f"错误：{exc}", file=sys.stderr)
-            continue
-        if not keep_going:
+        if not _process_repl_line(client, buffer, raw, timeout_s):
             break
 
     print("已断开终端连接，工程后端与持久化 Kernel 仍在后台运行，可随时重新连接。")

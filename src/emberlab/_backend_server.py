@@ -42,6 +42,10 @@ MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
+class KernelBusyTimeoutError(RuntimeError):
+    """排队等待前台执行锁超出本次请求期限时抛出，确保过期请求不被执行。"""
+
+
 def _utc_now_iso() -> str:
     """返回 ISO 8601 UTC 时间戳字符串。"""
     return datetime.now(UTC).isoformat()
@@ -322,7 +326,7 @@ class ProjectKernelBackend:
         km.kernel_cmd = [
             sys.executable,
             "-m",
-            "ipykernel_launcher",
+            "emberlab._kernel_launcher",
             "-f",
             "{connection_file}",
             "--HistoryManager.enabled=False",
@@ -602,11 +606,25 @@ class ProjectKernelBackend:
         *,
         timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
     ) -> dict[str, object]:
-        """在持久化 Kernel 中串行执行代码片段并返回输出、结果与异常。"""
+        """在持久化 Kernel 中按总期限排队并串行执行代码，超时未获锁直接拒收。"""
         start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
         exec_id = f"exec-{uuid.uuid4().hex[:12]}"
-        with self._execute_lock:
-            return self._execute_locked(code, exec_id, timeout_s, start_ts)
+        if not self._execute_lock.acquire(timeout=timeout_s):
+            raise KernelBusyTimeoutError(
+                f"持久化 Kernel 正忙于其他前台计算，排队等待超过 {timeout_s:.2f}s，"
+                "已取消本次请求且未执行代码。"
+            )
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KernelBusyTimeoutError(
+                    f"持久化 Kernel 排队耗尽请求期限（{timeout_s:.2f}s），"
+                    "已取消本次请求且未执行代码。"
+                )
+            return self._execute_locked(code, exec_id, remaining, start_ts)
+        finally:
+            self._execute_lock.release()
 
     def _wait_briefly_for_idle(self, timeout_s: float = 0.5) -> KernelState:
         """发送中断信号后短暂等待前台计算落回 idle，超时则如实返回当前状态。"""
@@ -886,6 +904,9 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             data = self._dispatch_post(body)
         except KeyError:
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
+            return
+        except KernelBusyTimeoutError as exc:
+            self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))
             return
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
