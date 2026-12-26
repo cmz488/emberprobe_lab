@@ -43,7 +43,7 @@ def _run_cli(
     *args: str,
     cwd: Path,
     input_text: str | None = None,
-    timeout: float = 30.0,
+    timeout: float = 45.0,
 ) -> subprocess.CompletedProcess[str]:
     """以真实独立子进程运行 emberlab CLI 并采集标准输出与错误。"""
     return subprocess.run(
@@ -164,6 +164,7 @@ def test_cli_manual_start_status_stop_lifecycle_and_idempotency(
             "import os, sys, time; "
             "print(os.environ.get('EMBERLAB_KERNEL_LAUNCHER'), "
             "time.sleep.__module__, "
+            "time.sleep.__name__, "
             "any('HistoryManager.enabled=False' in a for a in sys.argv))"
         ),
         "--json",
@@ -172,11 +173,14 @@ def test_cli_manual_start_status_stop_lifecycle_and_idempotency(
     assert launcher_check.returncode == 0, launcher_check.stderr
     launcher_out = json.loads(launcher_check.stdout)["stdout"].strip().split()
     assert launcher_out[0] == "1"
+    interrupt_file = runtime_dir_path(ws) / f"interrupt-{start_json['kernel_id']}.json"
     if sys.platform == "win32":
         assert launcher_out[1] == "emberlab._kernel_launcher"
-    assert launcher_out[2] == "True"
-    interrupt_file = runtime_dir_path(ws) / f"interrupt-{start_json['kernel_id']}.json"
-    assert interrupt_file.is_file()
+        assert launcher_out[2] == "_interruptible_sleep"
+        assert interrupt_file.is_file()
+    else:
+        assert not interrupt_file.exists()
+    assert launcher_out[3] == "True"
 
     doctor_proc = _run_cli("doctor", str(ws), "--json", cwd=ws)
     assert doctor_proc.returncode == 0

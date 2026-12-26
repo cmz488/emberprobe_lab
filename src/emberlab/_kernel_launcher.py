@@ -135,16 +135,15 @@ def start_local_interrupt_listener(
 
 
 def main() -> None:
-    """对齐 ipykernel_launcher 路径清理规则，按需安装中断桥与本地中断监听后启动内核。"""
+    """对齐 ipykernel_launcher 路径清理规则，在 Windows 下安装中断桥与本地中断监听后启动内核。"""
     os.environ[LAUNCHER_ACTIVE_ENV] = "1"
     if sys.path and (sys.path[0] == "" or Path(sys.path[0]) == Path.cwd()):
         del sys.path[0]
     if sys.platform == "win32":
         install_windows_interrupt_bridge()
-
-    interrupt_file = os.environ.get(INTERRUPT_FILE_ENV, "").strip()
-    if interrupt_file:
-        start_local_interrupt_listener(Path(interrupt_file))
+        interrupt_file = os.environ.get(INTERRUPT_FILE_ENV, "").strip()
+        if interrupt_file:
+            start_local_interrupt_listener(Path(interrupt_file))
 
     from ipykernel import kernelapp as app
 

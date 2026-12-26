@@ -181,6 +181,32 @@ def _unlink_regular_file(path: Path) -> None:
         path.unlink()
 
 
+def _try_wait_ready_step(client: BlockingKernelClient, step: float) -> bool:
+    """在单步时间内等待 Kernel 握手就绪，超时返回 False。"""
+    try:
+        client.wait_for_ready(timeout=step)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _wait_client_ready(
+    km: KernelManager,
+    client: BlockingKernelClient,
+    timeout_s: float,
+) -> None:
+    """分段调用 wait_for_ready，规避偶发 ZMQ 首包慢加入并尽早发现内核提前退出。"""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"等待持久化 Kernel 握手就绪超时（>{timeout_s:.1f}s）。")
+        if not km.is_alive():
+            raise RuntimeError("持久化 Kernel 进程在握手就绪前意外退出。")
+        if _try_wait_ready_step(client, min(4.0, remaining)):
+            return
+
+
 def _safe_cleanup_launch_failure(
     km: KernelManager,
     log_fp: BinaryIO,
@@ -365,9 +391,14 @@ class ProjectKernelBackend:
         """在工程隔离运行目录下创建新的 KernelManager 与连接文件。"""
         kernel_id = f"kern-{uuid.uuid4().hex[:12]}"
         conn_file = self.runtime_dir / f"kernel-{kernel_id}.json"
-        interrupt_file = self.runtime_dir / f"interrupt-{kernel_id}.json"
+        interrupt_file = (
+            self.runtime_dir / f"interrupt-{kernel_id}.json"
+            if sys.platform == "win32"
+            else None
+        )
         env = _build_isolated_kernel_env(self.runtime_dir)
-        env[INTERRUPT_FILE_ENV] = str(interrupt_file)
+        if interrupt_file is not None:
+            env[INTERRUPT_FILE_ENV] = str(interrupt_file)
 
         kernel_argv = [
             sys.executable,
@@ -389,10 +420,11 @@ class ProjectKernelBackend:
                 os.chmod(conn_file, 0o600)
             client = km.client()
             client.start_channels()
-            client.wait_for_ready(timeout=timeout_s)
+            _wait_client_ready(km, client, timeout_s)
         except Exception:
             _safe_cleanup_launch_failure(km, log_fp, conn_file)
-            _unlink_regular_file(interrupt_file)
+            if interrupt_file is not None:
+                _unlink_regular_file(interrupt_file)
             raise
 
         self._commit_launched_kernel(km, client, log_fp, conn_file, interrupt_file, kernel_id)
@@ -403,7 +435,7 @@ class ProjectKernelBackend:
         client: BlockingKernelClient,
         log_fp: BinaryIO,
         conn_file: Path,
-        interrupt_file: Path,
+        interrupt_file: Path | None,
         kernel_id: str,
     ) -> None:
         """登记新启动的持久化 Kernel 实例与元数据。"""
