@@ -41,7 +41,6 @@ from emberlab.isolation import (
     ExecutionPolicy,
     ResourceLimitError,
     SanitizedAuditLogger,
-    apply_windows_job_memory_limit,
     build_sanitized_kernel_env,
     load_execution_policy,
     redact_external_path,
@@ -63,6 +62,7 @@ from emberlab.kernel_backend import (
 )
 
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+MAX_OVERSIZED_DRAIN_BYTES = 4 * 1024 * 1024
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TASK_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)$")
 TASK_CONTROL_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)/control$")
@@ -410,11 +410,7 @@ class _IsolatedTaskManager:
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        job_handle, _applied = apply_windows_job_memory_limit(
-            proc.pid,
-            policy.limits.max_memory_mb,
-        )
-        return (proc, job_handle)
+        return (proc, None)
 
     def submit(
         self,
@@ -852,18 +848,13 @@ class ProjectKernelBackend:
                 _unlink_regular_file(interrupt_file)
             raise
 
-        kpid = _extract_kernel_pid(km)
-        job_handle, _applied = apply_windows_job_memory_limit(
-            kpid or 0,
-            self.policy.limits.max_memory_mb,
-        )
         self._commit_launched_kernel(
             km,
             client,
             log_fp,
             conn_file,
             interrupt_file,
-            job_handle,
+            None,
             kernel_id,
         )
 
@@ -1816,21 +1807,39 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         """屏蔽默认 stderr 访问日志，避免干扰输出或泄漏请求细节。"""
         return
 
-    def _send_json(self, status_code: int, payload: dict[str, object]) -> None:
+    def _send_json(
+        self,
+        status_code: int,
+        payload: dict[str, object],
+        *,
+        close_connection: bool = False,
+    ) -> None:
         """编码并发送 UTF-8 JSON 响应体。"""
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
+        if close_connection:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(encoded)
+        self.wfile.flush()
 
-    def _send_error_json(self, status_code: int, code: str, message: str) -> None:
+    def _send_error_json(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        close_connection: bool = False,
+    ) -> None:
         """返回统一格式且经过凭据脱敏的结构化错误 JSON。"""
         safe_msg = redact_text(message, extra_secrets=(self.server.backend.token,))
         self._send_json(
             status_code,
             {"ok": False, "error": {"code": code, "message": safe_msg}},
+            close_connection=close_connection,
         )
 
     def _authorize(self) -> bool:
@@ -1846,6 +1855,17 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         self._send_error_json(err[0], err[1], err[2])
         return False
 
+    def _drain_oversized_body(self, content_len: int) -> None:
+        """在上限范围内排空超限请求体字节，避免 Windows 下提前关闭连接触发客户端 RST。"""
+        if content_len <= 0 or content_len > MAX_OVERSIZED_DRAIN_BYTES:
+            return
+        remaining = content_len
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+
     def _read_json_body(self) -> dict[str, Any] | None:
         """按大小上限读取并解析请求 JSON 对象，超限记录脱敏审计并响应 413/400。"""
         raw_len = self.headers.get("Content-Length", "0")
@@ -1855,6 +1875,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "无效的 Content-Length。")
             return None
         if content_len < 0 or content_len > MAX_REQUEST_BODY_BYTES:
+            self._drain_oversized_body(content_len)
             self.server.backend.audit.record(
                 "resource_limit_rejected",
                 outcome="rejected",
@@ -1867,6 +1888,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 "BODY_TOO_LARGE",
                 "请求体过大。",
+                close_connection=True,
             )
             return None
         if content_len == 0:

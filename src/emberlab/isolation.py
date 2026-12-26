@@ -1184,6 +1184,9 @@ def _read_current_vmsize_bytes() -> int:
     return 0
 
 
+_ACTIVE_WINDOWS_JOBS: list[Any] = []
+
+
 def apply_process_resource_limits(limits: ExecutionLimits) -> dict[str, object]:
     """在当前子进程内施加配置的系统级内存与 CPU 时间上限，并如实返回生效状态。"""
     status: dict[str, object] = {
@@ -1195,7 +1198,11 @@ def apply_process_resource_limits(limits: ExecutionLimits) -> dict[str, object]:
         "mechanism": "none",
     }
     if os.name == "nt":
-        status["mechanism"] = "windows_job_object_managed_by_backend"
+        job, enforced = apply_windows_job_memory_limit(None, limits.max_memory_mb)
+        if enforced and job is not None:
+            _ACTIVE_WINDOWS_JOBS.append(job)
+            status["memory_enforced"] = True
+            status["mechanism"] = "windows_job_object"
         return status
 
     import resource
@@ -1222,9 +1229,38 @@ def apply_process_resource_limits(limits: ExecutionLimits) -> dict[str, object]:
     return status
 
 
-def apply_windows_job_memory_limit(pid: int, max_memory_mb: int | None) -> tuple[Any | None, bool]:
-    """在 Windows 下通过 Job Object 对子进程施加提交内存上限，返回 (句柄, 是否生效)。"""
-    if os.name != "nt" or max_memory_mb is None or pid <= 0:
+def _configure_win32_job_api(kernel32: Any) -> None:
+    """为 64 位 Windows 配置 Job Object 相关 Win32 API 的精确参数与返回句柄类型。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        wintypes.INT,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def apply_windows_job_memory_limit(
+    pid: int | None,
+    max_memory_mb: int | None,
+) -> tuple[Any | None, bool]:
+    """在 Windows 下通过 Job Object 施加进程提交内存上限，返回 (句柄, 是否生效)。"""
+    if os.name != "nt" or max_memory_mb is None:
+        return (None, False)
+    if pid is not None and pid <= 0:
         return (None, False)
     import ctypes
     from ctypes import wintypes
@@ -1262,7 +1298,8 @@ def apply_windows_job_memory_limit(pid: int, max_memory_mb: int | None) -> tuple
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    _configure_win32_job_api(kernel32)
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
         return (None, False)
@@ -1271,17 +1308,27 @@ def apply_windows_job_memory_limit(pid: int, max_memory_mb: int | None) -> tuple
     info.BasicLimitInformation.LimitFlags = 0x00000100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
     info.ProcessMemoryLimit = int(max_memory_mb) * 1024 * 1024
     ok_set = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
-    proc_handle = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+    need_close_proc = pid is not None
+    proc_handle = (
+        kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+        if pid is not None
+        else kernel32.GetCurrentProcess()
+    )
     if not ok_set or not proc_handle:
-        if proc_handle:
+        err_code = ctypes.get_last_error()
+        print(f"[emberlab] Win32 Job Object 配置失败（err={err_code}）", file=sys.stderr)
+        if need_close_proc and proc_handle:
             kernel32.CloseHandle(proc_handle)
         kernel32.CloseHandle(job)
         return (None, False)
     try:
         assigned = bool(kernel32.AssignProcessToJobObject(job, proc_handle))
     finally:
-        kernel32.CloseHandle(proc_handle)
+        if need_close_proc:
+            kernel32.CloseHandle(proc_handle)
     if not assigned:
+        err_code = ctypes.get_last_error()
+        print(f"[emberlab] Win32 AssignProcessToJobObject 失败（err={err_code}）", file=sys.stderr)
         kernel32.CloseHandle(job)
         return (None, False)
     return (job, True)
