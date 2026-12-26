@@ -2372,4 +2372,3 @@ def test_http_bridge_client_maps_connect_timeout_to_bridge_unavailable(tmp_path:
     assert isinstance(error, dict)
     assert error["code"] == "BRIDGE_UNAVAILABLE"
     assert error["retryable"] is False
-
