@@ -1412,6 +1412,63 @@ class StreamBackgroundTask:
                 self._wake.clear()
         return self._wait_recording_gate()
 
+    def _commit_recording_result_unlocked(
+        self,
+        window: Window,
+        custom_map: Mapping[str, object],
+        batch_seqs: tuple[int, ...],
+        *,
+        completed: bool,
+    ) -> None:
+        """在已持 _lock 前提下写入录制窗口结果并原子落盘。"""
+        stdout, stderr, truncated = self._last_eval_io
+        self._last_eval_io = ("", "", False)
+        res = self._compute_recording_result_unlocked(
+            window=window,
+            custom=dict(custom_map),
+            stdout=stdout,
+            stderr=stderr,
+            truncated=truncated,
+            batch_seqs=batch_seqs,
+        )
+        self._session_id = window.session.session_id
+        self._firmware = window.session.firmware
+        self._segment_id = "seg-001"
+        self._segment_count = 1
+        self._quality_flags = res.quality_flags
+        self._is_stale = res.is_stale
+        self._coverage = res.coverage
+        self._coverage_computable = res.coverage_computable
+        self._append_result_unlocked(res)
+        self._updated_at = utc_now_iso()
+        if completed:
+            self._state = "completed"
+            self._finished_at = self._updated_at
+            self._record_event_unlocked("task_completed", "录制快照分析已完成。")
+        self._persist_unlocked()
+
+    def _try_commit_recording_window(
+        self,
+        window: Window,
+        custom_map: Mapping[str, object],
+        batch_seqs: tuple[int, ...],
+        *,
+        completed: bool,
+    ) -> bool:
+        """在锁内尝试提交录制结果；仍在暂停态返回 False 继续等待恢复。"""
+        with self._lock:
+            if self._shutdown_requested or self._state in TERMINAL_BACKGROUND_STATES:
+                return True
+            if self._state == "paused":
+                return False
+            self._commit_recording_result_unlocked(
+                window,
+                custom_map,
+                batch_seqs,
+                completed=completed,
+            )
+            return True
+
     def _eval_and_commit_recording_window(
         self,
         window: Window,
@@ -1421,39 +1478,15 @@ class StreamBackgroundTask:
     ) -> None:
         """在隔离子进程中对录制冻结窗口求值；暂停时冻结提交，停止时丢弃，恢复后再落盘。"""
         custom_map = self._eval_window_in_worker(window)
-        self._wait_if_paused_before_commit()
-        with self._lock:
-            if (
-                self._shutdown_requested
-                or self._state in TERMINAL_BACKGROUND_STATES
-                or self._state == "paused"
+        while True:
+            self._wait_if_paused_before_commit()
+            if self._try_commit_recording_window(
+                window,
+                custom_map,
+                batch_seqs,
+                completed=completed,
             ):
                 return
-            stdout, stderr, truncated = self._last_eval_io
-            self._last_eval_io = ("", "", False)
-            res = self._compute_recording_result_unlocked(
-                window=window,
-                custom=dict(custom_map),
-                stdout=stdout,
-                stderr=stderr,
-                truncated=truncated,
-                batch_seqs=batch_seqs,
-            )
-            self._session_id = window.session.session_id
-            self._firmware = window.session.firmware
-            self._segment_id = "seg-001"
-            self._segment_count = 1
-            self._quality_flags = res.quality_flags
-            self._is_stale = res.is_stale
-            self._coverage = res.coverage
-            self._coverage_computable = res.coverage_computable
-            self._append_result_unlocked(res)
-            self._updated_at = utc_now_iso()
-            if completed:
-                self._state = "completed"
-                self._finished_at = self._updated_at
-                self._record_event_unlocked("task_completed", "录制快照分析已完成。")
-            self._persist_unlocked()
 
     def _freeze_recording_step_window(
         self,
