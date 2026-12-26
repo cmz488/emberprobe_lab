@@ -744,22 +744,32 @@ def test_cli_queued_execute_timeout_cancels_without_late_side_effects(
     assert json.loads(still_ok.stdout)["stdout"].strip() == "ok_after_timeout"
 
 
-def test_kernel_launcher_interrupt_bridge_wakes_main_thread_sleep() -> None:
-    """Windows 中断协同桥应在收到中断触发后立即唤醒主线程 sleep 并抛出 KeyboardInterrupt。"""
+def test_kernel_launcher_interrupt_bridge_wakes_main_thread_sleep(tmp_path: Path) -> None:
+    """本地回环中断通道应拒绝错误令牌，并在正确令牌到达时即时唤醒主线程 sleep。"""
+    import socket
     import threading
 
     import ipykernel.parentpoller as parentpoller
 
-    from emberlab import _kernel_launcher
+    from emberlab import _backend_server, _kernel_launcher
 
     orig_sleep = time.sleep
     orig_int = parentpoller.interrupt_main
+    desc_file = tmp_path / "interrupt-test.json"
+    server_sock, stop_event, port, _token = _kernel_launcher.start_local_interrupt_listener(
+        desc_file
+    )
     try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5) as sock:
+            sock.settimeout(1.0)
+            sock.sendall(b"wrong-token\n")
+            assert sock.recv(16) == b""
+
         _kernel_launcher.install_windows_interrupt_bridge()
 
         def _trigger() -> None:
             orig_sleep(0.15)
-            parentpoller.interrupt_main()
+            assert _backend_server._send_local_interrupt(desc_file) is True
 
         thread = threading.Thread(target=_trigger, daemon=True)
         thread.start()
@@ -769,5 +779,8 @@ def test_kernel_launcher_interrupt_bridge_wakes_main_thread_sleep() -> None:
         assert time.monotonic() - t0 < 2.0
         thread.join(timeout=2.0)
     finally:
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            server_sock.close()
         time.sleep = orig_sleep
         parentpoller.interrupt_main = orig_int

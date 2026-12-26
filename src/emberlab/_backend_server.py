@@ -12,6 +12,7 @@ import queue
 import re
 import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from typing import Any, BinaryIO
 
 from jupyter_client import BlockingKernelClient, KernelManager
 
+from emberlab._kernel_launcher import INTERRUPT_FILE_ENV
 from emberlab.kernel_backend import (
     BACKEND_ID_HEADER,
     BACKEND_STATE_SCHEMA_VERSION,
@@ -127,6 +129,30 @@ def _try_interrupt_km(km: KernelManager) -> None:
     """尽力向底层 Kernel 发送中断请求，忽略已退出导致的异常。"""
     with contextlib.suppress(Exception):
         km.interrupt_kernel()
+
+
+def _send_local_interrupt(interrupt_file: Path | None) -> bool:
+    """通过内核进程自托管的 127.0.0.1 令牌通道发送中断，成功返回 True。"""
+    if interrupt_file is None or not interrupt_file.is_file() or interrupt_file.is_symlink():
+        return False
+    try:
+        info = json.loads(interrupt_file.read_text(encoding="utf-8"))
+        host = str(info.get("host") or "")
+        port = int(info.get("port") or 0)
+        token = str(info.get("token") or "")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if host != "127.0.0.1" or not (1 <= port <= 65535) or not token:
+        return False
+
+    try:
+        with socket.create_connection((host, port), timeout=1.5) as sock:
+            sock.settimeout(1.5)
+            sock.sendall((token + "\n").encode("utf-8"))
+            ack = sock.recv(16)
+        return ack.strip() == b"OK"
+    except OSError:
+        return False
 
 
 def _unlink_regular_file(path: Path) -> None:
@@ -259,6 +285,7 @@ class ProjectKernelBackend:
         self._client: BlockingKernelClient | None = None
         self._kernel_log_fp: BinaryIO | None = None
         self._connection_file: Path | None = None
+        self._interrupt_file: Path | None = None
 
         self._kernel_id = ""
         self._kernel_pid: int | None = None
@@ -320,7 +347,9 @@ class ProjectKernelBackend:
         """在工程隔离运行目录下创建新的 KernelManager 与连接文件。"""
         kernel_id = f"kern-{uuid.uuid4().hex[:12]}"
         conn_file = self.runtime_dir / f"kernel-{kernel_id}.json"
+        interrupt_file = self.runtime_dir / f"interrupt-{kernel_id}.json"
         env = _build_isolated_kernel_env(self.runtime_dir)
+        env[INTERRUPT_FILE_ENV] = str(interrupt_file)
 
         km = KernelManager(connection_file=str(conn_file))
         km.kernel_cmd = [
@@ -342,9 +371,10 @@ class ProjectKernelBackend:
             client.wait_for_ready(timeout=timeout_s)
         except Exception:
             _safe_cleanup_launch_failure(km, log_fp, conn_file)
+            _unlink_regular_file(interrupt_file)
             raise
 
-        self._commit_launched_kernel(km, client, log_fp, conn_file, kernel_id)
+        self._commit_launched_kernel(km, client, log_fp, conn_file, interrupt_file, kernel_id)
 
     def _commit_launched_kernel(
         self,
@@ -352,6 +382,7 @@ class ProjectKernelBackend:
         client: BlockingKernelClient,
         log_fp: BinaryIO,
         conn_file: Path,
+        interrupt_file: Path,
         kernel_id: str,
     ) -> None:
         """登记新启动的持久化 Kernel 实例与元数据。"""
@@ -360,6 +391,7 @@ class ProjectKernelBackend:
             self._client = client
             self._kernel_log_fp = log_fp
             self._connection_file = conn_file
+            self._interrupt_file = interrupt_file
             self._kernel_id = kernel_id
             self._kernel_pid = _extract_kernel_pid(km)
             self._kernel_generation += 1
@@ -372,17 +404,32 @@ class ProjectKernelBackend:
                 f"持久化 Kernel 已就绪（代次 {self._kernel_generation}，ID {kernel_id}）。"
             )
 
+    def _signal_kernel_interrupt(
+        self,
+        km: KernelManager,
+        interrupt_file: Path | None,
+    ) -> None:
+        """跨平台触发内核中断：Windows 优先走进程内令牌通道，POSIX 沿用原生 SIGINT。"""
+        if sys.platform == "win32":
+            if _send_local_interrupt(interrupt_file):
+                return
+            _try_interrupt_km(km)
+            return
+        _try_interrupt_km(km)
+
     def _shutdown_current_kernel_unlocked(self) -> None:
-        """关闭当前托管的 KernelManager 与客户端通道并清理旧连接文件。"""
+        """关闭当前托管的 KernelManager 与客户端通道并清理旧连接与中断描述文件。"""
         with self._state_lock:
             km = self._km
             client = self._client
             log_fp = self._kernel_log_fp
             conn_file = self._connection_file
+            interrupt_file = self._interrupt_file
             self._km = None
             self._client = None
             self._kernel_log_fp = None
             self._connection_file = None
+            self._interrupt_file = None
 
         if client is not None:
             with contextlib.suppress(Exception):
@@ -393,9 +440,10 @@ class ProjectKernelBackend:
         if log_fp is not None:
             with contextlib.suppress(OSError):
                 log_fp.close()
-        if conn_file is not None and conn_file.exists():
-            with contextlib.suppress(OSError):
-                conn_file.unlink()
+        if conn_file is not None:
+            _unlink_regular_file(conn_file)
+        if interrupt_file is not None:
+            _unlink_regular_file(interrupt_file)
 
     def _persist_state_unlocked(self) -> None:
         """将当前后端端点、内核元数据与私密凭据原子落盘。"""
@@ -523,7 +571,7 @@ class ProjectKernelBackend:
                 return (False, True)
             if time.monotonic() >= deadline and not timed_out:
                 timed_out = True
-                _try_interrupt_km(km)
+                self._signal_kernel_interrupt(km, self._interrupt_file)
                 deadline = time.monotonic() + 2.0
             if timed_out and time.monotonic() >= deadline:
                 return (True, False)
@@ -642,6 +690,7 @@ class ProjectKernelBackend:
         """无阻塞地中断当前前台计算，保留持久化 Kernel 与交互变量。"""
         with self._state_lock:
             km = self._km
+            interrupt_file = self._interrupt_file
             prev_state = self._kernel_state
             kernel_id = self._kernel_id
             kernel_gen = self._kernel_generation
@@ -668,7 +717,7 @@ class ProjectKernelBackend:
 
         with self._state_lock:
             self._interrupt_exec_id = active_exec_id
-        km.interrupt_kernel()
+        self._signal_kernel_interrupt(km, interrupt_file)
         current_state = self._wait_briefly_for_idle(timeout_s=0.5)
         impact = (
             f"已中断前台执行 {active_exec_id}；持久化 Kernel（代次 {kernel_gen}）"
@@ -706,8 +755,7 @@ class ProjectKernelBackend:
         """在持有生命周期锁下安全替换持久化 Kernel 并落盘新状态。"""
         prev_id, prev_pid, prev_gen, prev_state, old_km = self._prepare_restart()
         if old_km is not None and old_km.is_alive():
-            with contextlib.suppress(Exception):
-                old_km.interrupt_kernel()
+            self._signal_kernel_interrupt(old_km, self._interrupt_file)
 
         acquired = self._execute_lock.acquire(timeout=3.0)
         if not acquired:
@@ -774,8 +822,7 @@ class ProjectKernelBackend:
             self._last_state_change = impact
 
         if km is not None and km.is_alive():
-            with contextlib.suppress(Exception):
-                km.interrupt_kernel()
+            self._signal_kernel_interrupt(km, self._interrupt_file)
 
         if self._server is not None and self._serving:
             threading.Thread(
