@@ -23,10 +23,12 @@ from emberlab.kernel_backend import (
     KernelInterruptResult,
     KernelRestartResult,
     PersistentKernelClient,
+    ProjectAuthorizationError,
     connect_kernel,
     get_backend_status,
     interrupt_kernel,
     restart_kernel,
+    runtime_dir_path,
     start_backend,
     stop_backend,
 )
@@ -40,6 +42,7 @@ from emberlab.raw_verification import (
 from emberlab.run_store import (
     RunSummary,
     SolidifiedRunResult,
+    _is_path_within,
     get_run_record,
     list_runs,
     submit_script,
@@ -704,8 +707,22 @@ def _run_connect(args: argparse.Namespace) -> int:
         return _print_error(exc, as_json=args.as_json)
 
 
-def _parse_cli_config(raw: str | None) -> dict[str, object] | None:
-    """解析 --config 参数（支持 JSON 对象字符串或 JSON/TOML 文件路径）。"""
+def _resolve_cli_workspace_path(workspace: Path, raw_path: str) -> Path:
+    """将 CLI 相对路径优先按工作区解析、其次按当前目录解析，返回规范绝对路径。"""
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    ws_candidate = workspace.expanduser().resolve() / candidate
+    if ws_candidate.exists():
+        return ws_candidate.resolve()
+    cwd_candidate = Path.cwd() / candidate
+    if cwd_candidate.exists():
+        return cwd_candidate.resolve()
+    return ws_candidate.resolve()
+
+
+def _parse_cli_config(raw: str | None, workspace: Path) -> dict[str, object] | None:
+    """解析 --config 参数（JSON 对象字符串，或位于当前授权工程内的 JSON/TOML 文件）。"""
     if raw is None or not raw.strip():
         return None
     stripped = raw.strip()
@@ -718,9 +735,20 @@ def _parse_cli_config(raw: str | None) -> dict[str, object] | None:
             raise ValueError("--config 必须为 JSON 对象。")
         return parsed
 
-    cfg_path = Path(stripped).expanduser().resolve()
+    ws_resolved = workspace.expanduser().resolve()
+    cfg_path = _resolve_cli_workspace_path(ws_resolved, stripped)
+    if not _is_path_within(cfg_path, ws_resolved):
+        raise ProjectAuthorizationError(
+            f"拒绝读取工程工作区之外的配置文件：{raw}",
+            code="CONFIG_OUT_OF_WORKSPACE",
+        )
+    if _is_path_within(cfg_path, runtime_dir_path(ws_resolved)):
+        raise ProjectAuthorizationError(
+            f"禁止将运行态目录文件作为配置文件：{raw}",
+            code="CONFIG_PATH_FORBIDDEN",
+        )
     if not cfg_path.is_file():
-        raise ValueError(f"--config 既不是 JSON 对象字符串，也不是存在的文件：{raw}")
+        raise ValueError(f"--config 既不是 JSON 对象字符串，也不是工程内存在的文件：{raw}")
     text = cfg_path.read_text(encoding="utf-8")
     if cfg_path.suffix.lower() == ".toml":
         return dict(tomllib.loads(text))
@@ -785,43 +813,34 @@ def _format_runs_list_text(items: Sequence[RunSummary]) -> str:
     return "\n".join(lines)
 
 
-def _resolve_cli_script_arg(workspace: Path, raw_script: str) -> Path | str:
-    """兼容从工作区子目录传入的相对脚本路径，归属校验仍由 submit_script 严格执行。"""
-    candidate = Path(raw_script).expanduser()
-    if candidate.is_absolute():
-        return candidate
-    ws_candidate = workspace.expanduser().resolve() / candidate
-    if ws_candidate.exists():
-        return raw_script
-    cwd_candidate = Path.cwd() / candidate
-    if cwd_candidate.exists():
-        return cwd_candidate.resolve()
-    return raw_script
-
-
 def _run_submit(args: argparse.Namespace) -> int:
     """执行 emberlab submit 子命令，提交临时片段或正式脚本并固化运行。"""
     try:
-        cfg = _parse_cli_config(args.config)
         ws = Path(args.workspace)
+        cfg = _parse_cli_config(args.config, ws)
+        input_arg = (
+            _resolve_cli_workspace_path(ws, args.input)
+            if args.input is not None and str(args.input).strip()
+            else None
+        )
         if args.code is not None:
             snippet = sys.stdin.read() if args.code == "-" else args.code
             result = submit_snippet(
                 ws,
                 snippet,
                 experiment_name=args.name,
-                input_path=args.input,
+                input_path=input_arg,
                 config=cfg,
                 auto_start=args.auto_start,
                 timeout_s=args.timeout,
             )
         else:
-            resolved_script = _resolve_cli_script_arg(ws, args.script)
+            resolved_script = _resolve_cli_workspace_path(ws, args.script)
             result = submit_script(
                 ws,
                 resolved_script,
                 experiment_name=args.name,
-                input_path=args.input,
+                input_path=input_arg,
                 config=cfg,
                 auto_start=args.auto_start,
                 timeout_s=args.timeout,

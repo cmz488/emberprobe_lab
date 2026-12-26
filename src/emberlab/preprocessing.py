@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -246,6 +247,28 @@ def _build_empty_preprocessed(
     )
 
 
+def _validate_baseline_params(
+    mode: BaselineMode,
+    baseline_samples: int,
+    baseline_value: float | None,
+) -> None:
+    """在检查样本数之前前置校验基线扣除模式及对应参数合法性。"""
+    if mode == "mean":
+        return
+    if mode == "first_n":
+        if isinstance(baseline_samples, bool) or not isinstance(baseline_samples, int):
+            raise ValueError("baseline_samples 必须为正整数")
+        if baseline_samples <= 0:
+            raise ValueError("baseline_samples 必须为正整数")
+        return
+    if mode == "value":
+        is_num = isinstance(baseline_value, (int, float)) and not isinstance(baseline_value, bool)
+        if not is_num or not math.isfinite(float(baseline_value)):
+            raise ValueError("mode='value' 时必须提供有限的 baseline_value")
+        return
+    raise ValueError(f"不支持的基线扣除模式：{mode}")
+
+
 def _compute_baseline_offset(
     valid_vals: np.ndarray,
     *,
@@ -253,19 +276,14 @@ def _compute_baseline_offset(
     baseline_samples: int,
     baseline_value: float | None,
 ) -> float:
-    """按选定基线模式计算扣除偏置量。"""
+    """按已校验的基线模式计算扣除偏置量。"""
     if mode == "mean":
         return float(np.mean(valid_vals))
     if mode == "first_n":
-        if isinstance(baseline_samples, bool) or baseline_samples <= 0:
-            raise ValueError("baseline_samples 必须为正整数")
         count = min(int(baseline_samples), int(valid_vals.size))
         return float(np.mean(valid_vals[:count]))
-    if mode == "value":
-        if baseline_value is None or not math.isfinite(float(baseline_value)):
-            raise ValueError("mode='value' 时必须提供有限的 baseline_value")
-        return float(baseline_value)
-    raise ValueError(f"不支持的基线扣除模式：{mode}")
+    assert baseline_value is not None
+    return float(baseline_value)
 
 
 def remove_baseline(
@@ -278,6 +296,7 @@ def remove_baseline(
     window_snapshot_id: str | None = None,
 ) -> PreprocessedSeries:
     """对单通道有效样本执行基线扣除，缺失与无效点保持 NaN。"""
+    _validate_baseline_params(mode, baseline_samples, baseline_value)
     ts, vals, valid, missing, unconv = _extract_float_series(series)
     flags, diags = _base_diagnostics_and_flags(
         series,
@@ -747,11 +766,11 @@ def apply_custom_analysis(
         raise ValueError("fn 必须为可调用对象")
 
     selected_ids = _resolve_custom_channels(window, channels)
-    cfg_copy: dict[str, object] = dict(config) if config is not None else {}
+    cfg_snapshot: dict[str, object] = copy.deepcopy(dict(config)) if config is not None else {}
     default_fn_name = getattr(fn, "__name__", "custom_fn")
     fn_name = name.strip() if isinstance(name, str) and name.strip() else default_fn_name
 
-    raw_output = fn(window, dict(cfg_copy))
+    raw_output = fn(window, copy.deepcopy(cfg_snapshot))
     if not isinstance(raw_output, Mapping):
         raise ValueError("自定义分析函数返回值必须为可 JSON 序列化的 Mapping")
     try:
@@ -766,8 +785,8 @@ def apply_custom_analysis(
         algorithm_version=PREPROCESSING_ALGORITHM_VERSION,
         channels=selected_ids,
         units=units,
-        config=cfg_copy,
-        outputs=dict(raw_output),
+        config=cfg_snapshot,
+        outputs=copy.deepcopy(dict(raw_output)),
         quality_flags=_finalize_flags(flags),
         assumptions=(
             "自定义函数直接消费冻结窗口只读数据，原始样本未被原地修改。",

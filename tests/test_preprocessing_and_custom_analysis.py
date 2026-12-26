@@ -235,3 +235,50 @@ def test_apply_custom_analysis_on_recorded_sample_preserves_provenance_and_limit
     assert "missing" in result.quality_flags
     assert "invalid" in result.quality_flags
     assert any("voltage" in msg for msg in result.diagnostics)
+
+
+def test_remove_baseline_validates_params_even_when_all_samples_missing_or_invalid() -> None:
+    """全缺失或全无效序列上，remove_baseline 仍须前置校验非法参数而非静默返回 insufficient。"""
+    _run, empty_win = _make_series_window([None, None, None], dt=0.1, unit="degC")
+    series = empty_win.series["sig"]
+
+    with pytest.raises(ValueError, match="基线扣除模式"):
+        emberlab.remove_baseline(series, mode="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="baseline_samples"):
+        emberlab.remove_baseline(series, mode="first_n", baseline_samples=0)
+    with pytest.raises(ValueError, match="baseline_samples"):
+        emberlab.remove_baseline(series, mode="first_n", baseline_samples=True)
+    with pytest.raises(ValueError, match="baseline_value"):
+        emberlab.remove_baseline(series, mode="value", baseline_value=None)
+    with pytest.raises(ValueError, match="baseline_value"):
+        emberlab.remove_baseline(series, mode="value", baseline_value=float("nan"))
+    with pytest.raises(ValueError, match="baseline_value"):
+        emberlab.remove_baseline(series, mode="value", baseline_value=True)
+
+    # 合法参数在全缺失输入上应如实返回 insufficient
+    valid_res = emberlab.remove_baseline(series, mode="mean")
+    assert "insufficient" in valid_res.quality_flags
+    assert valid_res.valid_count == 0
+
+
+def test_apply_custom_analysis_deep_copies_nested_config_against_mutation() -> None:
+    """自定义函数修改嵌套配置副本不得污染调用方原始配置或结果快照中的配置。"""
+    dataset = emberlab.load_recording(emberlab.sample_recording_path())
+    run = emberlab.create_run(emberlab.RecordingSource(dataset), name="deepcopy-cfg")
+    window = run.freeze_window(channels=["temperature"])
+
+    caller_cfg: dict[str, object] = {"nested": {"k": 1}, "items": [1, 2]}
+
+    def mutating_fn(_win: emberlab.Window, cfg: dict[str, object]) -> dict[str, object]:
+        nested = cfg["nested"]
+        items = cfg["items"]
+        assert isinstance(nested, dict) and isinstance(items, list)
+        nested["k"] = 999
+        items.append(3)
+        return {"seen": nested["k"]}
+
+    result = emberlab.apply_custom_analysis(window, mutating_fn, config=caller_cfg)
+    assert result.outputs == {"seen": 999}
+    assert caller_cfg == {"nested": {"k": 1}, "items": [1, 2]}
+    assert result.config["nested"]["k"] == 1
+    assert result.config["items"] == (1, 2)

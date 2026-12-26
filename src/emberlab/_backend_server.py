@@ -44,6 +44,7 @@ from emberlab.kernel_backend import (
 )
 from emberlab.run_store import (
     PreparedRun,
+    RunPreparationFailedError,
     ValidatedSubmission,
     finalize_solidified_run,
     get_run_record,
@@ -814,6 +815,21 @@ class ProjectKernelBackend:
             "summary": summary,
         }
 
+    def _restore_run_context_safe(
+        self,
+        client: BlockingKernelClient,
+        km: KernelManager,
+    ) -> None:
+        """在 Kernel 存活且未停止时静默恢复 __file__ 状态。"""
+        if not km.is_alive() or self._stopping or self._restart_requested:
+            return
+        teardown = (
+            "from emberlab import _run_runtime as _el_rt\n"
+            "_el_rt.restore_run_context(globals())\n"
+            "del _el_rt\n"
+        )
+        self._run_silent_helper(client, km, teardown, timeout_s=2.0)
+
     def _submit_run_locked(
         self,
         submission: ValidatedSubmission,
@@ -821,19 +837,20 @@ class ProjectKernelBackend:
         timeout_s: float,
         start_ts: float,
     ) -> dict[str, object]:
-        """在持有执行锁下先固化运行快照，再执行代码并落盘终态产物与异常。"""
+        """在持有执行锁下先固化运行快照，再执行代码并确保异常后恢复 idle 与终态落盘。"""
         km, client, kernel_id, kernel_gen = self._begin_execution(exec_id)
-        prepared = prepare_solidified_run(
-            submission,
-            backend_id=self.backend_id,
-            kernel_id=kernel_id,
-            kernel_generation=kernel_gen,
-        )
+        prepared: PreparedRun | None = None
         collector: _ExecutionCollector | None = None
         timed_out = False
         aborted = False
         setup_exc: Exception | None = None
         try:
+            prepared = prepare_solidified_run(
+                submission,
+                backend_id=self.backend_id,
+                kernel_id=kernel_id,
+                kernel_generation=kernel_gen,
+            )
             self._run_silent_helper(client, km, self._build_context_setup_code(prepared))
             _drain_channel(client.get_iopub_msg)
             _drain_channel(client.get_shell_msg)
@@ -845,16 +862,15 @@ class ProjectKernelBackend:
                 collector,
                 deadline=time.monotonic() + timeout_s,
             )
+        except RunPreparationFailedError as prep_err:
+            return prep_err.solidified_result.to_dict()
         except Exception as exc:
+            if prepared is None:
+                raise
             setup_exc = exc
         finally:
-            if km.is_alive() and not self._stopping and not self._restart_requested:
-                teardown = (
-                    "from emberlab import _run_runtime as _el_rt\n"
-                    "_el_rt.restore_run_context(globals())\n"
-                    "del _el_rt\n"
-                )
-                self._run_silent_helper(client, km, teardown, timeout_s=2.0)
+            if prepared is not None:
+                self._restore_run_context_safe(client, km)
             ec = collector.execution_count if collector is not None else None
             self._finish_execution(exec_id, kernel_gen, ec)
 

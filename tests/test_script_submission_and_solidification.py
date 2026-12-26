@@ -608,3 +608,156 @@ def test_experiment_toml_client_api_interrupt_solidification_and_runs_dir_guard(
     lab_toml.write_text(bad_escape_toml, encoding="utf-8")
     with pytest.raises(emberlab.ProjectAuthorizationError):
         emberlab.list_runs(ws_bad)
+
+
+def test_input_and_config_workspace_isolation_and_readonly_metadata_hardening(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """验证跨工程/工程外输入与配置拦截、metadata 越界路径拒判及损坏记录结构化报错。"""
+    ws_a = _init_isolated_project(tmp_path, "proj_sec_a", managed_workspaces)
+    ws_b = _init_isolated_project(tmp_path, "proj_sec_b", managed_workspaces)
+    emberlab.start_backend(ws_b)
+
+    rec_a = ws_a / "emberlab" / "rec_a.json"
+    shutil.copyfile(emberlab.sample_recording_path(), rec_a)
+    outside_rec = tmp_path / "outside_rec.json"
+    shutil.copyfile(emberlab.sample_recording_path(), outside_rec)
+
+    # 1. 跨工程与工程外 input_path 均被拒绝
+    with pytest.raises(emberlab.ProjectAuthorizationError) as exc_cross:
+        emberlab.submit_snippet(ws_b, "print(1)", input_path=rec_a)
+    assert exc_cross.value.code == "INPUT_OUT_OF_WORKSPACE"
+
+    with pytest.raises(emberlab.ProjectAuthorizationError) as exc_ext:
+        emberlab.submit_snippet(ws_b, "print(1)", input_path=outside_rec)
+    assert exc_ext.value.code == "INPUT_OUT_OF_WORKSPACE"
+
+    if os.name != "nt":
+        sym_rec = ws_b / "emberlab" / "link_outside.json"
+        sym_rec.symlink_to(outside_rec)
+        with pytest.raises(emberlab.ProjectAuthorizationError) as exc_sym:
+            emberlab.submit_snippet(ws_b, "print(1)", input_path=sym_rec)
+        assert exc_sym.value.code == "INPUT_OUT_OF_WORKSPACE"
+
+    # 2. CLI --config 指向工程外文件被拒绝
+    outside_cfg = tmp_path / "outside_cfg.json"
+    outside_cfg.write_text('{"k": 1}\n', encoding="utf-8")
+    cfg_proc = _run_cli(
+        "submit",
+        str(ws_b),
+        "-c",
+        "print(1)",
+        "--config",
+        str(outside_cfg),
+        "--json",
+        cwd=ws_b,
+    )
+    assert cfg_proc.returncode == 1
+    assert json.loads(cfg_proc.stderr)["error"]["code"] == "CONFIG_OUT_OF_WORKSPACE"
+
+    # 3. 篡改 metadata.json 产物路径指向绝对路径、.. 越界或符号链接均被拒绝
+    rec_b = ws_b / "emberlab" / "rec_b.json"
+    shutil.copyfile(emberlab.sample_recording_path(), rec_b)
+    ok_run = emberlab.submit_snippet(ws_b, "print('safe')", input_path=rec_b)
+    meta_path = ok_run.run_dir / "metadata.json"
+    orig_meta_text = meta_path.read_text(encoding="utf-8")
+
+    for section, key, bad_val in (
+        ("code", "snapshot_file", "/etc/hostname"),
+        ("code", "snapshot_file", "../../lab.toml"),
+        ("dependencies", "snapshot_file", "/etc/hostname"),
+        ("input", "manifest_file", "/etc/hostname"),
+    ):
+        tampered = json.loads(orig_meta_text)
+        tampered[section][key] = bad_val
+        meta_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError, match="路径"):
+            emberlab.get_run_record(ws_b, ok_run.run_id)
+
+    meta_path.write_text(orig_meta_text, encoding="utf-8")
+    if os.name != "nt":
+        snap_code = ok_run.run_dir / "snapshot" / "code.py"
+        snap_code.unlink()
+        snap_code.symlink_to(outside_cfg)
+        with pytest.raises(ValueError, match="符号链接"):
+            emberlab.get_run_record(ws_b, ok_run.run_id)
+
+    # 4. 损坏的 metadata.json 在 CLI 下返回结构化 JSON 错误，无未捕获 traceback
+    corrupt_dir = ws_b / "emberlab" / "runs" / "run-corrupt"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "metadata.json").write_text('{"run_id": "run-corrupt"}\n', encoding="utf-8")
+    corrupt_proc = _run_cli("runs", str(ws_b), "--run-id", "run-corrupt", "--json", cwd=ws_b)
+    assert corrupt_proc.returncode == 1
+    assert "Traceback" not in corrupt_proc.stderr
+    corrupt_err = json.loads(corrupt_proc.stderr)
+    assert corrupt_err["ok"] is False
+    assert "损坏" in corrupt_err["error"]["message"] or "缺少" in corrupt_err["error"]["message"]
+
+
+def test_prepare_failure_restores_kernel_idle_and_solidifies_or_cleans_up(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """准备阶段失败时 Kernel 必须恢复 idle 且不残留半成品，已建目录失败则落盘或清理。"""
+    import emberlab.run_store as run_store
+
+    ws = _init_isolated_project(tmp_path, "proj_prep_fail", managed_workspaces)
+    emberlab.start_backend(ws)
+
+    # 1. POSIX 非 root 下 runs 目录只读导致 _allocate_run_dir 失败：Kernel 必须回到 idle 且无残留
+    runs_dir = ws / "emberlab" / "runs"
+    if os.name != "nt" and os.geteuid() != 0:
+        runs_dir.chmod(0o555)
+        try:
+            with pytest.raises(emberlab.BackendOperationError):
+                emberlab.submit_snippet(ws, "print('x')")
+            st = emberlab.get_backend_status(ws)
+            assert st.kernel_state == "idle"
+            assert st.active_execution_id is None
+            assert emberlab.list_runs(ws) == ()
+        finally:
+            runs_dir.chmod(0o755)
+
+        recovered = emberlab.submit_snippet(ws, "print('after_ro_ok')")
+        assert recovered.status == "completed"
+        assert recovered.stdout.strip() == "after_ro_ok"
+
+    # 2. run_dir 已分配后准备阶段抛异常：应落盘可追溯 failed 记录
+    ws_unit = _init_isolated_project(tmp_path, "proj_prep_unit", managed_workspaces)
+    submission = run_store.validate_submission(ws_unit, mode="snippet", code="x = 1\n")
+
+    def _boom_input(*_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated parquet write failure")
+
+    monkeypatch.setattr(run_store, "_snapshot_input_dataset", _boom_input)
+    with pytest.raises(run_store.RunPreparationFailedError) as exc_prep:
+        run_store.prepare_solidified_run(
+            submission,
+            backend_id="backend-unit",
+            kernel_id="kern-unit",
+            kernel_generation=1,
+        )
+    failed_rec = exc_prep.value.solidified_result
+    assert failed_rec.status == "failed"
+    assert failed_rec.error is not None
+    assert failed_rec.error.ename == "OSError"
+    assert emberlab.get_run_record(ws_unit, failed_rec.run_id).status == "failed"
+
+    # 3. 若连 failed 记录都无法落盘，应自动清理半成品目录，不污染 list_runs
+    before_count = len(emberlab.list_runs(ws_unit))
+
+    def _boom_finalize(*_args: object, **_kwargs: object) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(run_store, "finalize_solidified_run", _boom_finalize)
+    with pytest.raises(OSError, match="simulated parquet write failure"):
+        run_store.prepare_solidified_run(
+            submission,
+            backend_id="backend-unit",
+            kernel_id="kern-unit",
+            kernel_generation=1,
+        )
+    assert len(emberlab.list_runs(ws_unit)) == before_count
+    assert len(list((ws_unit / "emberlab" / "runs").iterdir())) == before_count

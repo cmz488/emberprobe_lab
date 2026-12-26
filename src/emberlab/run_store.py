@@ -67,6 +67,54 @@ PARQUET_SCHEMA = pa.schema(
 )
 
 
+class RunPreparationFailedError(RuntimeError):
+    """运行目录分配后快照准备失败，但已成功落盘可追溯 failed 运行记录时抛出。"""
+
+    def __init__(self, message: str, *, solidified_result: SolidifiedRunResult) -> None:
+        super().__init__(message)
+        self.solidified_result = solidified_result
+
+
+def _is_path_within(path: Path, root: Path) -> bool:
+    """跨平台判断已解析路径是否位于根目录内（Windows 下忽略大小写）。"""
+    norm_path = Path(os.path.normcase(str(path.resolve())))
+    norm_root = Path(os.path.normcase(str(root.resolve())))
+    return norm_path.is_relative_to(norm_root)
+
+
+def _resolve_safe_run_subpath(
+    run_dir: Path,
+    rel_path: str,
+    label: str,
+    *,
+    require_exists: bool = False,
+) -> Path:
+    """校验运行目录内相对产物路径不越界且不含符号链接，返回解析后的安全路径。"""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError(f"运行记录路径为空（{label}）。")
+    cleaned = rel_path.strip()
+    if cleaned.startswith(("/", "\\")) or ":" in cleaned or Path(cleaned).is_absolute():
+        raise ValueError(f"运行记录路径禁止绝对路径或盘符（{label}）：{rel_path!r}")
+
+    parts = Path(cleaned.replace("\\", "/")).parts
+    if not parts or any(part in ("..", ".", "") for part in parts):
+        raise ValueError(f"运行记录路径包含非法相对段（{label}）：{rel_path!r}")
+
+    run_root = run_dir.resolve()
+    current = run_root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"运行记录路径禁止符号链接（{label}）：{rel_path!r}")
+
+    resolved = current.resolve()
+    if not _is_path_within(resolved, run_root) or resolved == run_root:
+        raise ValueError(f"运行记录路径越界（{label}）：{rel_path!r}")
+    if require_exists and not resolved.is_file():
+        raise ValueError(f"运行记录产物文件不存在（{label}）：{rel_path!r}")
+    return resolved
+
+
 def _utc_now_iso() -> str:
     """返回 ISO 8601 UTC 时间戳字符串。"""
     return datetime.now(UTC).isoformat()
@@ -355,20 +403,36 @@ class SolidifiedRunResult:
     summary: str
 
     def read_code_snapshot(self) -> str:
-        """只读读取本次运行固化的代码副本内容（绝不执行代码）。"""
-        return (self.run_dir / self.code.snapshot_file).read_text(encoding="utf-8")
+        """只读读取本次运行固化的代码副本内容（绝不执行代码并校验路径边界）。"""
+        target = _resolve_safe_run_subpath(
+            self.run_dir,
+            self.code.snapshot_file,
+            "code.snapshot_file",
+            require_exists=True,
+        )
+        return target.read_text(encoding="utf-8")
 
     def read_dependencies(self) -> dict[str, object]:
-        """只读读取本次运行固化的完整依赖版本清单。"""
-        raw = (self.run_dir / self.dependencies.snapshot_file).read_text(encoding="utf-8")
-        return json.loads(raw)
+        """只读读取本次运行固化的完整依赖版本清单（校验路径边界）。"""
+        target = _resolve_safe_run_subpath(
+            self.run_dir,
+            self.dependencies.snapshot_file,
+            "dependencies.snapshot_file",
+            require_exists=True,
+        )
+        return json.loads(target.read_text(encoding="utf-8"))
 
     def read_input_manifest(self) -> dict[str, object] | None:
-        """只读读取本次运行固化的输入数据清单，无输入时返回 None。"""
+        """只读读取本次运行固化的输入数据清单，无输入时返回 None（校验路径边界）。"""
         if not self.input.present or not self.input.manifest_file:
             return None
-        raw = (self.run_dir / self.input.manifest_file).read_text(encoding="utf-8")
-        return json.loads(raw)
+        target = _resolve_safe_run_subpath(
+            self.run_dir,
+            self.input.manifest_file,
+            "input.manifest_file",
+            require_exists=True,
+        )
+        return json.loads(target.read_text(encoding="utf-8"))
 
     def to_dict(self) -> dict[str, object]:
         """转换为严格可 JSON 序列化的完整运行字典。"""
@@ -477,7 +541,7 @@ def resolve_runs_dir(workspace: Path) -> Path:
         )
     resolved = candidate.resolve()
     runtime_resolved = runtime_dir_path(workspace).resolve()
-    if not resolved.is_relative_to(project_dir) or resolved.is_relative_to(runtime_resolved):
+    if not _is_path_within(resolved, project_dir) or _is_path_within(resolved, runtime_resolved):
         raise ProjectAuthorizationError(
             f"运行记录目录越界或指向运行态目录：{raw_runs}",
             code="RUNS_DIR_OUT_OF_PROJECT",
@@ -493,14 +557,14 @@ def validate_script_path(workspace: Path, script_path: Path | str) -> tuple[Path
     candidate = raw if raw.is_absolute() else (ws_resolved / raw)
     resolved = candidate.resolve()
 
-    if not resolved.is_relative_to(ws_resolved):
+    if not _is_path_within(resolved, ws_resolved):
         raise ProjectAuthorizationError(
             f"拒绝执行工程工作区之外的脚本：{script_path}",
             code="SCRIPT_OUT_OF_WORKSPACE",
             details={"workspace": str(ws_resolved), "script_path": str(script_path)},
         )
     runtime_resolved = runtime_dir_path(ws_resolved).resolve()
-    if resolved.is_relative_to(runtime_resolved):
+    if _is_path_within(resolved, runtime_resolved):
         raise ProjectAuthorizationError(
             f"禁止读取或执行工程运行态目录内的文件：{script_path}",
             code="SCRIPT_PATH_FORBIDDEN",
@@ -514,10 +578,24 @@ def validate_script_path(workspace: Path, script_path: Path | str) -> tuple[Path
     return (resolved, rel_posix)
 
 
-def validate_input_recording_path(input_path: Path | str) -> tuple[Path, bytes, RecordedDataset]:
-    """校验录制输入文件路径安全、体积合规并通过 schema 校验，返回路径、原始字节与数据集。"""
-    resolved = Path(input_path).expanduser().resolve()
-    if ".runtime" in resolved.parts:
+def validate_input_recording_path(
+    workspace: Path,
+    input_path: Path | str,
+) -> tuple[Path, bytes, RecordedDataset]:
+    """校验录制输入归属当前授权工程、非运行态目录且通过 schema 校验。"""
+    ws_resolved = canonical_workspace_path(workspace)
+    raw = Path(input_path).expanduser()
+    candidate = raw if raw.is_absolute() else (ws_resolved / raw)
+    resolved = candidate.resolve()
+
+    if not _is_path_within(resolved, ws_resolved):
+        raise ProjectAuthorizationError(
+            f"拒绝读取工程工作区之外的输入录制文件：{input_path}",
+            code="INPUT_OUT_OF_WORKSPACE",
+            details={"workspace": str(ws_resolved), "input_path": str(input_path)},
+        )
+    runtime_resolved = runtime_dir_path(ws_resolved).resolve()
+    if _is_path_within(resolved, runtime_resolved) or ".runtime" in resolved.parts:
         raise ProjectAuthorizationError(
             f"禁止将运行态目录文件作为输入数据：{input_path}",
             code="INPUT_PATH_FORBIDDEN",
@@ -553,7 +631,7 @@ def _find_experiment_toml(workspace: Path, script_abs_path: Path | None) -> Path
     if not candidate.is_file() or candidate.is_symlink():
         return None
     resolved = candidate.resolve()
-    return resolved if resolved.is_relative_to(workspace) else None
+    return resolved if _is_path_within(resolved, workspace) else None
 
 
 def _load_submission_source(
@@ -617,7 +695,7 @@ def validate_submission(
     in_bytes: bytes | None = None
     in_dataset: RecordedDataset | None = None
     if input_path is not None and str(input_path).strip():
-        in_path, in_bytes, in_dataset = validate_input_recording_path(input_path)
+        in_path, in_bytes, in_dataset = validate_input_recording_path(ws_resolved, input_path)
 
     return ValidatedSubmission(
         workspace=ws_resolved,
@@ -896,15 +974,17 @@ def _snapshot_configs(
     )
 
 
-def prepare_solidified_run(
+def _populate_prepared_run(
+    run_id: str,
+    run_dir: Path,
     submission: ValidatedSubmission,
     *,
     backend_id: str,
     kernel_id: str,
     kernel_generation: int,
+    created_at: str,
 ) -> PreparedRun:
-    """在执行前固化代码、配置、依赖与录制输入，并写入初始 metadata.json。"""
-    run_id, run_dir = _allocate_run_dir(submission.runs_dir)
+    """在已分配的 run_dir 内依次固化代码、配置、依赖、输入与初始 metadata.json。"""
     snapshot_dir = run_dir / "snapshot"
     logs_dir = run_dir / "logs"
     figures_dir = run_dir / "figures"
@@ -912,7 +992,6 @@ def prepare_solidified_run(
     logs_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
-    created_at = _utc_now_iso()
     events: list[RunEvent] = [
         RunEvent(timestamp=created_at, kind="run_created", message=f"已分配运行标识 {run_id}。")
     ]
@@ -1009,6 +1088,126 @@ def prepare_solidified_run(
         input_info=input_info,
         events=tuple(events),
     )
+
+
+def _try_solidify_prepare_failure(
+    run_id: str,
+    run_dir: Path,
+    submission: ValidatedSubmission,
+    *,
+    backend_id: str,
+    kernel_id: str,
+    kernel_generation: int,
+    created_at: str,
+    exc: Exception,
+) -> SolidifiedRunResult | None:
+    """运行目录已分配后准备异常时，尽力落盘 failed 记录；无法落盘则清理半成品目录。"""
+    try:
+        snapshot_dir = run_dir / "snapshot"
+        logs_dir = run_dir / "logs"
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+
+        code_path = snapshot_dir / "code.py"
+        if not code_path.is_file():
+            _atomic_write_bytes(code_path, submission.code_bytes)
+        code_info = CodeSnapshotInfo(
+            mode=submission.mode,
+            source_path=submission.source_rel_path,
+            snapshot_file="snapshot/code.py",
+            sha256=_sha256_bytes(submission.code_bytes),
+            size_bytes=len(submission.code_bytes),
+        )
+        config_info = _snapshot_configs(submission, snapshot_dir)
+        dep_info = _snapshot_dependencies(submission.workspace, snapshot_dir)
+        input_info = InputSnapshotInfo(present=False, selection=dict(submission.selection))
+        prep = PreparedRun(
+            run_id=run_id,
+            run_dir=run_dir,
+            workspace=submission.workspace,
+            project_name=submission.project_name,
+            experiment_name=submission.experiment_name,
+            mode=submission.mode,
+            code_text=submission.code_text,
+            script_abs_path=submission.script_abs_path,
+            backend_id=backend_id,
+            kernel_id=kernel_id,
+            kernel_generation=kernel_generation,
+            created_at=created_at,
+            started_at=created_at,
+            code_info=code_info,
+            config_info=config_info,
+            dep_info=dep_info,
+            input_info=input_info,
+            events=(
+                RunEvent(
+                    timestamp=created_at,
+                    kind="run_created",
+                    message=f"已分配运行标识 {run_id}。",
+                ),
+            ),
+        )
+        exec_dict: dict[str, object] = {
+            "execution_id": None,
+            "status": "error",
+            "execution_count": None,
+            "stdout": "",
+            "stderr": "",
+            "result_text": None,
+            "error": {
+                "ename": type(exc).__name__,
+                "evalue": str(exc),
+                "traceback": [],
+            },
+            "kernel_id": kernel_id,
+            "kernel_generation": kernel_generation,
+            "duration_ms": 0.0,
+            "truncated": False,
+            "summary": f"运行快照准备失败：{type(exc).__name__}: {exc}",
+        }
+        return finalize_solidified_run(prep, exec_dict)
+    except Exception:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        return None
+
+
+def prepare_solidified_run(
+    submission: ValidatedSubmission,
+    *,
+    backend_id: str,
+    kernel_id: str,
+    kernel_generation: int,
+) -> PreparedRun:
+    """在执行前固化代码、配置、依赖与录制输入，失败时尽力落盘 failed 或清理半成品。"""
+    run_id, run_dir = _allocate_run_dir(submission.runs_dir)
+    created_at = _utc_now_iso()
+    try:
+        return _populate_prepared_run(
+            run_id,
+            run_dir,
+            submission,
+            backend_id=backend_id,
+            kernel_id=kernel_id,
+            kernel_generation=kernel_generation,
+            created_at=created_at,
+        )
+    except Exception as exc:
+        failed_record = _try_solidify_prepare_failure(
+            run_id,
+            run_dir,
+            submission,
+            backend_id=backend_id,
+            kernel_id=kernel_id,
+            kernel_generation=kernel_generation,
+            created_at=created_at,
+            exc=exc,
+        )
+        if failed_record is not None:
+            raise RunPreparationFailedError(
+                f"运行快照准备失败：{exc}",
+                solidified_result=failed_record,
+            ) from exc
+        raise
 
 
 def _map_exec_status(exec_status: str) -> RunStatus:
@@ -1227,12 +1426,54 @@ def finalize_solidified_run(
     )
 
 
-def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
-    """将后端响应或落盘合并字典反序列化为 SolidifiedRunResult。"""
-    code_raw = data["code"]
-    cfg_raw = data["config"]
-    dep_raw = data["dependencies"]
-    inp_raw = data["input"]
+def _require_mapping_field(data: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    """校验顶层必需嵌套字典字段存在且类型正确。"""
+    val = data.get(key)
+    if not isinstance(val, Mapping):
+        raise ValueError(f"缺少或类型错误的字段：{key}")
+    return val
+
+
+def _validate_record_artifact_paths(run_dir: Path, record: SolidifiedRunResult) -> None:
+    """加载历史记录时校验所有落盘相对路径均位于 run_dir 内且不含符号链接。"""
+    required_paths = (
+        ("code.snapshot_file", record.code.snapshot_file),
+        ("config.config_file", record.config.config_file),
+        ("config.lab_toml_snapshot", record.config.lab_toml_snapshot),
+        ("config.channels_toml_snapshot", record.config.channels_toml_snapshot),
+        ("dependencies.snapshot_file", record.dependencies.snapshot_file),
+    )
+    for label, rel in required_paths:
+        _resolve_safe_run_subpath(run_dir, rel, label)
+
+    optional_paths = (
+        ("config.experiment_toml_snapshot", record.config.experiment_toml_snapshot),
+        ("dependencies.lockfile_snapshot", record.dependencies.lockfile_snapshot),
+        ("input.manifest_file", record.input.manifest_file),
+        ("input.recording_file", record.input.recording_file),
+        ("input.parquet_file", record.input.parquet_file),
+    )
+    for label, rel in optional_paths:
+        if rel is not None:
+            _resolve_safe_run_subpath(run_dir, rel, label)
+
+    for idx, fig in enumerate(record.figures):
+        _resolve_safe_run_subpath(run_dir, fig.path, f"figures[{idx}].path")
+
+
+def _parse_solidified_run_fields(data: Mapping[str, Any]) -> SolidifiedRunResult:
+    """按结构化契约解析并构造 SolidifiedRunResult。"""
+    mode = data["mode"]
+    status = data["status"]
+    if mode not in ("snippet", "script"):
+        raise ValueError(f"非法的运行模式：{mode!r}")
+    if status not in ("running", "completed", "failed", "interrupted", "timeout"):
+        raise ValueError(f"非法的运行状态：{status!r}")
+
+    code_raw = _require_mapping_field(data, "code")
+    cfg_raw = _require_mapping_field(data, "config")
+    dep_raw = _require_mapping_field(data, "dependencies")
+    inp_raw = _require_mapping_field(data, "input")
     raw_tr = inp_raw.get("time_range")
     time_range = (
         (float(raw_tr[0]), float(raw_tr[1]))
@@ -1244,6 +1485,11 @@ def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
     raw_dur = data.get("duration_ms")
     dur = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
 
+    raw_figs = data.get("figures", [])
+    raw_events = data.get("events", [])
+    if not isinstance(raw_figs, list) or not isinstance(raw_events, list):
+        raise ValueError("figures 与 events 必须为列表")
+
     figures = tuple(
         FigureArtifact(
             path=str(item["path"]),
@@ -1251,7 +1497,7 @@ def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
             size_bytes=int(item["size_bytes"]),
             title=str(item["title"]) if item.get("title") is not None else None,
         )
-        for item in data.get("figures", [])
+        for item in raw_figs
     )
     events = tuple(
         RunEvent(
@@ -1259,14 +1505,14 @@ def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
             kind=str(ev["kind"]),
             message=str(ev["message"]),
         )
-        for ev in data.get("events", [])
+        for ev in raw_events
     )
     return SolidifiedRunResult(
         schema_version=int(data.get("schema_version", RUN_RECORD_SCHEMA_VERSION)),
         run_id=str(data["run_id"]),
         execution_id=str(data["execution_id"]) if data.get("execution_id") else None,
-        mode=data["mode"],
-        status=data["status"],
+        mode=mode,
+        status=status,
         workspace=Path(str(data["workspace"])),
         project_name=str(data["project_name"]),
         experiment_name=str(data["experiment_name"]),
@@ -1343,17 +1589,36 @@ def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
     )
 
 
+def _deserialize_solidified_run(data: Mapping[str, Any]) -> SolidifiedRunResult:
+    """将后端响应或落盘合并字典反序列化为 SolidifiedRunResult，损坏时抛出 ValueError。"""
+    try:
+        return _parse_solidified_run_fields(data)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"运行记录元数据损坏或缺少必需字段：{exc}") from exc
+
+
 def _load_run_from_dir(run_dir: Path) -> SolidifiedRunResult:
-    """严格只读加载单个运行目录的 metadata.json 与 results.json，绝不执行代码。"""
+    """严格只读加载单个运行目录的 metadata.json 与 results.json，校验路径并绝不执行代码。"""
     meta_path = run_dir / "metadata.json"
     if not meta_path.is_file() or meta_path.is_symlink():
         raise ValueError(f"运行记录缺少 metadata.json：{run_dir}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"运行记录 metadata.json 读取或解析失败：{exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError("运行记录 metadata.json 顶层必须为 JSON 对象。")
 
     res_path = run_dir / "results.json"
     results: dict[str, Any] = {}
     if res_path.is_file() and not res_path.is_symlink():
-        results = json.loads(res_path.read_text(encoding="utf-8"))
+        try:
+            loaded_res = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"运行记录 results.json 读取或解析失败：{exc}") from exc
+        if not isinstance(loaded_res, dict):
+            raise ValueError("运行记录 results.json 顶层必须为 JSON 对象。")
+        results = loaded_res
 
     artifacts = meta.get("artifacts") if isinstance(meta.get("artifacts"), dict) else {}
     merged: dict[str, Any] = {
@@ -1366,7 +1631,9 @@ def _load_run_from_dir(run_dir: Path) -> SolidifiedRunResult:
         "truncated": results.get("truncated", False),
         "figures": results.get("figures", artifacts.get("figures", [])),
     }
-    return _deserialize_solidified_run(merged)
+    record = _deserialize_solidified_run(merged)
+    _validate_record_artifact_paths(run_dir, record)
+    return record
 
 
 def _try_read_run_summary(run_dir: Path) -> RunSummary | None:
