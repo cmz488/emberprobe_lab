@@ -6,9 +6,9 @@
 
 ## 1. 本地验证环境与基线
 
-- 合并基线：`origin/main`（`42ba5f2`，含 T13 / T14 / T15 / T17 / T19）
+- 合并基线：`origin/main`（`42ba5f2`，含 T13 / T14 / T15 / T17 / T19）；对应已验证代码提交 `2354f600db7ab7259800025883039b63b5c50e33`
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
-- 自动化测试入口：[tests/test_execution_isolation.py](../../tests/test_execution_isolation.py)（7 项单元与真实跨进程集成测试，含合并 T19 后 MCP `lab.execute` 与 T15 固化路径受 T18 配额/守卫/审计/任务隔离回归）与全量回归测试（`342 passed, 4 skipped`，含 T19 上游无设备开发副本回环、T15 脚本固化、T14 持久 Kernel 与 T17 流式韧性）
+- 自动化测试入口：[tests/test_execution_isolation.py](../../tests/test_execution_isolation.py)（7 项单元与真实跨进程集成测试，含合并 T19 后 MCP `lab.execute` 与 T15 固化路径受 T18 配额/守卫/审计/任务隔离回归）；本地设置 `EMBERPROBE_UPSTREAM_T19_DEV_DIR` 与 `EMBERPROBE_UPSTREAM_T19_BASE_DIR` 时全量回归为 `342 passed, 4 skipped`（含 T19 上游无设备开发副本回环、T15 脚本固化、T14 持久 Kernel 与 T17 流式韧性）
 - 独立验证脚本：[scripts/verify_isolation_t18.py](../../scripts/verify_isolation_t18.py)（对全部关键隔离/拒绝/故障项逐项断言，任意退化均返回非零退出码）
 - 脱敏结构化证据：[docs/evidence/t18-isolation-verification.json](./t18-isolation-verification.json)
 
@@ -38,14 +38,15 @@
 
 ## 5. 跨平台 CI 验证记录
 
-以下 GitHub Actions 跨平台全量验证对应合并 `origin/main`（`42ba5f2`，含 T19）后的代码提交 `2354f600db7ab7259800025883039b63b5c50e33`（PR `#42`，四项检查全绿；后续提交仅同步本节 CI 链接）：
+以下 GitHub Actions 跨平台全量验证对应合并 `origin/main`（`42ba5f2`，含 T19）后的代码提交 `2354f600db7ab7259800025883039b63b5c50e33`（PR `#42`，四项检查全绿；后续提交仅同步本节 CI 链接与测试计数说明）：
 
 | 触发事件 | 运行链接 | `ubuntu-latest` | `windows-latest` | 覆盖结果 |
 | --- | --- | --- | --- | --- |
-| `push` | [Run 51898413874](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874) | [SUCCESS (Job 160455910275)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910275) | [SUCCESS (Job 160455910024)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910024) | 双平台 `ruff`、`pytest`（含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
-| `pull_request` | [Run 51898418116](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116) | [SUCCESS (Job 160455922948)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922948) | [SUCCESS (Job 160455922609)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922609) | 双平台 `ruff`、`pytest`（含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
+| `push` | [Run 51898413874](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874) | [SUCCESS (Job 160455910275)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910275) | [SUCCESS (Job 160455910024)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910024) | 双平台 `ruff`、`pytest`（`341 passed, 5 skipped`，含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
+| `pull_request` | [Run 51898418116](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116) | [SUCCESS (Job 160455922948)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922948) | [SUCCESS (Job 160455922609)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922609) | 双平台 `ruff`、`pytest`（`341 passed, 5 skipped`，含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
 
-（注：合并 T19 前 `460b8b1` 的双平台四项全绿记录为 [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497) 与 [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661)。）
+- **本地与 CI 计数差异说明**：本地配置 `EMBERPROBE_UPSTREAM_T19_DEV_DIR` 与 `EMBERPROBE_UPSTREAM_T19_BASE_DIR` 运行全量 `pytest` 为 `342 passed, 4 skipped`（含 `test_t19_real_dev_copy_loopback_integration` 真实上游开发副本回环）；GitHub Actions CI 未提供该本地开发副本环境变量，因而该 1 项回环测试按原有用例条件跳过，双平台实测均为 `341 passed, 5 skipped`，未放宽或删除任何测试。
+- 历史参考：合并 T19 前 `460b8b1` 的双平台四项全绿记录为 [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497) 与 [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661)（`332 passed, 4 skipped`）。
 
 ## 6. 复现命令
 
