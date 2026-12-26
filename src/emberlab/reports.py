@@ -39,6 +39,7 @@ from emberlab.report_models import (
     RetestRequirement,
     SeriesEvidenceLayer,
     append_unique_str,
+    build_layer_descriptions,
     resolve_evidence_origin,
     utc_now_iso,
 )
@@ -152,24 +153,7 @@ def _build_layer_descriptions(
     layers: Sequence[SeriesEvidenceLayer],
 ) -> dict[str, str]:
     """为报告包含的每个证据层生成不产生歧义的中文含义说明。"""
-    measured_desc = (
-        "真实 MCU 硬件实测观测序列（附真机证据引用）。"
-        if origin == "real_hardware_measurement"
-        else (
-            "内置教学/模拟录制观测序列（用于算法与离线重放核验，不等同于真实硬件实测）。"
-            if origin == "simulated_recording"
-            else "录制数据观测序列（尚未附真机采集证明，不得标为已真机实测）。"
-        )
-    )
-    catalog: dict[str, str] = {
-        "measured": measured_desc,
-        "fitted": "基于拟合区间参数估计得到的模型拟合输出与拟合残差（仅反映拟合段）。",
-        "holdout_prediction": "在未参与拟合的独立留出区间上的前向预测输出与验证残差。",
-        "control_simulation": (
-            "基于已验证模型与离散并联 PID 约定的闭环控制仿真预测（非实测，不写硬件）。"
-        ),
-    }
-    return {layer: catalog[layer] for layer in layers if layer in catalog}
+    return build_layer_descriptions(origin, layers)
 
 
 def _extract_run_snapshots(

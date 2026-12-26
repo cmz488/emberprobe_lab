@@ -17,12 +17,16 @@ from emberlab._report_verify_checks import (
     fail_check,
     record_numeric_check,
     to_float_array,
+    verify_baseline_only_table,
+    verify_candidate_row_extended,
     verify_config_snapshot_consistency,
     verify_damping_chain_provenance,
     verify_damping_physical_damping,
     verify_first_order_chain_provenance,
+    verify_holdout_overlap_consistency,
     verify_holdout_thresholds_and_gate,
     verify_pid_entry_grid_and_resimulate,
+    verify_required_retests,
 )
 from emberlab.damping import evaluate_free_decay
 from emberlab.identification import FirstOrderModel, simulate_first_order_zoh
@@ -337,6 +341,9 @@ def _verify_damping_holdout(
     if not isinstance(hv, Mapping):
         return fail_check(checks, mismatches, "damping.holdout", "metrics", "holdout 格式非法。")
     if not isinstance(hv.get("metrics"), Mapping):
+        ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
+            hv, "damping.holdout", checks, mismatches
+        )
         if hv.get("status") == "validated":
             return fail_check(
                 checks,
@@ -345,7 +352,7 @@ def _verify_damping_holdout(
                 "metrics",
                 "validated 但缺少 metrics。",
             )
-        return True
+        return ov_ok
 
     ts = to_float_array(hv.get("timestamps"))
     y_meas = to_float_array(hv.get("measured_output"))
@@ -789,6 +796,9 @@ def _verify_first_order_holdout(
             checks, mismatches, "holdout.type", "metrics", "holdout_validation 非法。"
         )
     if not isinstance(hv.get("metrics"), Mapping):
+        ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
+            hv, "first_order.holdout", checks, mismatches
+        )
         if hv.get("status") == "validated" or hv.get("ready_for_tuning") or ready:
             return fail_check(
                 checks,
@@ -797,7 +807,7 @@ def _verify_first_order_holdout(
                 "gate",
                 "留出验证缺少 metrics，却声称 validated 或放行整定。",
             )
-        return True
+        return ov_ok
 
     ts = to_float_array(hv.get("timestamps"))
     u_meas = to_float_array(hv.get("measured_input"))
@@ -882,8 +892,9 @@ def _compare_candidate_row(
     tol: ReplayToleranceConfig,
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
+    raw_entry: Mapping[str, Any] | None = None,
 ) -> tuple[bool, bool]:
-    """比对单个候选表行的控制器参数、单位、指标与排名，返回 (metrics_ok, ranking_ok)。"""
+    """比对单个候选表行的控制器参数、单位、全量指标、状态、说明与排名。"""
     cid = str(row.get("candidate_id") or "")
     metrics_ok = True
     ranking_ok = True
@@ -908,13 +919,13 @@ def _compare_candidate_row(
                 f"候选 {cid} 增益单位 {unit_key} 不一致。",
             )
 
-    if bool(row.get("feasible")) != bool(recomp.feasible):
+    if row.get("feasible") is not bool(recomp.feasible):
         ranking_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.feasible",
             "ranking",
-            f"候选 {cid} 可行性不一致（报告={row.get('feasible')}，复算={recomp.feasible}）。",
+            f"候选 {cid} 可行性不一致（报告={row.get('feasible')!r}，复算={recomp.feasible}）。",
         )
     if row.get("rank") != recomp.rank or row.get("rank_with_baseline") != recomp.rank_with_baseline:
         ranking_ok = fail_check(
@@ -925,7 +936,7 @@ def _compare_candidate_row(
             f"候选 {cid} 排名不一致（报告 rank={row.get('rank')}/{row.get('rank_with_baseline')}，"
             f"复算={recomp.rank}/{recomp.rank_with_baseline}）。",
         )
-    if bool(row.get("beats_baseline", False)) != bool(recomp.beats_baseline):
+    if row.get("beats_baseline") is not bool(recomp.beats_baseline):
         ranking_ok = fail_check(
             checks,
             mismatches,
@@ -959,15 +970,20 @@ def _compare_candidate_row(
         metrics_ok = metrics_ok and passed
 
     recomp_settled = rm.settled if rm else False
-    if bool(row.get("settled")) != bool(recomp_settled):
+    if row.get("settled") is not bool(recomp_settled):
         metrics_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.settled",
             "metrics",
-            f"候选 {cid} 稳定入带标记不一致（报告={row.get('settled')}，复算={recomp_settled}）。",
+            f"候选 {cid} 稳定入带标记不一致（报告={row.get('settled')!r}，"
+            f"复算={recomp_settled}）。",
         )
-    return (metrics_ok, ranking_ok)
+
+    ext_m_ok, ext_r_ok = verify_candidate_row_extended(
+        row, recomp, raw_entry, tol, checks, mismatches
+    )
+    return (metrics_ok and ext_m_ok, ranking_ok and ext_r_ok)
 
 
 def _verify_pid_baseline_only(
@@ -1039,21 +1055,10 @@ def _verify_pid_baseline_only(
             )
             and ok
         )
-    table = payload.get("candidate_table")
-    if isinstance(table, Sequence) and len(table) == 1 and isinstance(table[0], Mapping):
-        for gain_key in ("kp", "ki", "kd"):
-            ok = (
-                record_numeric_check(
-                    checks,
-                    mismatches,
-                    check_id=f"pid.baseline.table.{gain_key}",
-                    category="metrics",
-                    expected=table[0].get(gain_key),
-                    observed=getattr(sim.controller, gain_key),
-                    tol=tol,
-                )
-                and ok
-            )
+    ok = (
+        verify_baseline_only_table(payload, sim, recomp, plant_model, tol, checks, mismatches)
+        and ok
+    )
     return ok
 
 
@@ -1285,6 +1290,13 @@ def _verify_pid_tuning_and_ranking(
             f"复算={summary.best_feasible_candidate_id}）。",
         )
 
+    raw_by_id: dict[str, Mapping[str, Any]] = {
+        str(base_entry.get("candidate_id") or "baseline"): base_entry
+    }
+    for item in raw_cands:
+        if isinstance(item, Mapping) and isinstance(item.get("candidate_id"), str):
+            raw_by_id[item["candidate_id"]] = item
+
     recomp_by_id = {summary.baseline.candidate_id: summary.baseline}
     for cand in summary.candidates:
         recomp_by_id[cand.candidate_id] = cand
@@ -1301,16 +1313,27 @@ def _verify_pid_tuning_and_ranking(
         )
         return (False, False)
 
-    for row in table_rows:
+    seen_cids: set[str] = set()
+    for idx, row in enumerate(table_rows):
         if not isinstance(row, Mapping):
-            continue
-        cid = str(row.get("candidate_id") or "")
-        if cid not in recomp_by_id:
             ranking_ok = fail_check(
-                checks, mismatches, f"pid.{cid}.exists", "ranking", f"候选表包含未知 ID：{cid}"
+                checks, mismatches, f"pid.table.row_{idx}", "ranking", f"候选表第 {idx} 行非字典。"
             )
             continue
-        m_ok, r_ok = _compare_candidate_row(row, recomp_by_id[cid], tol, checks, mismatches)
+        cid = str(row.get("candidate_id") or "")
+        if cid not in recomp_by_id or cid in seen_cids:
+            ranking_ok = fail_check(
+                checks,
+                mismatches,
+                f"pid.{cid}.exists",
+                "ranking",
+                f"候选表包含未知或重复 ID：{cid}",
+            )
+            continue
+        seen_cids.add(cid)
+        m_ok, r_ok = _compare_candidate_row(
+            row, recomp_by_id[cid], tol, checks, mismatches, raw_entry=raw_by_id.get(cid)
+        )
         metrics_ok = metrics_ok and m_ok
         ranking_ok = ranking_ok and r_ok
 
@@ -1724,13 +1747,14 @@ def _resolve_verification_verdict(
     passed: bool,
     replay_verified: bool | None,
     has_required_retests: bool,
+    evidence_incomplete: bool = False,
 ) -> ReportVerificationVerdict:
-    """汇总数值、排序、图表与重放结果对应的最终复核结论。"""
+    """汇总数值、排序、图表、证据完备性与重放结果对应的最终复核结论。"""
     if replay_verified is False:
         return "replay_failed"
     if not passed:
         return "mismatch"
-    if has_required_retests:
+    if has_required_retests or evidence_incomplete:
         return "incomplete_evidence"
     return "verified"
 
@@ -1765,7 +1789,12 @@ def _verify_payload_core(
     checks: list[ReportVerificationCheck] = list(pre_checks)
     mismatches: list[str] = list(pre_mismatches)
     origin, hw_measured = check_evidence_anti_spoofing(payload, checks, mismatches)
-    check_evidence_layers_consistency(payload, checks, mismatches)
+    check_evidence_layers_consistency(
+        payload, checks, mismatches, origin=origin, hw_measured=hw_measured
+    )
+    derived_retests = verify_required_retests(
+        payload, origin=origin, hw_measured=hw_measured, checks=checks, mismatches=mismatches
+    )
     verify_config_snapshot_consistency(payload, checks, mismatches)
 
     ranking_ok: bool | None = None
@@ -1787,14 +1816,21 @@ def _verify_payload_core(
         and (replay_verified is not False)
     )
 
-    retests = _parse_existing_retests(payload)
+    retests = list(_merge_retests(_parse_existing_retests(payload), derived_retests))
     if replay_ref is not None:
         retests = list(_merge_retests(retests, _retest_from_replay_ref(replay_ref)))
     has_req_retest = any(item.priority == "required" for item in retests)
+    rep_status = str(payload.get("status") or "")
+    evidence_incomplete = (
+        not hw_measured
+        or origin != "real_hardware_measurement"
+        or rep_status in ("failed", "blocked", "unvalidated", "partial")
+    )
     verdict = _resolve_verification_verdict(
         passed=passed,
         replay_verified=replay_verified,
         has_required_retests=has_req_retest,
+        evidence_incomplete=evidence_incomplete,
     )
     summary = (
         f"离线复核完成（verdict={verdict}，passed={passed}）："

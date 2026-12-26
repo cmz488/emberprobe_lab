@@ -1367,3 +1367,157 @@ def test_review_round2_five_adversarial_defects(tmp_path: Path) -> None:
     d5c = json.loads(json.dumps(pid_doc))
     d5c["pid_tuning"]["resolved_objective_scales"]["iae"] = 99999.0
     assert emberlab.verify_first_order_pid_report(d5c).passed is False
+
+
+def _assert_pid_mutation_rejected(base_doc: dict[str, object], mutate_fn: object) -> None:
+    """深拷贝一阶 PID 报告字典、施加篡改并断言离线复核拒绝。"""
+    doc = json.loads(json.dumps(base_doc))
+    assert callable(mutate_fn)
+    mutate_fn(doc)
+    res = emberlab.verify_first_order_pid_report(doc)
+    assert res.passed is False
+    assert res.verdict == "mismatch"
+
+
+def test_review_round3_five_residual_tamper_defects() -> None:
+    """回归覆盖第三轮独立复审全部 5 组残余离线复核缺口。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=8)
+    pid_doc = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    ).to_dict()
+    assert emberlab.verify_first_order_pid_report(pid_doc).passed is True
+
+    damp_doc = emberlab.build_damping_report(_build_sample_damping_estimation()).to_dict()
+    assert emberlab.verify_damping_report(damp_doc).passed is True
+
+    # 1) 证据层双向一致、layer_descriptions、防误导声明与 unverified_evidence 校验。
+    for bad_layers in (
+        [],
+        ["measured"],
+        ["fitted", "holdout_prediction", "control_simulation"],
+        ["measured", "fitted", "holdout_prediction"],
+        ["measured", "fitted", "holdout_prediction", "control_simulation", "bogus"],
+        ["measured", "measured", "fitted", "holdout_prediction", "control_simulation"],
+    ):
+        _assert_pid_mutation_rejected(
+            pid_doc,
+            lambda d, ly=bad_layers: d["evidence"].__setitem__("evidence_layers_present", ly),
+        )
+    _assert_pid_mutation_rejected(
+        pid_doc, lambda d: d["evidence"].__setitem__("layer_descriptions", {})
+    )
+    _assert_pid_mutation_rejected(
+        pid_doc, lambda d: d["evidence"]["layer_descriptions"].__setitem__("fitted", "   ")
+    )
+    _assert_pid_mutation_rejected(
+        pid_doc,
+        lambda d: d["evidence"]["layer_descriptions"].__setitem__("fitted", "篡改为真实硬件实测"),
+    )
+    _assert_pid_mutation_rejected(
+        pid_doc,
+        lambda d: d["evidence"].__setitem__(
+            "simulation_not_equal_measurement_notice", "可以当作实测"
+        ),
+    )
+    _assert_pid_mutation_rejected(
+        pid_doc, lambda d: d["evidence"].__setitem__("unverified_evidence", [])
+    )
+
+    damp_empty_layers = json.loads(json.dumps(damp_doc))
+    damp_empty_layers["evidence"]["evidence_layers_present"] = []
+    assert emberlab.verify_damping_report(damp_empty_layers).passed is False
+
+    # 2) 清空或降级 retest_requirements 不得伪造 verdict='verified'，须拦截并保留推导补测项。
+    doc_no_retest = json.loads(json.dumps(pid_doc))
+    doc_no_retest["retest_requirements"] = []
+    res_no_retest = emberlab.verify_first_order_pid_report(doc_no_retest)
+    assert res_no_retest.passed is False
+    assert res_no_retest.verdict == "mismatch"
+    assert any(
+        r.code == "plant_real_hardware_measurement" for r in res_no_retest.retest_requirements
+    )
+
+    doc_downgrade = json.loads(json.dumps(pid_doc))
+    doc_downgrade["retest_requirements"][0]["priority"] = "recommended"
+    assert emberlab.verify_first_order_pid_report(doc_downgrade).passed is False
+
+    # 3) 可选阈值类型校验 + threshold_checks 多余/重复项拦截（删除 min_r2 但留 r2 项或改字符串）。
+    def _set_both_opt(d: dict[str, object], key: str, val: object) -> None:
+        d["holdout_validation"]["thresholds"][key] = val  # type: ignore[index]
+        d["reproducibility"]["config_snapshot"]["holdout_thresholds"][key] = val  # type: ignore[index]
+
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _set_both_opt(d, "min_r2", None))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _set_both_opt(d, "min_r2", "bad"))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _set_both_opt(d, "min_dynamic_std", "bad"))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _set_both_opt(d, "max_abs_error", -1.0))
+    _assert_pid_mutation_rejected(
+        pid_doc,
+        lambda d: d["holdout_validation"]["threshold_checks"].append(
+            dict(d["holdout_validation"]["threshold_checks"][0])
+        ),
+    )
+
+    # 4) 重叠泄漏报告翻转 overlap 布尔为 False 但保留区间与 reasons 必须拦截。
+    cmap = _thermal_channel_map()
+    fit_ds = emberlab.load_recording(emberlab.sample_thermal_step_fit_recording_path())
+    fit_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="overlap-r3")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    ov_ident = fit_run.identify_first_order(fit_io)
+    ov_val = fit_run.validate_model(
+        ov_ident,
+        fit_io,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=0.6, max_abs_bias=0.25, unit="degC", source="preregistered://overlap-r3"
+        ),
+    )
+    ov_doc = emberlab.build_first_order_pid_report(ov_ident, holdout_validation=ov_val).to_dict()
+    assert emberlab.verify_first_order_pid_report(ov_doc).passed is True
+    ov_flip = json.loads(json.dumps(ov_doc))
+    ov_flip["holdout_validation"]["overlap"]["overlap_detected"] = False
+    ov_flip["holdout_validation"]["overlap"]["leakage_detected"] = False
+    assert emberlab.verify_first_order_pid_report(ov_flip).passed is False
+
+    # 5a) 仅基线路径候选表全字段校验。
+    base_only_doc = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_baseline=tuning.baseline.simulation
+    ).to_dict()
+    assert emberlab.verify_first_order_pid_report(base_only_doc).passed is True
+    base_row = base_only_doc["candidate_table"][0]
+    for field, bad_val in (
+        ("feasible", not base_row["feasible"]),
+        ("rank", 99),
+        ("rank_with_baseline", 99),
+        ("iae", 123456.0),
+        ("settled", not base_row["settled"]),
+        ("elimination_reasons", ["伪造"]),
+        ("beats_baseline", True),
+        ("improvement_summary", "伪造改进"),
+    ):
+        _assert_pid_mutation_rejected(
+            base_only_doc,
+            lambda d, k=field, v=bad_val: d["candidate_table"][0].__setitem__(k, v),
+        )
+
+    # 5b) 完整整定路径候选表扩展字段校验（文本/状态/目标值/违约/淘汰原因）。
+    for field, bad_val in (
+        ("elimination_reasons", ["伪造淘汰"]),
+        ("constraint_violations", [{"code": "fake"}]),
+        ("generation_stage", "forged_stage"),
+        ("simulation_status", "failed"),
+        ("stability_status", "unstable"),
+        ("settling_status_reason", "forged_reason"),
+        ("improvement_summary", "伪造显著更优"),
+        ("is_baseline", True),
+        ("objective_values", {"iae": 99999.0}),
+        ("metric_deltas_vs_baseline", {"iae": -99999.0}),
+    ):
+        _assert_pid_mutation_rejected(
+            pid_doc,
+            lambda d, k=field, v=bad_val: d["candidate_table"][1].__setitem__(k, v),
+        )
