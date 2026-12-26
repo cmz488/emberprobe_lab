@@ -38,10 +38,14 @@
 
 ## 5. 跨平台 CI 验证记录
 
-- 合并 T19 前代码提交 `460b8b1cc9ea0daa3c0ad5651776e6e6c3aaea66`（PR `#42`）四项检查全绿：
-  - `push` [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497)：`ubuntu-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846398) / `windows-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846013)（双平台 `332 passed, 4 skipped`）
-  - `pull_request` [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661)：`ubuntu-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856481) / `windows-latest` [SUCCESS](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856192)（双平台 `332 passed, 4 skipped`）
-- 合并 `origin/main`（`42ba5f2`，T19）后本次提交的四项双平台 CI 结果待推送跑完后回填。
+以下 GitHub Actions 跨平台全量验证对应合并 `origin/main`（`42ba5f2`，含 T19）后的代码提交 `2354f600db7ab7259800025883039b63b5c50e33`（PR `#42`，四项检查全绿；后续提交仅同步本节 CI 链接）：
+
+| 触发事件 | 运行链接 | `ubuntu-latest` | `windows-latest` | 覆盖结果 |
+| --- | --- | --- | --- | --- |
+| `push` | [Run 51898413874](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874) | [SUCCESS (Job 160455910275)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910275) | [SUCCESS (Job 160455910024)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898413874/job/160455910024) | 双平台 `ruff`、`pytest`（含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
+| `pull_request` | [Run 51898418116](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116) | [SUCCESS (Job 160455922948)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922948) | [SUCCESS (Job 160455922609)](https://github.com/cmz488/emberprobe_lab/actions/runs/51898418116/job/160455922609) | 双平台 `ruff`、`pytest`（含 T13/T14/T15/T17/T18/T19 全量与 MCP+T18 边界回归）与 `smoke_install_and_doctor.py` 全绿 |
+
+（注：合并 T19 前 `460b8b1` 的双平台四项全绿记录为 [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497) 与 [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661)。）
 
 ## 6. 复现命令
 
