@@ -33,9 +33,74 @@ jobs:
       - name: Run install and doctor smoke test
         run: uv run --locked python scripts/smoke_install_and_doctor.py --output artifacts/smoke-${{ matrix.os }}.json
 
+      - name: Run T24 cross-platform install, start and fixed-recording replay
+        run: uv run --locked python scripts/verify_cross_platform_t24.py --output artifacts/t24-replay-${{ matrix.os }}.json
+
       - name: Upload smoke result artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: t01-smoke-${{ matrix.os }}
           path: artifacts/smoke-${{ matrix.os }}.json
+
+      - name: Upload T24 cross-platform replay artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t24-replay-${{ matrix.os }}
+          path: artifacts/t24-replay-${{ matrix.os }}.json
+
+  cross-platform-evidence-review:
+    needs: [test-and-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --locked
+
+      - name: Download Linux T24 replay artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: t24-replay-ubuntu-latest
+          path: artifacts
+
+      - name: Download Windows T24 replay artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: t24-replay-windows-latest
+          path: artifacts
+
+      - name: Compare Linux and Windows fixed-recording replays and build A1-A14 report
+        run: >-
+          uv run --locked python scripts/verify_release_evidence_t24.py
+          --linux artifacts/t24-replay-ubuntu-latest.json
+          --windows artifacts/t24-replay-windows-latest.json
+          --bundle-output artifacts/t24-v0.1-evidence-bundle.json
+          --output artifacts/t24-v0.1-evidence-report.json
+          --markdown artifacts/t24-v0.1-evidence-report.md
+
+      - name: Verify release evidence bundle and enforce hardware gate
+        shell: bash
+        run: |
+          uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --json
+          if uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --require-release-ready --json; then
+            echo "ERROR: release gate unexpectedly passed without real hardware verification" >&2
+            exit 1
+          fi
+
+      - name: Upload T24 cross-platform summary artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t24-cross-platform-summary
+          path: |
+            artifacts/t24-v0.1-evidence-bundle.json
+            artifacts/t24-v0.1-evidence-report.json
+            artifacts/t24-v0.1-evidence-report.md
