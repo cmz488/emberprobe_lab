@@ -2223,27 +2223,6 @@ class BridgeContinuationTracker:
             raise ValueError(f"恢复批次 batch_seq={batch.batch_seq} 复用了历史游标 {batch_cursor}")
         return (key, digest, batch_cursor)
 
-    def _mark_gap_head_batch(
-        self, batch: Batch, batch_cursor: str, gap_boundary: SessionBoundary | None
-    ) -> tuple[Batch, str]:
-        """为同会话显式跳缺口后的首条批次补齐 discontinuous 标记与摘要。"""
-        if batch.discontinuous:
-            return (batch, batch_payload_signature(batch, self._subscription.channels))
-        reason = gap_boundary.reason if gap_boundary is not None else "latest_gap_skipped"
-        marked = Batch(
-            batch_seq=batch.batch_seq,
-            session_id=batch.session_id,
-            samples=batch.samples,
-            received_at=batch.received_at,
-            discontinuous=True,
-            boundary_reason=batch.boundary_reason or reason,
-            subscription_id=batch.subscription_id or self._subscription.subscription_id,
-            cursor=batch_cursor,
-            clock_source=batch.clock_source or self._subscription.session.clock_source,
-            time_unit=batch.time_unit or self._subscription.session.time_unit,
-        )
-        return (marked, batch_payload_signature(marked, self._subscription.channels))
-
     def commit_recovered_batches(
         self,
         batches: Sequence[Batch],
@@ -2252,7 +2231,7 @@ class BridgeContinuationTracker:
         gap_boundary: SessionBoundary | None = None,
         pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
     ) -> tuple[Batch, ...]:
-        """在显式策略（Complete 补读或同会话 Latest 跳缺口）下原子提交恢复批次并推进游标链。"""
+        """在显式策略（Complete 补读或同会话 Latest 跳缺口）下原子提交原始恢复批次并推进游标链。"""
         if self._state not in ("active", "resubscribe_required"):
             raise ValueError(
                 f"当前续读状态为 {self._state}，会话或历史已失效，必须经人工确认后开启新分段"
@@ -2280,14 +2259,12 @@ class BridgeContinuationTracker:
             if checked is None:
                 continue
             key, digest, batch_cursor = checked
-            effective = batch
-            if is_gap_head:
-                effective, digest = self._mark_gap_head_batch(batch, batch_cursor, gap_boundary)
+            # 保留上游原始批次与原始载荷摘要，断点标记通过 gap_boundary 单独记录。
             staged_digests[key] = digest
             staged_ranks[batch_cursor] = next_rank
             next_rank += 1
-            highest = effective.batch_seq
-            staged_items.append((key, digest, effective, batch_cursor))
+            highest = batch.batch_seq
+            staged_items.append((key, digest, batch, batch_cursor))
 
         candidate_batches = tuple(item[2] for item in staged_items)
         if pre_commit_check is not None and candidate_batches:

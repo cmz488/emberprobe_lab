@@ -863,6 +863,49 @@ def _batch_has_missing_samples(batch: Batch) -> bool:
     return any(sample.missing for sample in batch.samples)
 
 
+def _take_contiguous_run(
+    batches: Sequence[Batch],
+    start_idx: int,
+    first_seq: int,
+) -> tuple[tuple[Batch, ...], int, int]:
+    """从 start_idx 起顺序切出连续递增批次段，返回 (run, last_seq, next_idx)。"""
+    run: list[Batch] = []
+    expected = first_seq
+    idx = start_idx
+    while idx < len(batches) and batches[idx].batch_seq == expected:
+        run.append(batches[idx])
+        expected += 1
+        idx += 1
+    return (tuple(run), expected - 1, idx)
+
+
+def _split_seq_gap_candidates(
+    candidates: Sequence[Batch],
+    highest: int | None,
+) -> tuple[tuple[Batch, ...], tuple[tuple[tuple[int, int], tuple[Batch, ...]], ...]]:
+    """将含跳号的候选页拆分为跳号前连续前缀与有序 (缺口闭区间, 连续后继批次段) 列表。"""
+    fresh = [b for b in candidates if highest is None or b.batch_seq > highest]
+    if not fresh:
+        return ((), ())
+
+    if highest is None:
+        prefix, cursor_seq, idx = _take_contiguous_run(fresh, 0, fresh[0].batch_seq)
+    else:
+        prefix, cursor_seq, idx = _take_contiguous_run(fresh, 0, highest + 1)
+
+    gap_runs: list[tuple[tuple[int, int], tuple[Batch, ...]]] = []
+    while idx < len(fresh):
+        next_batch = fresh[idx]
+        if next_batch.batch_seq <= cursor_seq:
+            raise ValueError(
+                f"候选页批次序号 {next_batch.batch_seq} 倒退于已推进序号 {cursor_seq}"
+            )
+        gap_range = (cursor_seq + 1, next_batch.batch_seq - 1)
+        run, cursor_seq, idx = _take_contiguous_run(fresh, idx, next_batch.batch_seq)
+        gap_runs.append((gap_range, run))
+    return (prefix, tuple(gap_runs))
+
+
 def _validate_seq_backfill_batches(
     page: BridgeHistoryQueryPage,
     start_seq: int,
@@ -1243,34 +1286,20 @@ class _ManagedTask:
         batch: Batch,
         extra_boundary: SessionBoundary | None,
     ) -> tuple[Batch, SessionBoundary | None]:
-        """将同会话游标过期跳过后的待挂断点标记落到恢复后的首条批次上。"""
+        """以独立边界对象记录跳缺口断点，不篡改上游原始 Batch 及其幂等重传摘要。"""
         if self.pending_gap_boundary_reason is None:
             return (batch, extra_boundary)
         reason = self.pending_gap_boundary_reason
         self.pending_gap_boundary_reason = None
-        marked = batch
-        if not batch.discontinuous:
-            marked = Batch(
-                batch_seq=batch.batch_seq,
-                session_id=batch.session_id,
-                samples=batch.samples,
-                received_at=batch.received_at,
-                discontinuous=True,
-                boundary_reason=batch.boundary_reason or reason,
-                subscription_id=batch.subscription_id,
-                cursor=batch.cursor,
-                clock_source=batch.clock_source,
-                time_unit=batch.time_unit,
-            )
-        first_ts, _ = _batch_time_bounds(marked)
+        first_ts, _ = _batch_time_bounds(batch)
         boundary = extra_boundary or SessionBoundary(
             kind="discontinuous",
             timestamp=first_ts,
-            received_at=marked.received_at,
+            received_at=batch.received_at,
             reason=reason,
-            batch_seq=marked.batch_seq,
+            batch_seq=batch.batch_seq,
         )
-        return (marked, boundary)
+        return (batch, boundary)
 
     def ingest_batch(
         self,
@@ -2266,173 +2295,48 @@ class LiveStreamTaskCoordinator:
         events: dict[str, list[GapEventRecord]],
         now_mono: float,
     ) -> RecoveryConfirmationRequest | None:
-        """处置 BATCH_SEQ_GAP 缺口：按各任务策略执行 Stop/Complete/Latest 并同步底层游标。"""
+        """处置同页前缀与跳号段：先原子提交前缀，再按缺口段先提交底层流后更新各任务。"""
         candidates = step.gap_candidate_batches
-        highest = self._stream.live_source.tracker.highest_accepted_seq
-        if not candidates or highest is None:
+        if not candidates:
             return None
+        highest = self._stream.live_source.tracker.highest_accepted_seq
+        prefix, gap_runs = _split_seq_gap_candidates(candidates, highest)
 
-        start_seq = highest + 1
-        end_seq = candidates[0].batch_seq - 1
-        seq_range = (start_seq, end_seq)
-        first_cand_ts, _ = _batch_time_bounds(candidates[0])
-        shared_backfilled: tuple[Batch, ...] | None = None
-        any_latest_skipped = False
-        latest_boundary: SessionBoundary | None = None
-
-        for task in self._tasks.values():
-            if task.state != "running":
-                continue
-            gap_id = f"gap-{uuid.uuid4().hex[:10]}"
-            gap_time = (
-                (task.last_sample_time, first_cand_ts)
-                if (task.last_sample_time is not None and first_cand_ts is not None)
-                else None
-            )
-            if task.config.gap_policy == "stop":
-                reason = f"检测到批次序号缺口 [{start_seq}, {end_seq}]，Stop 策略立即暂停。"
-                task.pause("gap_detected", reason)
-                evt = GapEventRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="batch_seq_gap",
-                    policy="stop",
-                    batch_size=task.config.batch_size,
-                    resolution="paused_stop_policy",
-                    missing_seq_range=seq_range,
-                    time_range=gap_time,
-                    missing_sample_count=None,
-                    reason=reason,
-                    recorded_at=_utc_now_iso(),
-                )
-                task.record_gap_event(evt)
-                self._collect_gap(events, task.task_id, evt)
-                continue
-
-            if task.config.gap_policy == "latest":
-                any_latest_skipped = True
-                discarded = self._discard_partial_pending(task)
-                reason = f"Latest 策略显式跳过缺失批次 [{start_seq}, {end_seq}]。"
-                skip = SkippedRangeRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="batch_seq_gap",
-                    from_cursor=self._stream.current_cursor,
-                    to_cursor=candidates[0].cursor,
-                    missing_seq_range=seq_range,
-                    discarded_pending_seqs=discarded,
-                    time_range=gap_time,
-                    missing_sample_count=None,
-                    reason=reason,
-                    detected_at=_utc_now_iso(),
-                )
-                evt = GapEventRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="batch_seq_gap",
-                    policy="latest",
-                    batch_size=task.config.batch_size,
-                    resolution="skipped",
-                    missing_seq_range=seq_range,
-                    time_range=gap_time,
-                    missing_sample_count=None,
-                    skipped_range=skip,
-                    reason=reason,
-                    recorded_at=_utc_now_iso(),
-                )
-                task.record_gap_event(evt)
-                self._collect_gap(events, task.task_id, evt)
-                latest_boundary = SessionBoundary(
-                    kind="discontinuous",
-                    timestamp=first_cand_ts,
-                    received_at=candidates[0].received_at,
-                    reason=f"latest_skipped_seq_{start_seq}_{end_seq}",
-                    batch_seq=candidates[0].batch_seq,
-                )
-                self._ingest_seq_gap_candidates_for_latest(
-                    task,
-                    candidates,
-                    boundary=latest_boundary,
-                    produced=produced,
-                    now_mono=now_mono,
-                )
-                continue
-
-            triggered, backfilled = self._resolve_complete_seq_gap(
-                task,
-                gap_id=gap_id,
-                seq_range=seq_range,
-                gap_time=gap_time,
-                candidates=candidates,
+        if prefix:
+            self._stream.commit_recovered_batches(prefix, allow_gap=False)
+            triggered = self._deliver_batches(
+                prefix,
                 produced=produced,
                 events=events,
                 now_mono=now_mono,
             )
             if triggered is not None:
                 return triggered
-            if backfilled is not None and shared_backfilled is None:
-                shared_backfilled = backfilled
 
-        if shared_backfilled is not None:
-            self._stream.commit_recovered_batches(
-                shared_backfilled + candidates,
-                allow_gap=False,
+        for gap_range, run in gap_runs:
+            triggered = self._process_one_seq_gap_run(
+                gap_range,
+                run,
+                produced=produced,
+                events=events,
+                now_mono=now_mono,
             )
-        elif any_latest_skipped and latest_boundary is not None:
-            self._stream.commit_recovered_batches(
-                candidates,
-                allow_gap=True,
-                gap_boundary=latest_boundary,
-            )
+            if triggered is not None:
+                return triggered
         return None
 
-    def _ingest_seq_gap_candidates_for_latest(
+    def _plan_complete_seq_backfill(
         self,
         task: _ManagedTask,
-        candidates: Sequence[Batch],
-        *,
-        boundary: SessionBoundary,
-        produced: dict[str, list[TaskResultRecord]],
-        now_mono: float,
-    ) -> None:
-        """为 Latest 任务写入跳过缺口后的最新批次，首批显式附带断点标记。"""
-        for idx, batch in enumerate(candidates):
-            marked = batch
-            if idx == 0 and not batch.discontinuous:
-                marked = Batch(
-                    batch_seq=batch.batch_seq,
-                    session_id=batch.session_id,
-                    samples=batch.samples,
-                    received_at=batch.received_at,
-                    discontinuous=True,
-                    boundary_reason=batch.boundary_reason or boundary.reason,
-                    subscription_id=batch.subscription_id,
-                    cursor=batch.cursor,
-                    clock_source=batch.clock_source,
-                    time_unit=batch.time_unit,
-                )
-            res = task.ingest_batch(
-                marked,
-                stream=self._stream,
-                upstream_has_more=self._upstream_has_more,
-                now_mono=now_mono,
-                extra_boundary=boundary if idx == 0 else None,
-            )
-            self._collect_results(produced, task.task_id, res)
-
-    def _resolve_complete_seq_gap(
-        self,
-        task: _ManagedTask,
-        *,
-        gap_id: str,
         seq_range: tuple[int, int],
         gap_time: tuple[float, float] | None,
-        candidates: Sequence[Batch],
-        produced: dict[str, list[TaskResultRecord]],
-        events: dict[str, list[GapEventRecord]],
-        now_mono: float,
-    ) -> tuple[RecoveryConfirmationRequest | None, tuple[Batch, ...] | None]:
-        """Complete 策略针对 BATCH_SEQ_GAP 查询历史补读并在补齐后按序提交。"""
+    ) -> tuple[
+        RecoveryConfirmationRequest | None,
+        LiveHistoryQueryResult,
+        tuple[Batch, ...] | None,
+        str | None,
+    ]:
+        """只读查询并校验 Complete 任务针对 seq_range 的历史补读结果，不提前修改任务状态。"""
         start_seq, end_seq = seq_range
         hq = self._query_history(
             channels=tuple(task.active_channels.keys()),
@@ -2441,24 +2345,72 @@ class LiveStreamTaskCoordinator:
             max_batches=task.config.history_query_max_batches,
         )
         if not hq.ok or hq.page is None:
-            triggered = self._finalize_complete_backfill_failure(
-                task,
-                gap_id=gap_id,
-                gap_kind="batch_seq_gap",
-                req_seq_range=seq_range,
-                req_time_range=gap_time,
-                known_missing=None,
-                hq=hq,
-                fail_reason=(
-                    hq.outcome.reason if hq.outcome is not None else "历史补读查询失败"
-                ),
-                events=events,
-            )
-            return (triggered, None)
+            if hq.outcome is not None and hq.outcome.outcome_kind == "session_changed":
+                req = self._trigger_transition(
+                    "session_changed",
+                    reason=hq.outcome.reason,
+                    boundary=hq.outcome.boundary,
+                    expected_new_session_id=hq.outcome.current_session_id,
+                )
+                return (req, hq, None, hq.outcome.reason)
+            if hq.outcome is not None and hq.outcome.outcome_kind == "history_cleared":
+                req = self._trigger_transition(
+                    "history_cleared",
+                    reason=hq.outcome.reason,
+                    boundary=hq.outcome.boundary,
+                )
+                return (req, hq, None, hq.outcome.reason)
+            reason = hq.outcome.reason if hq.outcome is not None else "历史补读查询失败"
+            return (None, hq, None, reason)
 
         backfilled, check_err = _validate_seq_backfill_batches(hq.page, start_seq, end_seq)
         if check_err is not None:
-            triggered = self._finalize_complete_backfill_failure(
+            return (None, hq, None, check_err)
+        return (None, hq, backfilled, None)
+
+    def _deliver_run_to_task(
+        self,
+        task: _ManagedTask,
+        run: Sequence[Batch],
+        *,
+        produced: dict[str, list[TaskResultRecord]],
+        events: dict[str, list[GapEventRecord]],
+        now_mono: float,
+    ) -> RecoveryConfirmationRequest | None:
+        """按逐批缺失与断点语义向单个任务投递恢复后的后继批次段。"""
+        for batch in run:
+            if task.state != "running":
+                return None
+            has_gap = batch.discontinuous or _batch_has_missing_samples(batch)
+            triggered = self._deliver_batch_to_one_task(
+                task,
+                batch,
+                has_gap=has_gap,
+                produced=produced,
+                events=events,
+                now_mono=now_mono,
+            )
+            if triggered is not None:
+                return triggered
+        return None
+
+    def _apply_complete_seq_plan(
+        self,
+        task: _ManagedTask,
+        *,
+        gap_id: str,
+        seq_range: tuple[int, int],
+        gap_time: tuple[float, float] | None,
+        run: Sequence[Batch],
+        plan: tuple[LiveHistoryQueryResult, tuple[Batch, ...] | None, str | None],
+        produced: dict[str, list[TaskResultRecord]],
+        events: dict[str, list[GapEventRecord]],
+        now_mono: float,
+    ) -> RecoveryConfirmationRequest | None:
+        """应用已完成底层流提交后的 Complete 补读计划，并对后继批执行逐批缺失检查。"""
+        hq, backfilled, fail_reason = plan
+        if backfilled is None or hq.page is None:
+            return self._finalize_complete_backfill_failure(
                 task,
                 gap_id=gap_id,
                 gap_kind="batch_seq_gap",
@@ -2466,11 +2418,11 @@ class LiveStreamTaskCoordinator:
                 req_time_range=gap_time,
                 known_missing=None,
                 hq=hq,
-                fail_reason=check_err,
+                fail_reason=fail_reason or "历史补读失败",
                 events=events,
             )
-            return (triggered, None)
 
+        start_seq, end_seq = seq_range
         attempt = BackfillAttemptRecord(
             gap_id=gap_id,
             segment_id=task.segment_meta.segment_id,
@@ -2500,7 +2452,7 @@ class LiveStreamTaskCoordinator:
         task.record_gap_event(evt)
         self._collect_gap(events, task.task_id, evt)
 
-        for batch in backfilled + tuple(candidates):
+        for batch in backfilled:
             res = task.ingest_batch(
                 batch,
                 stream=self._stream,
@@ -2508,112 +2460,319 @@ class LiveStreamTaskCoordinator:
                 now_mono=now_mono,
             )
             self._collect_results(produced, task.task_id, res)
-        return (None, backfilled)
+        return self._deliver_run_to_task(
+            task, run, produced=produced, events=events, now_mono=now_mono
+        )
 
-    def _infer_cursor_expired_seq_range(
+    def _commit_seq_gap_stream(
         self,
-        step: LivePullStepResult,
-    ) -> tuple[int, int] | None:
-        """仅在游标格式与已接受序号可证明缺口范围时推算缺失序号区间，否则返回 None。"""
-        highest = self._stream.live_source.tracker.highest_accepted_seq
-        req_seq = highest if highest is not None else _parse_cursor_seq(step.outcome.cursor)
-        earliest_seq = _parse_cursor_seq(step.outcome.earliest_available_cursor)
-        if req_seq is None or earliest_seq is None or earliest_seq <= req_seq + 1:
+        *,
+        shared_backfilled: tuple[Batch, ...] | None,
+        any_latest: bool,
+        run: tuple[Batch, ...],
+        latest_boundary: SessionBoundary,
+    ) -> None:
+        """先原子提交底层实时流，确保提交失败前不修改任何任务状态或结果。"""
+        if shared_backfilled is not None:
+            combined = shared_backfilled + run
+            self._stream.commit_recovered_batches(combined, allow_gap=False)
+            for item in combined:
+                self._update_coordinator_segment_bounds(item)
+            return
+        if not any_latest:
+            return
+        self._stream.commit_recovered_batches(
+            run,
+            allow_gap=True,
+            gap_boundary=latest_boundary,
+        )
+        for item in run:
+            self._update_coordinator_segment_bounds(item)
+
+    def _apply_seq_gap_to_task(
+        self,
+        task: _ManagedTask,
+        *,
+        seq_range: tuple[int, int],
+        run: tuple[Batch, ...],
+        first_cand_ts: float | None,
+        from_cursor: str,
+        latest_reason: str,
+        complete_plans: Mapping[
+            str, tuple[LiveHistoryQueryResult, tuple[Batch, ...] | None, str | None]
+        ],
+        produced: dict[str, list[TaskResultRecord]],
+        events: dict[str, list[GapEventRecord]],
+        now_mono: float,
+    ) -> RecoveryConfirmationRequest | None:
+        """按单个任务的缺失策略应用已完成底层提交的缺口段处置结果。"""
+        start_seq, end_seq = seq_range
+        gap_id = f"gap-{uuid.uuid4().hex[:10]}"
+        gap_time = (
+            (task.last_sample_time, first_cand_ts)
+            if (task.last_sample_time is not None and first_cand_ts is not None)
+            else None
+        )
+        if task.config.gap_policy == "stop":
+            reason = f"检测到批次序号缺口 [{start_seq}, {end_seq}]，Stop 策略立即暂停。"
+            task.pause("gap_detected", reason)
+            evt = GapEventRecord(
+                gap_id=gap_id,
+                segment_id=task.segment_meta.segment_id,
+                gap_kind="batch_seq_gap",
+                policy="stop",
+                batch_size=task.config.batch_size,
+                resolution="paused_stop_policy",
+                missing_seq_range=seq_range,
+                time_range=gap_time,
+                missing_sample_count=None,
+                reason=reason,
+                recorded_at=_utc_now_iso(),
+            )
+            task.record_gap_event(evt)
+            self._collect_gap(events, task.task_id, evt)
             return None
-        return (req_seq + 1, earliest_seq - 1)
 
-    def _handle_cursor_expired(
+        if task.config.gap_policy == "latest":
+            discarded = self._discard_partial_pending(task)
+            reason = f"Latest 策略显式跳过缺失批次 [{start_seq}, {end_seq}]。"
+            skip = SkippedRangeRecord(
+                gap_id=gap_id,
+                segment_id=task.segment_meta.segment_id,
+                gap_kind="batch_seq_gap",
+                from_cursor=from_cursor,
+                to_cursor=run[0].cursor,
+                missing_seq_range=seq_range,
+                discarded_pending_seqs=discarded,
+                time_range=gap_time,
+                missing_sample_count=None,
+                reason=reason,
+                detected_at=_utc_now_iso(),
+            )
+            evt = GapEventRecord(
+                gap_id=gap_id,
+                segment_id=task.segment_meta.segment_id,
+                gap_kind="batch_seq_gap",
+                policy="latest",
+                batch_size=task.config.batch_size,
+                resolution="skipped",
+                missing_seq_range=seq_range,
+                time_range=gap_time,
+                missing_sample_count=None,
+                skipped_range=skip,
+                reason=reason,
+                recorded_at=_utc_now_iso(),
+            )
+            task.record_gap_event(evt)
+            self._collect_gap(events, task.task_id, evt)
+            task.pending_gap_boundary_reason = latest_reason
+            return self._deliver_run_to_task(
+                task, run, produced=produced, events=events, now_mono=now_mono
+            )
+
+        return self._apply_complete_seq_plan(
+            task,
+            gap_id=gap_id,
+            seq_range=seq_range,
+            gap_time=gap_time,
+            run=run,
+            plan=complete_plans[task.task_id],
+            produced=produced,
+            events=events,
+            now_mono=now_mono,
+        )
+
+    def _process_one_seq_gap_run(
         self,
-        step: LivePullStepResult,
+        seq_range: tuple[int, int],
+        run: tuple[Batch, ...],
         *,
         produced: dict[str, list[TaskResultRecord]],
         events: dict[str, list[GapEventRecord]],
         now_mono: float,
-    ) -> tuple[RecoveryConfirmationRequest | None, bool]:
-        """处置 CURSOR_EXPIRED 积压淘汰缺口：Stop 暂停、Complete 尝试补读、Latest 同会话跳缺口。"""
-        seq_range = self._infer_cursor_expired_seq_range(step)
-        outcome = step.outcome
-        need_resubscribe = False
+    ) -> RecoveryConfirmationRequest | None:
+        """对单个 (缺口区间, 连续后继段) 先规划补读、再原子提交底层流、最后更新各任务。"""
+        start_seq, end_seq = seq_range
+        first_cand_ts, _ = _batch_time_bounds(run[0])
+        running_tasks = [task for task in self._tasks.values() if task.state == "running"]
+        if not running_tasks:
+            return None
 
-        for task in self._tasks.values():
-            if task.state != "running":
-                continue
-            gap_id = f"gap-{uuid.uuid4().hex[:10]}"
-            if task.config.gap_policy == "stop":
-                reason = f"游标过期（{outcome.cursor}），Stop 策略立即暂停。"
-                task.pause("gap_detected", reason)
-                evt = GapEventRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="cursor_expired",
-                    policy="stop",
-                    batch_size=task.config.batch_size,
-                    resolution="paused_stop_policy",
-                    missing_seq_range=seq_range,
-                    missing_sample_count=outcome.missing_sample_count,
-                    reason=reason,
-                    recorded_at=_utc_now_iso(),
-                )
-                task.record_gap_event(evt)
-                self._collect_gap(events, task.task_id, evt)
-                continue
+        complete_plans: dict[
+            str, tuple[LiveHistoryQueryResult, tuple[Batch, ...] | None, str | None]
+        ] = {}
+        shared_backfilled: tuple[Batch, ...] | None = None
+        any_latest = any(task.config.gap_policy == "latest" for task in running_tasks)
 
-            if task.config.gap_policy == "latest":
-                need_resubscribe = True
-                discarded = self._discard_partial_pending(task)
-                reason = (
-                    f"Latest 策略跳过过期游标范围（{outcome.cursor} -> "
-                    f"{outcome.earliest_available_cursor or 'latest'}）。"
-                )
-                skip = SkippedRangeRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="cursor_expired",
-                    from_cursor=outcome.cursor,
-                    to_cursor=outcome.earliest_available_cursor or outcome.latest_available_cursor,
-                    missing_seq_range=seq_range,
-                    discarded_pending_seqs=discarded,
-                    missing_sample_count=outcome.missing_sample_count,
-                    reason=reason,
-                    detected_at=_utc_now_iso(),
-                )
-                evt = GapEventRecord(
-                    gap_id=gap_id,
-                    segment_id=task.segment_meta.segment_id,
-                    gap_kind="cursor_expired",
-                    policy="latest",
-                    batch_size=task.config.batch_size,
-                    resolution="skipped",
-                    missing_seq_range=seq_range,
-                    missing_sample_count=outcome.missing_sample_count,
-                    skipped_range=skip,
-                    reason=reason,
-                    recorded_at=_utc_now_iso(),
-                )
-                task.record_gap_event(evt)
-                self._collect_gap(events, task.task_id, evt)
-                task.pending_gap_boundary_reason = f"cursor_expired_skipped:{outcome.cursor}"
+        for task in running_tasks:
+            if task.config.gap_policy != "complete":
                 continue
+            gap_time = (
+                (task.last_sample_time, first_cand_ts)
+                if (task.last_sample_time is not None and first_cand_ts is not None)
+                else None
+            )
+            triggered, hq, backfilled, err_reason = self._plan_complete_seq_backfill(
+                task, seq_range, gap_time
+            )
+            if triggered is not None:
+                return triggered
+            complete_plans[task.task_id] = (hq, backfilled, err_reason)
+            if backfilled is not None and shared_backfilled is None:
+                shared_backfilled = backfilled
 
-            triggered, ok = self._resolve_complete_cursor_expired(
+        latest_reason = f"latest_skipped_seq_{start_seq}_{end_seq}"
+        latest_boundary = SessionBoundary(
+            kind="discontinuous",
+            timestamp=first_cand_ts,
+            received_at=run[0].received_at,
+            reason=latest_reason,
+            batch_seq=run[0].batch_seq,
+        )
+        from_cursor = self._stream.current_cursor
+        self._commit_seq_gap_stream(
+            shared_backfilled=shared_backfilled,
+            any_latest=any_latest,
+            run=run,
+            latest_boundary=latest_boundary,
+        )
+
+        for task in running_tasks:
+            triggered = self._apply_seq_gap_to_task(
                 task,
-                gap_id=gap_id,
                 seq_range=seq_range,
-                outcome_missing=outcome.missing_sample_count,
+                run=run,
+                first_cand_ts=first_cand_ts,
+                from_cursor=from_cursor,
+                latest_reason=latest_reason,
+                complete_plans=complete_plans,
                 produced=produced,
                 events=events,
                 now_mono=now_mono,
             )
             if triggered is not None:
-                return (triggered, False)
-            if ok:
-                need_resubscribe = True
+                return triggered
+        return None
 
-        if not need_resubscribe:
-            return (None, False)
+    def _cursor_expired_seq_bounds(
+        self,
+        step: LivePullStepResult,
+    ) -> tuple[int | None, int | None, int | None]:
+        """解析游标过期时的起始缺失序号、上游最早保留序号与最新保留序号。"""
+        highest = self._stream.live_source.tracker.highest_accepted_seq
+        req_seq = highest if highest is not None else _parse_cursor_seq(step.outcome.cursor)
+        start_seq = None if req_seq is None else req_seq + 1
+        earliest_seq = _parse_cursor_seq(step.outcome.earliest_available_cursor)
+        latest_seq = _parse_cursor_seq(step.outcome.latest_available_cursor) or earliest_seq
+        return (start_seq, earliest_seq, latest_seq)
 
+    @staticmethod
+    def _effective_expired_range(
+        start_seq: int | None,
+        earliest_seq: int | None,
+        latest_seq: int | None,
+        replacement: LiveDataStream | None,
+        outcome_earliest_cursor: str | None,
+        outcome_latest_cursor: str | None,
+    ) -> tuple[tuple[int, int] | None, str | None]:
+        """结合新订阅起始游标计算需补读或跳过的完整序号区间与目标游标，杜绝静默漏掉保留批。"""
+        if start_seq is None or latest_seq is None:
+            return (None, outcome_latest_cursor or outcome_earliest_cursor)
+        rep_init_seq = (
+            None
+            if replacement is None
+            else _parse_cursor_seq(replacement.live_source.subscription.initial_cursor)
+        )
+        continues_before_latest = (
+            rep_init_seq is not None
+            and start_seq - 1 <= rep_init_seq < latest_seq
+        )
+        if continues_before_latest:
+            assert rep_init_seq is not None
+            end_seq = rep_init_seq
+            to_cursor = outcome_earliest_cursor or outcome_latest_cursor
+        else:
+            end_seq = latest_seq
+            to_cursor = outcome_latest_cursor or outcome_earliest_cursor
+        if end_seq < start_seq:
+            return (None, to_cursor)
+        return ((start_seq, end_seq), to_cursor)
+
+    def _validate_complete_cursor_history(
+        self,
+        task: _ManagedTask,
+        hq: LiveHistoryQueryResult,
+        target_range: tuple[int, int] | None,
+    ) -> tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None]:
+        """核验游标过期场景下 Complete 的历史补读是否完整覆盖至重订阅衔接点。"""
+        if not hq.ok or hq.page is None:
+            reason = hq.outcome.reason if hq.outcome is not None else "历史补读查询失败"
+            return (None, target_range, reason)
+        if target_range is not None:
+            backfilled, err = _validate_seq_backfill_batches(
+                hq.page, target_range[0], target_range[1]
+            )
+            return ((backfilled, target_range, None) if err is None else (None, target_range, err))
+
+        expected_start = 1 if task.last_accepted_seq is None else task.last_accepted_seq + 1
+        ordered = tuple(
+            sorted(
+                (b for b in hq.page.batches if b.batch_seq >= expected_start),
+                key=lambda item: item.batch_seq,
+            )
+        )
+        if hq.page.truncated or not ordered or ordered[0].batch_seq != expected_start:
+            reason = (
+                f"历史补读无法从预期序号 batch_seq={expected_start} 连续衔接"
+                f"（truncated={hq.page.truncated}）。"
+            )
+            return (None, None, reason)
+        inferred = (ordered[0].batch_seq, ordered[-1].batch_seq)
+        backfilled, err = _validate_seq_backfill_batches(hq.page, inferred[0], inferred[1])
+        return ((backfilled, inferred, None) if err is None else (None, inferred, err))
+
+    def _probe_cursor_expired_histories(
+        self,
+        running_tasks: Sequence[_ManagedTask],
+    ) -> tuple[RecoveryConfirmationRequest | None, dict[str, LiveHistoryQueryResult], bool]:
+        """在旧订阅仍开启时只读查询所有 Complete 任务的历史响应，并预判是否需要探测重订阅。"""
+        queries: dict[str, LiveHistoryQueryResult] = {}
+        any_viable = False
+        for task in running_tasks:
+            if task.config.gap_policy != "complete":
+                continue
+            hq = self._query_history(
+                channels=tuple(task.active_channels.keys()),
+                start_time=task.last_sample_time,
+                end_time=None,
+                max_batches=task.config.history_query_max_batches,
+            )
+            if hq.outcome is not None and hq.outcome.outcome_kind == "session_changed":
+                req = self._trigger_transition(
+                    "session_changed",
+                    reason=hq.outcome.reason,
+                    boundary=hq.outcome.boundary,
+                    expected_new_session_id=hq.outcome.current_session_id,
+                )
+                return (req, queries, False)
+            if hq.outcome is not None and hq.outcome.outcome_kind == "history_cleared":
+                req = self._trigger_transition(
+                    "history_cleared",
+                    reason=hq.outcome.reason,
+                    boundary=hq.outcome.boundary,
+                )
+                return (req, queries, False)
+            queries[task.task_id] = hq
+            if hq.ok and hq.page is not None and not hq.page.truncated and hq.page.batches:
+                any_viable = True
+        return (None, queries, any_viable)
+
+    def _try_same_session_resubscribe(
+        self,
+    ) -> tuple[LiveDataStream | None, RecoveryConfirmationRequest | None]:
+        """执行同会话重订阅并在检测到固件/代次/会话变化时升级为待确认请求。"""
         try:
-            replacement = self._resubscribe_same_session()
+            return (self._resubscribe_same_session(), None)
         except RealtimeCapabilityError as exc:
             trigger: TransitionTrigger = (
                 "firmware_changed"
@@ -2633,104 +2792,189 @@ class LiveStreamTaskCoordinator:
                     else None
                 ),
             )
-            return (req, False)
+            return (None, req)
+
+    def _handle_cursor_expired(
+        self,
+        step: LivePullStepResult,
+        *,
+        produced: dict[str, list[TaskResultRecord]],
+        events: dict[str, list[GapEventRecord]],
+        now_mono: float,
+    ) -> tuple[RecoveryConfirmationRequest | None, bool]:
+        """处置 CURSOR_EXPIRED：核对至 latest 完整区间，确认可恢复前不关闭旧订阅。"""
+        running_tasks = [task for task in self._tasks.values() if task.state == "running"]
+        if not running_tasks:
+            return (None, False)
+
+        outcome = step.outcome
+        start_seq, earliest_seq, latest_seq = self._cursor_expired_seq_bounds(step)
+        evicted_only = (
+            (start_seq, earliest_seq - 1)
+            if (start_seq is not None and earliest_seq is not None and earliest_seq > start_seq)
+            else None
+        )
+
+        triggered, histories, any_complete_viable = self._probe_cursor_expired_histories(
+            running_tasks
+        )
+        if triggered is not None:
+            return (triggered, False)
+
+        any_latest = any(task.config.gap_policy == "latest" for task in running_tasks)
+        replacement: LiveDataStream | None = None
+        if any_latest or any_complete_viable:
+            replacement, req = self._try_same_session_resubscribe()
+            if req is not None:
+                return (req, False)
+
+        full_range, to_cursor = self._effective_expired_range(
+            start_seq,
+            earliest_seq,
+            latest_seq,
+            replacement,
+            outcome.earliest_available_cursor,
+            outcome.latest_available_cursor,
+        )
+
+        complete_results: dict[
+            str, tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None]
+        ] = {}
+        any_complete_ok = False
+        for task in running_tasks:
+            if task.config.gap_policy != "complete":
+                continue
+            validated = self._validate_complete_cursor_history(
+                task, histories[task.task_id], full_range
+            )
+            complete_results[task.task_id] = validated
+            if validated[0] is not None:
+                any_complete_ok = True
+
+        keep_replacement = replacement is not None and (any_latest or any_complete_ok)
+        if replacement is not None and not keep_replacement:
+            replacement.close()
+            replacement = None
+
+        for task in running_tasks:
+            gap_id = f"gap-{uuid.uuid4().hex[:10]}"
+            if task.config.gap_policy == "stop":
+                reason = f"游标过期（{outcome.cursor}），Stop 策略立即暂停。"
+                task.pause("gap_detected", reason)
+                evt = GapEventRecord(
+                    gap_id=gap_id,
+                    segment_id=task.segment_meta.segment_id,
+                    gap_kind="cursor_expired",
+                    policy="stop",
+                    batch_size=task.config.batch_size,
+                    resolution="paused_stop_policy",
+                    missing_seq_range=evicted_only or full_range,
+                    missing_sample_count=outcome.missing_sample_count,
+                    reason=reason,
+                    recorded_at=_utc_now_iso(),
+                )
+                task.record_gap_event(evt)
+                self._collect_gap(events, task.task_id, evt)
+                continue
+
+            if task.config.gap_policy == "latest":
+                discarded = self._discard_partial_pending(task)
+                reason = (
+                    f"Latest 策略跳过过期及未消费游标范围（{outcome.cursor} -> "
+                    f"{to_cursor or 'latest'}）。"
+                )
+                skip = SkippedRangeRecord(
+                    gap_id=gap_id,
+                    segment_id=task.segment_meta.segment_id,
+                    gap_kind="cursor_expired",
+                    from_cursor=outcome.cursor,
+                    to_cursor=to_cursor,
+                    missing_seq_range=full_range,
+                    discarded_pending_seqs=discarded,
+                    missing_sample_count=outcome.missing_sample_count,
+                    reason=reason,
+                    detected_at=_utc_now_iso(),
+                )
+                evt = GapEventRecord(
+                    gap_id=gap_id,
+                    segment_id=task.segment_meta.segment_id,
+                    gap_kind="cursor_expired",
+                    policy="latest",
+                    batch_size=task.config.batch_size,
+                    resolution="skipped",
+                    missing_seq_range=full_range,
+                    missing_sample_count=outcome.missing_sample_count,
+                    skipped_range=skip,
+                    reason=reason,
+                    recorded_at=_utc_now_iso(),
+                )
+                task.record_gap_event(evt)
+                self._collect_gap(events, task.task_id, evt)
+                task.pending_gap_boundary_reason = f"cursor_expired_skipped:{outcome.cursor}"
+                continue
+
+            self._apply_complete_cursor_plan(
+                task,
+                gap_id=gap_id,
+                outcome_missing=outcome.missing_sample_count,
+                hq=histories[task.task_id],
+                validated=complete_results[task.task_id],
+                produced=produced,
+                events=events,
+                now_mono=now_mono,
+            )
+
+        if not keep_replacement or replacement is None:
+            return (None, False)
 
         old_stream = self._stream
+        if old_stream.live_source._owns_client:
+            replacement.live_source._owns_client = True
+            old_stream.live_source._owns_client = False
         self._stream = replacement
         self._current_segment.subscription_id = replacement.live_source.subscription_id
         self._current_segment.source_ref = replacement.source_ref
         old_stream.close()
         return (None, True)
 
-    def _resolve_complete_cursor_expired(
+    def _apply_complete_cursor_plan(
         self,
         task: _ManagedTask,
         *,
         gap_id: str,
-        seq_range: tuple[int, int] | None,
         outcome_missing: int | None,
+        hq: LiveHistoryQueryResult,
+        validated: tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None],
         produced: dict[str, list[TaskResultRecord]],
         events: dict[str, list[GapEventRecord]],
         now_mono: float,
-    ) -> tuple[RecoveryConfirmationRequest | None, bool]:
-        """Complete 策略针对游标过期调用 lab.history.query 验证能否完整连续补读。"""
-        hq = self._query_history(
-            channels=tuple(task.active_channels.keys()),
-            start_time=task.last_sample_time,
-            end_time=None,
-            max_batches=task.config.history_query_max_batches,
-        )
-        if not hq.ok or hq.page is None:
-            triggered = self._finalize_complete_backfill_failure(
+    ) -> None:
+        """应用游标过期场景下 Complete 任务的补读成功或失败暂停状态。"""
+        backfilled, resolved_range, fail_reason = validated
+        if backfilled is None or hq.page is None:
+            self._finalize_complete_backfill_failure(
                 task,
                 gap_id=gap_id,
                 gap_kind="cursor_expired",
-                req_seq_range=seq_range,
+                req_seq_range=resolved_range,
                 req_time_range=None,
                 known_missing=outcome_missing,
                 hq=hq,
-                fail_reason=(
-                    hq.outcome.reason if hq.outcome is not None else "历史补读查询失败"
-                ),
+                fail_reason=fail_reason or "历史补读无法补齐全部过期与保留批次",
                 events=events,
             )
-            return (triggered, False)
+            return
 
-        if seq_range is None:
-            expected_start = (
-                1 if task.last_accepted_seq is None else task.last_accepted_seq + 1
-            )
-            candidates = tuple(
-                sorted(
-                    (b for b in hq.page.batches if b.batch_seq >= expected_start),
-                    key=lambda item: item.batch_seq,
-                )
-            )
-            if hq.page.truncated or not candidates or candidates[0].batch_seq != expected_start:
-                reason = (
-                    f"历史补读无法从预期序号 batch_seq={expected_start} 连续衔接"
-                    f"（truncated={hq.page.truncated}）。"
-                )
-                triggered = self._finalize_complete_backfill_failure(
-                    task,
-                    gap_id=gap_id,
-                    gap_kind="cursor_expired",
-                    req_seq_range=None,
-                    req_time_range=None,
-                    known_missing=outcome_missing,
-                    hq=hq,
-                    fail_reason=reason,
-                    events=events,
-                )
-                return (triggered, False)
-            seq_range = (candidates[0].batch_seq, candidates[-1].batch_seq)
-
-        backfilled, check_err = _validate_seq_backfill_batches(
-            hq.page, seq_range[0], seq_range[1]
-        )
-        if check_err is not None:
-            triggered = self._finalize_complete_backfill_failure(
-                task,
-                gap_id=gap_id,
-                gap_kind="cursor_expired",
-                req_seq_range=seq_range,
-                req_time_range=None,
-                known_missing=outcome_missing,
-                hq=hq,
-                fail_reason=check_err,
-                events=events,
-            )
-            return (triggered, False)
-
+        range_label = list(resolved_range) if resolved_range else []
         attempt = BackfillAttemptRecord(
             gap_id=gap_id,
             segment_id=task.segment_meta.segment_id,
             succeeded=True,
-            requested_seq_range=seq_range,
+            requested_seq_range=resolved_range,
             backfilled_batch_seqs=tuple(b.batch_seq for b in backfilled),
             backfilled_sample_count=sum(len(b.samples) for b in backfilled),
             truncated=hq.page.truncated,
-            reason=f"游标过期后通过历史补读完整恢复批次 [{seq_range[0]}, {seq_range[1]}]。",
+            reason=f"游标过期后通过历史补读完整恢复批次 {range_label}。",
             attempted_at=_utc_now_iso(),
         )
         evt = GapEventRecord(
@@ -2740,7 +2984,7 @@ class LiveStreamTaskCoordinator:
             policy="complete",
             batch_size=task.config.batch_size,
             resolution="backfilled",
-            missing_seq_range=seq_range,
+            missing_seq_range=resolved_range,
             missing_sample_count=0,
             backfill_attempt=attempt,
             reason=attempt.reason,
@@ -2756,7 +3000,6 @@ class LiveStreamTaskCoordinator:
                 now_mono=now_mono,
             )
             self._collect_results(produced, task.task_id, res)
-        return (None, True)
 
     def _deliver_batch_to_one_task(
         self,

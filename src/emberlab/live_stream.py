@@ -2003,9 +2003,6 @@ class BridgeLiveSource:
         if identity_err is not None:
             candidate.close()
             raise RealtimeCapabilityError(identity_err)
-        if self._owns_client:
-            candidate._owns_client = True
-            self._owns_client = False
         return candidate
 
     def _check_same_session_candidate(

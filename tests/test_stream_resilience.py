@@ -1643,3 +1643,394 @@ def test_t17_optional_upstream_dev_copy_loopback_slow_consumer_and_elf_switch(
         final_state = runner.control({"action": "state"})
         assert final_state["sampling_running"] is True
         assert final_state["session_stopped"] is False
+
+
+def test_same_page_prefix_before_seq_gap_for_latest_complete_and_stop() -> None:
+    """回归 1a：已接受 b9，同页返回 [b10, b12]（缺 11）时先提交前缀 b10 再准确按 (11,11) 处置。"""
+    b9 = _make_wire_batch(batch_seq=9, timestamp=1.0, value=9.0)
+    b10 = _make_wire_batch(batch_seq=10, timestamp=2.0, value=10.0)
+    b11 = _make_wire_batch(batch_seq=11, timestamp=3.0, value=11.0)
+    b12 = _make_wire_batch(batch_seq=12, timestamp=4.0, value=12.0)
+    b13 = _make_wire_batch(batch_seq=13, timestamp=5.0, value=13.0)
+
+    def _run(policy: emberlab.GapPolicy, hist_batches: list[dict[str, object]]):
+        client = emberlab.ContractBridgeRpcClient(
+            subscribe_response=_make_subscribe_envelope(
+                initial_cursor="cur:sess-t17-01:rev0:seq8"
+            ),
+            pull_responses=[
+                _make_pull_envelope(
+                    cursor="cur:sess-t17-01:rev0:seq8",
+                    next_cursor="cur:sess-t17-01:rev0:seq9",
+                    batches=[b9],
+                ),
+                _make_pull_envelope(
+                    cursor="cur:sess-t17-01:rev0:seq9",
+                    next_cursor="cur:sess-t17-01:rev0:seq12",
+                    batches=[b10, b12],
+                ),
+                _make_pull_envelope(
+                    cursor="cur:sess-t17-01:rev0:seq12",
+                    next_cursor="cur:sess-t17-01:rev0:seq13",
+                    batches=[b13],
+                ),
+            ],
+            history_query_response=_make_history_envelope(batches=hist_batches, truncated=False),
+        )
+        with emberlab.open_live_stream(
+            rpc_client=client, channels=["motor.speed"], consumer_id="emberlab-t17"
+        ) as stream:
+            coord = emberlab.LiveStreamTaskCoordinator(stream)
+            tid = coord.register_task(policy, emberlab.StreamPolicyConfig(gap_policy=policy))
+            coord.step_pull(timeout_ms=0)
+            coord.step_pull(timeout_ms=0)
+            if coord.task_status(tid).task_state == "running":
+                coord.step_pull(timeout_ms=0)
+            return (coord.task_status(tid), coord.task_results(tid))
+
+    st_lat, res_lat = _run("latest", [b11])
+    assert st_lat.task_state == "running"
+    assert st_lat.skipped_ranges[0].missing_seq_range == (11, 11)
+    assert [r.batch_seqs for r in res_lat] == [(9,), (10,), (12,), (13,)]
+    assert "discontinuous" in res_lat[2].quality_flags
+
+    st_ok, res_ok = _run("complete", [b11])
+    assert st_ok.task_state == "running"
+    assert st_ok.backfill_attempts[0].succeeded is True
+    assert st_ok.backfill_attempts[0].requested_seq_range == (11, 11)
+    assert st_ok.backfill_attempts[0].backfilled_batch_seqs == (11,)
+    assert [r.batch_seqs for r in res_ok] == [(9,), (10,), (11,), (12,), (13,)]
+    assert all(r.quality_flags == ("valid",) for r in res_ok)
+
+    st_fail, res_fail = _run("complete", [])
+    assert st_fail.task_state == "paused"
+    assert st_fail.pause_reason == "backfill_failed"
+    assert st_fail.backfill_attempts[0].requested_seq_range == (11, 11)
+    assert [r.batch_seqs for r in res_fail] == [(9,), (10,)]
+
+    st_stop, res_stop = _run("stop", [b11])
+    assert st_stop.task_state == "paused"
+    assert st_stop.pause_reason == "gap_detected"
+    assert st_stop.gap_events[0].missing_seq_range == (11, 11)
+    assert [r.batch_seqs for r in res_stop] == [(9,), (10,)]
+
+
+def test_initial_page_gap_multi_gap_page_and_atomic_stream_commit() -> None:
+    """回归 1b：无历史批次首页 [12,14]、同页双缺口 [10,12,14] 及底层流提交失败原子无残留。"""
+    b12 = _make_wire_batch(batch_seq=12, timestamp=1.0, value=12.0)
+    b13 = _make_wire_batch(batch_seq=13, timestamp=2.0, value=13.0)
+    b14 = _make_wire_batch(batch_seq=14, timestamp=3.0, value=14.0)
+
+    # 1. 尚无已接受批次（highest=None），首页即返回 [b12, b14]。
+    client_init = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(initial_cursor="cur:sess-t17-01:rev0:seq0"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq0",
+                next_cursor="cur:sess-t17-01:rev0:seq14",
+                batches=[b12, b14],
+            )
+        ],
+        history_query_response=_make_history_envelope(batches=[b13], truncated=False),
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client_init, channels=["motor.speed"], consumer_id="emberlab-t17"
+    ) as stream_init:
+        coord = emberlab.LiveStreamTaskCoordinator(stream_init)
+        t_lat = coord.register_task("latest", emberlab.StreamPolicyConfig(gap_policy="latest"))
+        t_comp = coord.register_task("complete", emberlab.StreamPolicyConfig(gap_policy="complete"))
+        t_stop = coord.register_task("stop", emberlab.StreamPolicyConfig(gap_policy="stop"))
+        coord.step_pull(timeout_ms=0)
+
+        assert coord.task_status(t_stop).task_state == "paused"
+        assert coord.task_status(t_stop).gap_events[0].missing_seq_range == (13, 13)
+        assert [r.batch_seqs for r in coord.task_results(t_stop)] == [(12,)]
+        assert [r.batch_seqs for r in coord.task_results(t_lat)] == [(12,), (14,)]
+        assert coord.task_status(t_lat).skipped_ranges[0].missing_seq_range == (13, 13)
+        assert [r.batch_seqs for r in coord.task_results(t_comp)] == [(12,), (13,), (14,)]
+
+    # 2. 底层流提交因超预算失败时，任务状态与结果必须保持原子未变更。
+    b9 = _make_wire_batch(batch_seq=9, timestamp=1.0, value=9.0)
+    b11_huge_cursor = _make_wire_batch(batch_seq=11, timestamp=3.0, value=11.0)
+    b11_huge_cursor["cursor"] = "cur:sess-t17-01:rev0:" + ("x" * 2600)
+    client_atom = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(initial_cursor="cur:sess-t17-01:rev0:seq8"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq8",
+                next_cursor="cur:sess-t17-01:rev0:seq9",
+                batches=[b9],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq9",
+                next_cursor=str(b11_huge_cursor["cursor"]),
+                batches=[b11_huge_cursor],
+            ),
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client_atom,
+        channels=["motor.speed"],
+        consumer_id="emberlab-t17",
+        cache_budget=emberlab.CacheBudget(max_bytes=emberlab.MIN_CACHE_BYTES),
+    ) as stream_atom:
+        coord_atom = emberlab.LiveStreamTaskCoordinator(stream_atom)
+        tid = coord_atom.register_task("latest", emberlab.StreamPolicyConfig(gap_policy="latest"))
+        coord_atom.step_pull(timeout_ms=0)
+        with pytest.raises(ValueError, match="总缓存预算"):
+            coord_atom.step_pull(timeout_ms=0)
+        assert [r.batch_seqs for r in coord_atom.task_results(tid)] == [(9,)]
+        assert coord_atom.task_status(tid).skipped_ranges == ()
+
+
+def test_cursor_expired_earliest_differs_from_latest_covers_full_retained_range() -> None:
+    """回归 2：CURSOR_EXPIRED earliest=seq12 != latest=seq13 时绝不静默丢弃 b12/b13。"""
+    b10 = _make_wire_batch(batch_seq=10, timestamp=1.0, value=10.0)
+    b11 = _make_wire_batch(batch_seq=11, timestamp=2.0, value=20.0)
+    b12 = _make_wire_batch(batch_seq=12, timestamp=3.0, value=30.0)
+    b13 = _make_wire_batch(batch_seq=13, timestamp=4.0, value=40.0)
+    b_new = _make_wire_batch(
+        batch_seq=1,
+        timestamp=10.0,
+        value=100.0,
+        subscription_id="sub-t17-02",
+    )
+    expired_env = _make_cursor_expired_envelope(
+        requested_cursor="cur:sess-t17-01:rev0:seq10",
+        earliest_cursor="cur:sess-t17-01:rev0:seq12",
+        latest_cursor="cur:sess-t17-01:rev0:seq13",
+    )
+
+    def _run_case(
+        policies: list[emberlab.GapPolicy],
+        hist_batches: list[dict[str, object]],
+    ) -> tuple[
+        dict[str, emberlab.TaskStatusSnapshot],
+        dict[str, tuple[emberlab.TaskResultRecord, ...]],
+        bool,
+        str,
+    ]:
+        sub_n = {"n": 0}
+
+        def _sub(_params: dict[str, object]) -> dict[str, object]:
+            sub_n["n"] += 1
+            if sub_n["n"] == 1:
+                return _make_subscribe_envelope(
+                    subscription_id="sub-t17-01",
+                    initial_cursor="cur:sess-t17-01:rev0:seq9",
+                )
+            return _make_subscribe_envelope(
+                subscription_id="sub-t17-02",
+                initial_cursor="cur:sess-t17-01:rev0:seq0",
+            )
+
+        client = emberlab.ContractBridgeRpcClient(
+            subscribe_response=_sub,
+            pull_responses=[
+                _make_pull_envelope(
+                    subscription_id="sub-t17-01",
+                    cursor="cur:sess-t17-01:rev0:seq9",
+                    next_cursor="cur:sess-t17-01:rev0:seq10",
+                    batches=[b10],
+                ),
+                expired_env,
+                _make_pull_envelope(
+                    subscription_id="sub-t17-02",
+                    cursor="cur:sess-t17-01:rev0:seq0",
+                    next_cursor="cur:sess-t17-01:rev0:seq1",
+                    batches=[b_new],
+                ),
+            ],
+            history_query_response=_make_history_envelope(
+                subscription_id="sub-t17-01", batches=hist_batches, truncated=False
+            ),
+        )
+        with emberlab.open_live_stream(
+            rpc_client=client, channels=["motor.speed"], consumer_id="emberlab-t17"
+        ) as stream:
+            coord = emberlab.LiveStreamTaskCoordinator(stream)
+            tids = {
+                p: coord.register_task(p, emberlab.StreamPolicyConfig(gap_policy=p))
+                for p in policies
+            }
+            coord.step_pull(timeout_ms=0)
+            exp_step = coord.step_pull(timeout_ms=0)
+            if exp_step.resubscribed_same_session:
+                coord.step_pull(timeout_ms=0)
+            statuses = {p: coord.task_status(tid) for p, tid in tids.items()}
+            results = {p: coord.task_results(tid) for p, tid in tids.items()}
+            return (
+                statuses,
+                results,
+                exp_step.resubscribed_same_session,
+                coord.stream.live_source.subscription_id,
+            )
+
+    # 1. 正例：历史含 b11..b13 -> Complete 完整补齐 11..13 再接 b1；Latest 跳过记录覆盖 (11,13)。
+    st_ok, res_ok, resub_ok, sub_id_ok = _run_case(
+        ["latest", "complete", "stop"], [b11, b12, b13]
+    )
+    assert resub_ok is True and sub_id_ok == "sub-t17-02"
+    assert st_ok["complete"].task_state == "running"
+    assert st_ok["complete"].backfill_attempts[0].requested_seq_range == (11, 13)
+    assert st_ok["complete"].backfill_attempts[0].backfilled_batch_seqs == (11, 12, 13)
+    assert [r.batch_seqs for r in res_ok["complete"]] == [(10,), (11,), (12,), (13,), (1,)]
+    assert st_ok["latest"].task_state == "running"
+    assert st_ok["latest"].skipped_ranges[0].missing_seq_range == (11, 13)
+    assert st_ok["latest"].skipped_ranges[0].to_cursor == "cur:sess-t17-01:rev0:seq13"
+    assert [r.batch_seqs for r in res_ok["latest"]] == [(10,), (1,)]
+    assert st_ok["stop"].task_state == "paused"
+    assert [r.batch_seqs for r in res_ok["stop"]] == [(10,)]
+
+    # 2. 反例：历史仅含 b11（缺少保留批 b12、b13）-> Complete 必须暂停且不关闭替换旧订阅！
+    st_fail, res_fail, resub_fail, sub_id_fail = _run_case(["complete"], [b11])
+    assert resub_fail is False
+    assert sub_id_fail == "sub-t17-01"
+    assert st_fail["complete"].task_state == "paused"
+    assert st_fail["complete"].pause_reason == "backfill_failed"
+    assert st_fail["complete"].backfill_attempts[0].requested_seq_range == (11, 13)
+    assert [r.batch_seqs for r in res_fail["complete"]] == [(10,)]
+
+
+def test_seq_gap_candidate_batch_missing_and_discontinuous_semantics_enforced() -> None:
+    """回归 3：跳号后继候选批自身的 missing/discontinuous 仍须严格走逐批策略与批处理规则。"""
+    b10 = _make_wire_batch(batch_seq=10, timestamp=1.0, value=10.0)
+    b11 = _make_wire_batch(batch_seq=11, timestamp=2.0, value=20.0)
+    b12_missing = _make_wire_batch(
+        batch_seq=12,
+        timestamp=3.0,
+        value=None,
+        valid=False,
+        missing=True,
+    )
+    b12_repaired = _make_wire_batch(batch_seq=12, timestamp=3.0, value=30.0)
+
+    # 1. 历史仅含 b11（无法修复 b12 的缺失样本）-> Complete 补齐 11 后因 b12 缺失而暂停；
+    #    Latest 同时记录 batch_seq_gap 与 missing_samples 两条缺口事件。
+    client_fail = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq9",
+                next_cursor="cur:sess-t17-01:rev0:seq10",
+                batches=[b10],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq10",
+                next_cursor="cur:sess-t17-01:rev0:seq12",
+                batches=[b12_missing],
+            ),
+        ],
+        history_query_response=_make_history_envelope(batches=[b11], truncated=False),
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client_fail, channels=["motor.speed"], consumer_id="emberlab-t17"
+    ) as stream_fail:
+        coord = emberlab.LiveStreamTaskCoordinator(stream_fail)
+        t_comp = coord.register_task("complete", emberlab.StreamPolicyConfig(gap_policy="complete"))
+        t_lat = coord.register_task("latest", emberlab.StreamPolicyConfig(gap_policy="latest"))
+        coord.step_pull(timeout_ms=0)
+        coord.step_pull(timeout_ms=0)
+
+        st_comp = coord.task_status(t_comp)
+        assert st_comp.task_state == "paused"
+        assert st_comp.pause_reason == "backfill_failed"
+        assert [r.batch_seqs for r in coord.task_results(t_comp)] == [(10,), (11,)]
+
+        st_lat = coord.task_status(t_lat)
+        assert st_lat.task_state == "running"
+        assert [e.gap_kind for e in st_lat.gap_events] == ["batch_seq_gap", "missing_samples"]
+        assert "discontinuous" in coord.task_results(t_lat)[-1].quality_flags
+        assert "missing" in coord.task_results(t_lat)[-1].quality_flags
+
+    # 2. 历史同时含 b11 与有效 b12（叠加 batch_size=2）-> Complete 补齐 11 并修复 12。
+    b13 = _make_wire_batch(batch_seq=13, timestamp=4.0, value=40.0)
+    client_ok = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq9",
+                next_cursor="cur:sess-t17-01:rev0:seq10",
+                batches=[b10],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq10",
+                next_cursor="cur:sess-t17-01:rev0:seq12",
+                batches=[b12_missing],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq12",
+                next_cursor="cur:sess-t17-01:rev0:seq13",
+                batches=[b13],
+            ),
+        ],
+        history_query_response=_make_history_envelope(
+            batches=[b11, b12_repaired], truncated=False
+        ),
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client_ok, channels=["motor.speed"], consumer_id="emberlab-t17"
+    ) as stream_ok:
+        coord_ok = emberlab.LiveStreamTaskCoordinator(stream_ok)
+        tid = coord_ok.register_task(
+            "complete-b2", emberlab.StreamPolicyConfig(gap_policy="complete", batch_size=2)
+        )
+        coord_ok.step_pull(timeout_ms=0)
+        coord_ok.step_pull(timeout_ms=0)
+        coord_ok.step_pull(timeout_ms=0)
+        assert coord_ok.task_status(tid).task_state == "running"
+        res = coord_ok.task_results(tid)
+        assert [r.batch_seqs for r in res] == [(10, 11), (12, 13)]
+        assert all(r.missing_count == 0 and r.quality_flags == ("valid",) for r in res)
+
+
+def test_latest_gap_skip_preserves_original_digest_for_idempotent_retransmit() -> None:
+    """回归 4：Latest 跳缺口不改写原始批次摘要，后续重传原始 b12 计幂等重传且绝不判冲突。"""
+    b9 = _make_wire_batch(batch_seq=9, timestamp=1.0, value=9.0)
+    b12 = _make_wire_batch(batch_seq=12, timestamp=4.0, value=12.0)
+
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(initial_cursor="cur:sess-t17-01:rev0:seq8"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq8",
+                next_cursor="cur:sess-t17-01:rev0:seq9",
+                batches=[b9],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq9",
+                next_cursor="cur:sess-t17-01:rev0:seq12",
+                batches=[b12],
+            ),
+            # 使用旧游标重传原始 b12（discontinuous=False, boundary_reason=None）。
+            _make_pull_envelope(
+                cursor="cur:sess-t17-01:rev0:seq9",
+                next_cursor="cur:sess-t17-01:rev0:seq12",
+                batches=[b12],
+            ),
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client, channels=["motor.speed"], consumer_id="emberlab-t17"
+    ) as stream:
+        coord = emberlab.LiveStreamTaskCoordinator(stream)
+        tid = coord.register_task("latest", emberlab.StreamPolicyConfig(gap_policy="latest"))
+        coord.step_pull(timeout_ms=0)
+        coord.step_pull(timeout_ms=0)
+
+        # 断点由独立 SessionBoundary 呈现，冻结窗口仍带 discontinuous。
+        res_before = coord.task_results(tid)
+        assert [r.batch_seqs for r in res_before] == [(9,), (12,)]
+        assert "discontinuous" in res_before[1].quality_flags
+
+        # 重传原始 b12 必须按幂等重传处理，不报 BATCH_PAYLOAD_CONFLICT，不重复产出。
+        retransmit_step = coord.step_pull(
+            cursor="cur:sess-t17-01:rev0:seq9",
+            timeout_ms=0,
+        )
+        assert retransmit_step.pull_step.outcome.ok is True
+        assert retransmit_step.pull_step.outcome.error_code is None
+        assert retransmit_step.pull_step.outcome.retransmitted_batch_seqs == (12,)
+        assert stream.retransmit_count == 1
+        assert len(coord.task_results(tid)) == 2
+

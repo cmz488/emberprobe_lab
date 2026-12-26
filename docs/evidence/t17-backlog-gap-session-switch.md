@@ -32,7 +32,8 @@
 
 | 核对项 | 验证方式 | 结果 |
 | --- | --- | --- |
-| 长轮询超时与传输超时（`BRIDGE_TIMEOUT`） | T10 共享错误夹具 + 可控单调时钟 | `missing_sample_count = null`（不伪造缺失数），不触发缺口暂停；超过 `stale_after_s` 或传输超时时任务仍 `running` 且 `is_stale = true`、`quality_flags` 含 `"stale"`，保留 `last_valid_sample_time` 与 `last_valid_result_at` |
+| 长轮询超时与传输超时（`BRIDGE_TIMEOUT`） | T10 共享错误夹具 + 可控单调时钟 | `missing_sample_count = null`（不伪造缺失数），不触发缺口暂停；超过 `stale_after_s` 或传输超时时任务仍 `running` 且 `is_stale = true`、`quality_flags` 含 `"stale"`，保留 `last_valid_sample_time` 与 `last_valid_result_at`。有意沿用 T10 契约将 `BRIDGE_TIMEOUT`（`retry_same_cursor_safe=true`、`requires_user_reconfirm=false`）区分于真实断连（`BRIDGE_UNAVAILABLE`/`BRIDGE_RESPONSE_INVALID`），需人工升级时可调用 `report_disconnect()` |
+| 同页前缀跳号、游标过期保留区间与原始重传摘要 | 单元测试回归矩阵 | 同页 `[10, 12]` 与首页 `[12, 14]` 均先原子提交前缀再准确计算 `(11, 11)`/`(13, 13)` 缺口并走逐批缺失语义；`CURSOR_EXPIRED`（`earliest != latest`）完整核对至 `latest` 区间且确认可恢复前不关闭旧订阅；`Latest` 仅以独立 `SessionBoundary` 标记断点，保留上游原始批次摘要确保后续重传幂等无冲突 |
 | 断连、会话切换、固件变更（含同会话 ID）、历史清空与会话结束 | 契约夹具 + 本地 `127.0.0.1` HTTP 回环 | `session_ended` 先提交尾批再暂停；全部依赖任务转入 `awaiting_reconfirm`，旧结果标 `stale`；未确认调用 `resume_task`/`step_pull`、错误 `expected_session_id`/`expected_firmware`、复用旧会话/旧固件/旧代次或请求重启已 `stopped` 任务均 fail-closed 拒收 |
 | 确认后分段恢复与零静默拼接 | 本地 `127.0.0.1` HTTP 回环 | `confirm_recovery` 封闭 `seg-001`（`values=[100.0]`）并开启独立 `seg-002`（`values=[250.0]`），`silent_stitching_occurred = false`，两段冻结窗口与结果独立可追溯；已 `stopped` 任务维持 `stopped`；`close()` 返回 `sampling_stopped = false` |
 | 脚本异常隔离 | 单元测试注入 `ZeroDivisionError` | 仅异常任务转入 `failed` 并定位错误、保留最后有效时间，兄弟任务与上游流不受影响 |
