@@ -2,11 +2,13 @@
 
 /**
  * 面向 v0.1 T20 任务接管联调的上游开发副本只读回环宿主。
- * 直接加载开发副本中的真实 AgentBridge、AgentService、createAgentRoutes、LabComputeService、
- * src/agent/client.js 与 src/mcp/tools.js，在隔离工作区提供：
- * 1) 真实上游只读工具（variables_list/variables_read/watch_list/chart_panels_list/chart_history_status/sampling_status）
+ * 直接只读加载开发副本中的真实 AgentBridge、AgentService、createAgentRoutes、LabComputeService、
+ * agentSymbolList.listSymbols、src/agent/client.js 与 src/mcp/tools.js；
+ * 宿主侧以真实上游响应形状回环（无真实调试探针或 MCU）：
+ * 1) 上游只读路由与 MCP 工具（variables.list 真实分页 symbols、variables.read 真实 values/partial/variableErrors、
+ *    watch.list、chart.panels.list、chart.history.status、sampling.status 无 session、debug.status 含 session）
  * 2) 真实 T19 MCP Lab 计算工具（lab_status/lab_start/lab_execute/lab_results/lab_interrupt/lab_restart/lab_stop）
- * 3) 本地无硬件回环 T11 订阅路由（lab.subscribe/lab.pull/lab.unsubscribe）供 T16 隔离后台任务持续拉取
+ * 3) 本地无硬件回环 T11 订阅路由（lab.subscribe/lab.pull/lab.unsubscribe），使用独立于 debug.status 的流 session_id
  * 全程不修改上游开发副本、不操作真实硬件、不使用真实凭据。
  */
 const fs = require("fs");
@@ -32,6 +34,7 @@ const { AgentBridge } = requireFromDev("src/agentBridge");
 const { AgentService } = requireFromDev("src/services/agentService");
 const { createAgentRoutes } = requireFromDev("src/services/agentRoutes");
 const { LabComputeService } = requireFromDev("src/services/labComputeService");
+const { listSymbols } = requireFromDev("src/services/agentSymbolList");
 const { callVia } = requireFromDev("src/agent/client");
 const tools = requireFromDev("src/mcp/tools");
 const results = requireFromDev("src/mcp/results");
@@ -40,9 +43,48 @@ const pkgJson = JSON.parse(fs.readFileSync(path.join(devDir, "package.json"), "u
 
 const toolByName = new Map(tools.TOOLS.map((tool) => [tool.name, tool]));
 const INSTANCE_ID = "48c61bce000000000000000000000a20";
+const DEBUG_SESSION_ID = "dbg-sess-t20-up-01";
+const LAB_STREAM_SESSION_ID = "lab-stream-t20-up-01";
+
+function buildMockElfResult() {
+    const symbols = [
+        {
+            name: "motor.speed",
+            displayName: "电机转速",
+            sourceFile: "src/motor.c",
+            address: 0x20000100,
+            size: 8,
+            watchType: "float64",
+            isComposite: false
+        },
+        {
+            name: "sensor.raw_adc",
+            sourceFile: "src/sensor.c",
+            address: 0x20000108,
+            size: 2,
+            watchType: "uint16",
+            isComposite: false
+        }
+    ];
+    // 追加超过 200 个真实格式符号，覆盖真实上游 listSymbols 分页（nextStart）
+    for (let i = 0; i < 205; i += 1) {
+        symbols.push({
+            name: `diag.reg_${String(i).padStart(3, "0")}`,
+            sourceFile: "src/diag.c",
+            address: 0x20001000 + i * 4,
+            size: 4,
+            watchType: "uint32",
+            isComposite: false
+        });
+    }
+    return {
+        elf: "/tmp/t20-loopback.elf",
+        symbols
+    };
+}
 
 function createStreamStore() {
-    let sessionId = "sess-t20-up-01";
+    let sessionId = LAB_STREAM_SESSION_ID;
     let firmware = "up-loopback-fw@1.0.0";
     let batchSeq = 9;
     let subSeq = 0;
@@ -255,31 +297,88 @@ async function invokeMcpTool(toolName, args) {
 }
 
 (async () => {
+    const elfResult = buildMockElfResult();
+    const symbolByName = new Map(elfResult.symbols.map((s) => [s.name, s]));
     const streamStore = createStreamStore();
     const auditLog = [];
     const host = {
         _commandContext: () => ({ cwd: workspaceDir }),
         _configurationSnapshot: async () => ({
             backend: "openocd",
-            elf: "/tmp/t20-loopback.elf",
+            elf: elfResult.elf,
             interface: "cmsis-dap.cfg",
             target: "stm32f4x.cfg",
             workspace: workspaceDir
         }),
+        _debugControlService: {
+            status: async () => ({
+                state: "running",
+                paused: false,
+                reason: null,
+                threadId: 1,
+                epoch: 0,
+                session: {
+                    id: DEBUG_SESSION_ID,
+                    name: "T20-Loopback-Debugger",
+                    workspace: workspaceDir
+                },
+                capabilities: { read: true, write: false },
+                sessions: [
+                    {
+                        id: DEBUG_SESSION_ID,
+                        name: "T20-Loopback-Debugger",
+                        serverGroup: "",
+                        targetProcessor: 0,
+                        workspace: workspaceDir,
+                        paused: false
+                    }
+                ]
+            })
+        },
         _agentOps: {
-            listVariables: async () => ({
-                items: [
-                    { name: "motor.speed", type: "float64", address: "0x20000100" },
-                    { name: "sensor.raw_adc", type: "uint16", address: "0x20000108" }
-                ],
-                total: 2
-            }),
-            readVariables: async () => ({
-                values: {
-                    "motor.speed": { ok: true, value: 125.0 },
-                    "sensor.raw_adc": { ok: true, value: 2048 }
+            listVariables: async (params) => listSymbols(elfResult, params || {}),
+            readVariables: async (params) => {
+                const requested = Array.isArray(params && params.variables) ? params.variables : [];
+                const values = {};
+                const variableErrors = [];
+                for (const item of requested) {
+                    const name = typeof item === "string" ? item : item && item.name;
+                    if (!name) continue;
+                    const sym = symbolByName.get(name);
+                    if (!sym) {
+                        variableErrors.push({
+                            requestedName: name,
+                            error: {
+                                code: "VARIABLE_NOT_FOUND",
+                                message: `Variable ${name} not found`
+                            }
+                        });
+                        continue;
+                    }
+                    const val = name === "motor.speed" ? 125.0 : name === "sensor.raw_adc" ? 2048 : 0;
+                    values[name] = {
+                        requestedName: name,
+                        value: val,
+                        valueText: String(val),
+                        type: sym.watchType,
+                        address: "0x" + (Number(sym.address) >>> 0).toString(16).toUpperCase()
+                    };
                 }
-            }),
+                return {
+                    source: "openocd",
+                    elf: elfResult.elf,
+                    firmwareConsistency: "unchecked",
+                    timestamp: Date.now(),
+                    values,
+                    ...(variableErrors.length
+                        ? {
+                              warnings: ["One or more requested variables could not be resolved"],
+                              partial: true,
+                              variableErrors
+                          }
+                        : {})
+                };
+            },
             listWatch: async () => ({
                 sidebar: [
                     { name: "motor.speed", displayName: "电机转速", type: "float64" },
@@ -305,7 +404,15 @@ async function invokeMcpTool(toolName, args) {
             }),
             controlSampling: async () => ({
                 running: true,
-                session: { id: streamStore.getSession().sessionId }
+                mode: "standalone-sampling",
+                intentEnabled: true,
+                canRead: true,
+                canWrite: false,
+                snapshotReady: true,
+                source: "openocd",
+                key: "sb.sampling",
+                starting: false,
+                intervalMs: 50
             })
         },
         _labStreamService: {
@@ -350,6 +457,8 @@ async function invokeMcpTool(toolName, args) {
         `${JSON.stringify({
             ready: true,
             instance_id: INSTANCE_ID,
+            debug_session_id: DEBUG_SESSION_ID,
+            lab_stream_session_id: LAB_STREAM_SESSION_ID,
             package_version: pkgJson.version,
             build_version_label: versionLabel(pkgJson.version, path.join(devDir, "src")),
             port: desc.port

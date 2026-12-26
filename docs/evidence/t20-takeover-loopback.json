@@ -22,18 +22,29 @@
   "variable_inspection": {
     "bridge_connected": true,
     "realtime_capable": true,
-    "active_session_id": "sess-t20-verify-01",
+    "sampling_active": true,
+    "active_session_id": "dbg-sess-t20-verify-01",
+    "active_session_from_debug_status_distinct_from_lab_stream": true,
     "firmware_not_fabricated": true,
     "invoked_readonly_methods": [
       "capabilities",
+      "variables.list",
       "variables.list",
       "watch.list",
       "chart.panels.list",
       "chart.history.status",
       "sampling.status",
+      "debug.status",
       "variables.read"
     ],
-    "variable_count": 2,
+    "variables_list_pagination": {
+      "pages_fetched": 2,
+      "listed_count": 207,
+      "reported_total": 207,
+      "truncated": false
+    },
+    "variable_count": 207,
+    "partial_read_error_detected": true,
     "motor_speed": {
       "variable": "motor.speed",
       "value_type": "float64",
@@ -93,6 +104,11 @@
         "STALE_DATA",
         "HARDWARE_UNVERIFIED"
       ]
+    },
+    "t18_generic_task_offline_boundary": {
+      "online_completed": true,
+      "offline_export_returncode": 1,
+      "offline_export_error_code": "INVALID_ARGUMENT"
     }
   },
   "pending_real_hardware_items": [
@@ -102,10 +118,15 @@
   ],
   "upstream_t19_dev_copy_check": {
     "verified": true,
+    "mode": "real_routes_and_mcp_tools_with_real_shape_host_loopback",
     "package_version": "0.9.7",
     "build_version_label": "v0.9.7 beta",
     "variables_list_ok": true,
-    "inspect_session_id": "sess-t20-up-01",
+    "variables_list_total": 207,
+    "variables_list_pages_fetched": 2,
+    "debug_session_id": "dbg-sess-t20-up-01",
+    "lab_stream_session_id": "lab-stream-t20-up-01",
+    "session_ids_distinct": true,
     "mcp_lab_execute_status": "completed",
     "mcp_lab_results_note": "from_real_mcp_lab_execute",
     "human_read_mcp_kernel_context": true,

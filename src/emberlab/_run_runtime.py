@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import json
@@ -12,11 +13,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from emberlab._offline_guard import (
+    activate_offline_replay_guard,
+    deactivate_offline_replay_guard,
+)
 from emberlab.data import RecordedDataset, RecordingSource, load_recording
 from emberlab.experiment import Run, create_run
 
 CUSTOM_RESULT_FILENAME = ".custom_result.json"
 FIGURE_META_FILENAME = ".figures_meta.json"
+BLOCKED_ATTEMPTS_FILENAME = ".offline_guard_attempts.json"
 _PREV_FILE_STATE_KEY = "_emberlab_prev_file_state"
 _SAFE_FIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -65,6 +71,9 @@ class RunExecutionContext:
         input_path: str | None = None,
         parquet_path: str | None = None,
         script_path: str | None = None,
+        parent_run_id: str | None = None,
+        offline_replay: bool = False,
+        snapshot_dir: str | None = None,
     ) -> None:
         self._run_id = run_id
         self._workspace = Path(workspace)
@@ -75,6 +84,11 @@ class RunExecutionContext:
         self._input_path = Path(input_path) if input_path else None
         self._parquet_path = Path(parquet_path) if parquet_path else None
         self._script_path = Path(script_path) if script_path else None
+        self._parent_run_id = parent_run_id
+        self._offline_replay = bool(offline_replay)
+        self._snapshot_dir = (
+            Path(snapshot_dir) if snapshot_dir else (self._run_dir / "snapshot")
+        )
 
     @property
     def run_id(self) -> str:
@@ -120,6 +134,21 @@ class RunExecutionContext:
     def script_path(self) -> Path | None:
         """返回提交的原始脚本路径（临时片段模式为 None）。"""
         return self._script_path
+
+    @property
+    def parent_run_id(self) -> str | None:
+        """返回离线重放关联的父运行标识，非重放运行为 None。"""
+        return self._parent_run_id
+
+    @property
+    def is_replay(self) -> bool:
+        """返回当前执行是否处于离线重放模式。"""
+        return self._offline_replay
+
+    @property
+    def snapshot_dir(self) -> Path:
+        """返回本次运行的不可变快照目录路径。"""
+        return self._snapshot_dir
 
     def load_recording(self) -> RecordedDataset:
         """读取本次运行固化的不可变录制输入副本。"""
@@ -190,6 +219,9 @@ def prepare_run_context(
     input_path: str | None = None,
     parquet_path: str | None = None,
     script_path: str | None = None,
+    parent_run_id: str | None = None,
+    offline_replay: bool = False,
+    snapshot_dir: str | None = None,
 ) -> None:
     """在持久化 Kernel 命名空间中注入当前运行上下文，并为正式脚本设置 __file__。"""
     ctx = RunExecutionContext(
@@ -202,6 +234,9 @@ def prepare_run_context(
         input_path=input_path,
         parquet_path=parquet_path,
         script_path=script_path,
+        parent_run_id=parent_run_id,
+        offline_replay=offline_replay,
+        snapshot_dir=snapshot_dir,
     )
     namespace["emberlab_ctx"] = ctx
     namespace["EMBERLAB_RUN_ID"] = run_id
@@ -209,6 +244,8 @@ def prepare_run_context(
     namespace["EMBERLAB_FIGURES_DIR"] = figures_dir
     namespace["EMBERLAB_CONFIG"] = dict(config)
     namespace["EMBERLAB_INPUT_PATH"] = input_path
+    namespace["EMBERLAB_PARENT_RUN_ID"] = parent_run_id
+    namespace["EMBERLAB_IS_REPLAY"] = bool(offline_replay)
 
     had_file = "__file__" in namespace
     prev_file = namespace.get("__file__")
@@ -227,3 +264,41 @@ def restore_run_context(namespace: dict[str, Any]) -> None:
         namespace["__file__"] = prev_file
     else:
         namespace.pop("__file__", None)
+
+
+def _persist_blocked_attempts(run_dir: Path, attempts: Sequence[Mapping[str, str]]) -> None:
+    """在离线重放结束时原子写出拦截到的硬件/网络尝试记录供后端汇总。"""
+    if not attempts:
+        return
+    target = run_dir / BLOCKED_ATTEMPTS_FILENAME
+    _atomic_write_json(target, [dict(item) for item in attempts])
+
+
+def run_replay_code(
+    code_text: str,
+    filename: str,
+    ctx_payload: Mapping[str, object],
+) -> Any:
+    """在全新隔离命名空间与离线硬件阻断守卫下执行固化快照代码，不依赖交互内存对象。"""
+    replay_ns: dict[str, Any] = {
+        "__name__": "__main__",
+        "__builtins__": __builtins__,
+    }
+    ctx_kwargs = dict(ctx_payload)
+    ctx_kwargs["offline_replay"] = True
+    prepare_run_context(replay_ns, **ctx_kwargs)
+    run_dir = Path(str(ctx_payload["run_dir"]))
+    activate_offline_replay_guard()
+    try:
+        tree = ast.parse(code_text, filename=filename, mode="exec")
+        last_expr = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+        if tree.body:
+            exec(compile(tree, filename, "exec"), replay_ns)
+        if last_expr is not None:
+            expr_node = ast.Expression(body=last_expr.value)
+            ast.fix_missing_locations(expr_node)
+            return eval(compile(expr_node, filename, "eval"), replay_ns)
+        return None
+    finally:
+        attempts = deactivate_offline_replay_guard()
+        _persist_blocked_attempts(run_dir, attempts)

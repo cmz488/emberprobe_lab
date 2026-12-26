@@ -24,6 +24,8 @@ from emberlab.live_stream import BridgeRpcClient, HttpBridgeRpcClient
 from emberlab.run_store import _is_path_within
 
 VARIABLE_INSPECTION_SCHEMA_VERSION = 1
+VARIABLES_LIST_PAGE_SIZE = 200
+VARIABLES_LIST_MAX_PAGES = 50
 
 READONLY_BRIDGE_METHODS: tuple[str, ...] = (
     "capabilities",
@@ -33,6 +35,7 @@ READONLY_BRIDGE_METHODS: tuple[str, ...] = (
     "chart.panels.list",
     "chart.history.status",
     "sampling.status",
+    "debug.status",
 )
 
 
@@ -73,7 +76,10 @@ def _extract_variable_name(item: object) -> str | None:
     if isinstance(item, str) and item.strip():
         return item.strip()
     if isinstance(item, Mapping):
-        return _first_non_empty_str(item, ("variable", "path", "name", "symbol", "channel_id"))
+        return _first_non_empty_str(
+            item,
+            ("requestedName", "name", "variable", "path", "symbol", "channel_id"),
+        )
     return None
 
 
@@ -128,26 +134,85 @@ def _add_extracted_names(raw: object, target: set[str]) -> None:
             target.add(name)
 
 
+def _extract_symbol_list(payload: Any) -> list[Any]:
+    """从 variables.list 响应中优先提取上游 symbols 列表，兼容旧版 variables/items。"""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, Mapping):
+        return []
+    for key in ("symbols", "variables", "items"):
+        candidate = payload.get(key)
+        if isinstance(candidate, list):
+            return candidate
+    return []
+
+
 def _parse_variables_list(payload: Any) -> dict[str, dict[str, Any]]:
-    """解析 variables.list 返回的可查询变量元数据表。"""
-    raw_items: Any = payload
-    if isinstance(payload, Mapping):
-        raw_items = (
-            payload.get("variables")
-            or payload.get("items")
-            or payload.get("symbols")
-            or []
-        )
-    if not isinstance(raw_items, list):
-        return {}
+    """解析单页 variables.list（优先上游 symbols，兼容 variables/items）。"""
     indexed: dict[str, dict[str, Any]] = {}
-    for entry in raw_items:
+    for entry in _extract_symbol_list(payload):
         name = _extract_variable_name(entry)
         if name is None:
             continue
-        meta = dict(entry) if isinstance(entry, Mapping) else {"variable": name}
+        meta = dict(entry) if isinstance(entry, Mapping) else {"name": name}
         indexed[name] = meta
     return indexed
+
+
+def _fetch_all_listed_variables(
+    client: BridgeRpcClient,
+    *,
+    timeout_s: float,
+    invoked: list[str],
+    warnings: list[str],
+    page_size: int = VARIABLES_LIST_PAGE_SIZE,
+    max_pages: int = VARIABLES_LIST_MAX_PAGES,
+) -> tuple[dict[str, dict[str, Any]], dict[str, object]]:
+    """按上游 {start, count, nextStart} 分页拉取全部 variables.list 符号并去重。"""
+    merged: dict[str, dict[str, Any]] = {}
+    start = 0
+    pages_fetched = 0
+    reported_total: int | None = None
+    truncated = False
+
+    while pages_fetched < max_pages:
+        ok, payload, _ = _safe_rpc_call(
+            client,
+            "variables.list",
+            {"start": start, "count": page_size},
+            timeout_s=timeout_s,
+            invoked=invoked,
+            warnings=warnings,
+        )
+        if not ok or payload is None:
+            break
+        pages_fetched += 1
+        page_vars = _parse_variables_list(payload)
+        for name, meta in page_vars.items():
+            merged.setdefault(name, meta)
+        if not isinstance(payload, Mapping):
+            break
+        page_total = _first_int(payload, ("total",))
+        if page_total is not None:
+            reported_total = page_total
+        next_start = _first_int(payload, ("nextStart", "next_start"))
+        if next_start is None or next_start <= start:
+            break
+        start = next_start
+    else:
+        truncated = True
+        warnings.append(
+            f"variables.list 分页已达上限（最多 {max_pages} 页，已拉取 {len(merged)} 个符号），"
+            "剩余符号未完全拉取，请指定目标变量列表进一步查验。"
+        )
+
+    meta_out: dict[str, object] = {
+        "pages_fetched": pages_fetched,
+        "listed_count": len(merged),
+        "reported_total": reported_total,
+        "truncated": truncated,
+    }
+    return (merged, meta_out)
 
 
 def _parse_watch_list(payload: Any) -> tuple[set[str], set[str], str | None]:
@@ -304,42 +369,115 @@ def _parse_history_status(
     return (indexed, revision, meta)
 
 
-def _parse_sampling_status(
-    payload: Mapping[str, Any],
-) -> tuple[bool | None, str | None, str | None]:
-    """解析上游 sampling.status（提取 running、session.id 及真实提供的 firmware，不伪造）。"""
+def _parse_sampling_status(payload: Mapping[str, Any]) -> tuple[bool | None, dict[str, object]]:
+    """解析真实上游 sampling.status（仅提取 running 与模式元信息，不伪造 session 或 firmware）。"""
     raw_active = payload.get("running") if "running" in payload else payload.get("active")
     sampling_active = bool(raw_active) if isinstance(raw_active, bool) else None
-
-    session_obj = payload.get("session")
-    session_id: str | None = None
-    firmware: str | None = None
-    if isinstance(session_obj, Mapping):
-        session_id = _first_non_empty_str(session_obj, ("id", "session_id", "sessionId"))
-        firmware = _first_non_empty_str(session_obj, ("firmware", "firmwareVersion", "elfHash"))
-    if session_id is None:
-        session_id = _first_non_empty_str(payload, ("session_id", "sessionId"))
-    if firmware is None:
-        firmware = _first_non_empty_str(payload, ("firmware", "firmwareVersion", "elfHash"))
-    return (sampling_active, session_id, firmware)
+    meta: dict[str, object] = {}
+    for key in ("mode", "source", "key", "intervalMs", "starting", "canRead", "canWrite"):
+        if key in payload:
+            meta[key] = payload[key]
+    return (sampling_active, meta)
 
 
-def _parse_read_values(payload: Any) -> dict[str, dict[str, Any]]:
-    """解析 variables.read 响应，统一为变量路径到读数详情的映射。"""
-    if isinstance(payload, list):
-        return _parse_variables_list(payload)
+def _parse_debug_status(payload: Any) -> tuple[str | None, dict[str, object]]:
+    """解析真实上游 debug.status（从 session.id 提取活动调试会话，无会话时保持 None）。"""
     if not isinstance(payload, Mapping):
+        return (None, {})
+    session_obj = payload.get("session")
+    session_id = (
+        _first_non_empty_str(session_obj, ("id", "session_id", "sessionId"))
+        if isinstance(session_obj, Mapping)
+        else None
+    )
+    meta: dict[str, object] = {}
+    if isinstance(payload.get("state"), str):
+        meta["state"] = payload["state"]
+    if isinstance(payload.get("paused"), bool):
+        meta["paused"] = payload["paused"]
+    if isinstance(session_obj, Mapping):
+        meta["session_name"] = _first_non_empty_str(session_obj, ("name",))
+    if isinstance(payload.get("sessions"), list):
+        meta["session_count"] = len(payload["sessions"])
+    return (session_id, meta)
+
+
+def _format_variable_error_entry(entry: Mapping[str, Any]) -> tuple[str | None, str]:
+    """将上游 variableErrors 单条失败记录格式化为 (变量名, 脱敏错误说明)。"""
+    name = _first_non_empty_str(entry, ("requestedName", "name", "variable"))
+    raw_err = entry.get("error")
+    if isinstance(raw_err, Mapping):
+        code = _first_non_empty_str(raw_err, ("code",)) or "READ_ERROR"
+        msg = _first_non_empty_str(raw_err, ("message",)) or "读取失败"
+        return (name, redact_text(f"{code}: {msg}"))
+    if isinstance(raw_err, str) and raw_err.strip():
+        return (name, redact_text(raw_err.strip()))
+    fallback = _first_non_empty_str(entry, ("message", "code")) or "读取失败"
+    return (name, redact_text(fallback))
+
+
+def _extract_warning_text(item: object) -> str | None:
+    """从单条字符串或字典告警中提取脱敏文本。"""
+    if isinstance(item, str) and item.strip():
+        return redact_text(item.strip())
+    if isinstance(item, Mapping):
+        text = _first_non_empty_str(item, ("message", "warning", "code"))
+        return None if text is None else redact_text(text)
+    return None
+
+
+def _parse_read_warnings(raw_warnings: object) -> list[str]:
+    """提取并脱敏 variables.read 响应顶层 warnings 列表。"""
+    if isinstance(raw_warnings, str) and raw_warnings.strip():
+        return [redact_text(raw_warnings.strip())]
+    if not isinstance(raw_warnings, list):
+        return []
+    out: list[str] = []
+    for item in raw_warnings:
+        text = _extract_warning_text(item)
+        if text is not None:
+            out.append(text)
+    return out
+
+
+def _parse_variable_errors(raw_errors: object) -> dict[str, str]:
+    """解析 variables.read 响应中的 variableErrors 列表为变量名到错误说明的映射。"""
+    if not isinstance(raw_errors, list):
         return {}
+    errors: dict[str, str] = {}
+    for entry in raw_errors:
+        if not isinstance(entry, Mapping):
+            continue
+        err_name, err_text = _format_variable_error_entry(entry)
+        if err_name is not None:
+            errors[err_name] = err_text
+    return errors
+
+
+def _parse_read_response(
+    payload: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], list[str], bool]:
+    """解析上游 variables.read 响应，提取读数、variableErrors、warnings 与 partial。"""
+    if isinstance(payload, list):
+        return (_parse_variables_list(payload), {}, [], False)
+    if not isinstance(payload, Mapping):
+        return ({}, {}, [], False)
+
+    read_map: dict[str, dict[str, Any]] = {}
     raw_list = payload.get("readings") or payload.get("items")
     if isinstance(raw_list, list):
-        return _parse_variables_list(raw_list)
-    raw_map = payload.get("values")
-    if isinstance(raw_map, Mapping):
-        return {
+        read_map = _parse_variables_list(raw_list)
+    elif isinstance(payload.get("values"), Mapping):
+        raw_map = payload["values"]
+        read_map = {
             str(k): (dict(v) if isinstance(v, Mapping) else {"value": v, "ok": True})
             for k, v in raw_map.items()
         }
-    return {}
+
+    read_errors = _parse_variable_errors(payload.get("variableErrors"))
+    top_warnings = _parse_read_warnings(payload.get("warnings"))
+    is_partial = bool(payload.get("partial") is True or read_errors)
+    return (read_map, read_errors, top_warnings, is_partial)
 
 
 @dataclass(frozen=True)
@@ -542,11 +680,32 @@ def _build_variable_warnings(
     return tuple(item_warnings)
 
 
+def _resolve_read_outcome(
+    read_meta: Mapping[str, Any] | None,
+    variable_error: str | None,
+) -> tuple[bool | None, str | None, Any]:
+    """合并 variables.read 读数与 variableErrors，明确区分读取成功、读取失败与未读取。"""
+    if variable_error is not None:
+        return (False, variable_error, None)
+    if read_meta is None:
+        return (None, None, None)
+    raw_ok = read_meta.get("ok")
+    inline_err = _first_non_empty_str(read_meta, ("error", "message"))
+    if inline_err is not None:
+        inline_err = redact_text(inline_err)
+    read_ok = bool(raw_ok) if isinstance(raw_ok, bool) else (inline_err is None)
+    val = read_meta.get("value")
+    if val is None and "valueText" in read_meta:
+        val = read_meta.get("valueText")
+    return (read_ok, inline_err, val)
+
+
 def _assemble_inspected_variable(
     name: str,
     *,
     var_meta: Mapping[str, Any] | None,
     read_meta: Mapping[str, Any] | None,
+    variable_error: str | None,
     hist_meta: Mapping[str, Any] | None,
     decl: ChannelDeclaration | None,
     watched: bool,
@@ -558,17 +717,14 @@ def _assemble_inspected_variable(
     r_meta = read_meta or {}
     h_meta = hist_meta or {}
 
-    value_type = _first_non_empty_str(v_meta, ("value_type", "valueType", "type"))
+    value_type = _first_non_empty_str(v_meta, ("type", "value_type", "valueType"))
+    if value_type is None:
+        value_type = _first_non_empty_str(r_meta, ("type", "value_type", "valueType"))
     address = _first_non_empty_str(v_meta, ("address", "addr"))
+    if address is None:
+        address = _first_non_empty_str(r_meta, ("address", "addr"))
 
-    read_ok: bool | None = None
-    read_error: str | None = None
-    current_value: Any = None
-    if read_meta is not None:
-        raw_ok = r_meta.get("ok")
-        read_error = _first_non_empty_str(r_meta, ("error", "message"))
-        read_ok = bool(raw_ok) if isinstance(raw_ok, bool) else (read_error is None)
-        current_value = r_meta.get("value")
+    read_ok, read_error, current_value = _resolve_read_outcome(read_meta, variable_error)
 
     earliest = _first_number(
         h_meta,
@@ -618,6 +774,36 @@ def _assemble_inspected_variable(
     )
 
 
+def _read_target_variables(
+    client: BridgeRpcClient,
+    *,
+    read_targets: tuple[str, ...],
+    timeout_s: float,
+    invoked: list[str],
+    warnings: list[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], bool]:
+    """执行只读 variables.read 并透传顶层 warnings 与 partial/variableErrors 告警。"""
+    if not read_targets:
+        return ({}, {}, False)
+    read_ok, read_payload, _ = _safe_rpc_call(
+        client,
+        "variables.read",
+        {"variables": list(read_targets)},
+        timeout_s=timeout_s,
+        invoked=invoked,
+        warnings=warnings,
+    )
+    if not read_ok:
+        return ({}, {}, False)
+    read_map, read_errors, top_warnings, is_partial = _parse_read_response(read_payload)
+    for item_warn in top_warnings:
+        warnings.append(f"上游 variables.read 告警：{item_warn}")
+    if read_errors:
+        failed_list = ", ".join(f"{k} ({v})" for k, v in read_errors.items())
+        warnings.append(f"variables.read 部分变量读取失败：{failed_list}")
+    return (read_map, read_errors, is_partial)
+
+
 def _query_bridge_readonly_state(
     client: BridgeRpcClient,
     *,
@@ -627,7 +813,7 @@ def _query_bridge_readonly_state(
     invoked: list[str],
     warnings: list[str],
 ) -> dict[str, Any]:
-    """批量调用现有 EmberProbe Bridge 只读方法收集变量、观察、图表、历史与采样状态。"""
+    """批量调用现有 EmberProbe Bridge 只读方法收集变量、观察、图表、历史、采样与调试会话状态。"""
     cap_ok, cap_payload, _ = _safe_rpc_call(
         client, "capabilities", {}, timeout_s=timeout_s, invoked=invoked, warnings=warnings
     )
@@ -641,8 +827,8 @@ def _query_bridge_readonly_state(
                 + "），严禁通过反复 CSV 导出伪装实时流，仅支持离线录制或快照分析。"
             )
 
-    _, var_list_payload, _ = _safe_rpc_call(
-        client, "variables.list", {}, timeout_s=timeout_s, invoked=invoked, warnings=warnings
+    listed_vars, list_meta = _fetch_all_listed_variables(
+        client, timeout_s=timeout_s, invoked=invoked, warnings=warnings
     )
     _, watch_payload, _ = _safe_rpc_call(
         client, "watch.list", {}, timeout_s=timeout_s, invoked=invoked, warnings=warnings
@@ -668,8 +854,16 @@ def _query_bridge_readonly_state(
     _, samp_payload, _ = _safe_rpc_call(
         client, "sampling.status", {}, timeout_s=timeout_s, invoked=invoked, warnings=warnings
     )
+    _, debug_payload, _ = _safe_rpc_call(
+        client,
+        "debug.status",
+        {},
+        timeout_s=timeout_s,
+        invoked=invoked,
+        warnings=warnings,
+        suppress_error_codes=("METHOD_NOT_FOUND",),
+    )
 
-    listed_vars = _parse_variables_list(var_list_payload)
     sidebar_vars, chart_watch_vars, chart_panel_id = _parse_watch_list(watch_payload)
     watched_set = sidebar_vars | chart_watch_vars
     visible_set, panels_meta = _parse_chart_panels(
@@ -680,23 +874,23 @@ def _query_bridge_readonly_state(
     history_map, history_rev, history_meta = _parse_history_status(hist_payload)
 
     read_targets = requested_names or tuple(listed_vars.keys())
-    read_map: dict[str, dict[str, Any]] = {}
-    if read_values and read_targets:
-        read_ok, read_payload, _ = _safe_rpc_call(
+    read_map, read_errors, read_partial = (
+        _read_target_variables(
             client,
-            "variables.read",
-            {"variables": list(read_targets)},
+            read_targets=read_targets,
             timeout_s=timeout_s,
             invoked=invoked,
             warnings=warnings,
         )
-        if read_ok:
-            read_map = _parse_read_values(read_payload)
+        if read_values
+        else ({}, {}, False)
+    )
 
     return {
         "connected": cap_ok or bool(listed_vars) or samp_payload is not None,
         "capability": capability,
         "listed_vars": listed_vars,
+        "list_meta": list_meta,
         "watched_set": watched_set,
         "visible_set": visible_set,
         "history_map": history_map,
@@ -706,7 +900,10 @@ def _query_bridge_readonly_state(
         "panels_meta": panels_meta,
         "history_meta": history_meta,
         "sampling_payload": samp_payload if isinstance(samp_payload, Mapping) else {},
+        "debug_payload": debug_payload if isinstance(debug_payload, Mapping) else {},
         "read_map": read_map,
+        "read_errors": read_errors,
+        "read_partial": read_partial,
     }
 
 
@@ -723,6 +920,7 @@ def _collect_target_variable_names(
     watched_set: set[str],
     visible_set: set[str],
     history_map: Mapping[str, Any],
+    read_errors: Mapping[str, str],
     decl_by_var: Mapping[str, ChannelDeclaration],
 ) -> list[str]:
     """按调用请求或全量去重汇总需要输出查验结果的变量路径列表。"""
@@ -735,6 +933,7 @@ def _collect_target_variable_names(
         sorted(watched_set),
         sorted(visible_set),
         list(history_map.keys()),
+        list(read_errors.keys()),
     )
     for source in sources:
         _append_unique(ordered, source)
@@ -757,6 +956,7 @@ def _query_bridge_if_available(
             "connected": False,
             "capability": None,
             "listed_vars": {},
+            "list_meta": {},
             "watched_set": set(),
             "visible_set": set(),
             "history_map": {},
@@ -766,7 +966,10 @@ def _query_bridge_if_available(
             "panels_meta": {},
             "history_meta": {},
             "sampling_payload": {},
+            "debug_payload": {},
             "read_map": {},
+            "read_errors": {},
+            "read_partial": False,
         }
     try:
         return _query_bridge_readonly_state(
@@ -782,6 +985,30 @@ def _query_bridge_if_available(
             client.close()
 
 
+def _attach_inspection_details(
+    details: dict[str, object],
+    bridge_state: Mapping[str, Any],
+    sampling_meta: Mapping[str, object],
+    debug_meta: Mapping[str, object],
+) -> None:
+    """将分页、图表、历史、采样、调试会话与部分读取错误元数据写入报告 details。"""
+    if bridge_state["list_meta"]:
+        details["variables_list"] = bridge_state["list_meta"]
+    if bridge_state["panels_meta"]:
+        details["chart_panels"] = bridge_state["panels_meta"]
+    if bridge_state["history_meta"]:
+        details["chart_history"] = bridge_state["history_meta"]
+    if bridge_state["history_err_code"]:
+        details["history_status_error"] = bridge_state["history_err_code"]
+    if sampling_meta:
+        details["sampling_status"] = dict(sampling_meta)
+    if debug_meta:
+        details["debug_status"] = dict(debug_meta)
+    if bridge_state["read_partial"]:
+        details["read_partial"] = True
+        details["variable_errors"] = dict(bridge_state["read_errors"])
+
+
 def inspect_workspace_variables(
     workspace: Path | str,
     *,
@@ -793,7 +1020,7 @@ def inspect_workspace_variables(
     instance: str | None = None,
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
 ) -> VariableInspectionReport:
-    """在授权工程内只读查验变量、采样状态、历史边界与 channels.toml 物理声明。"""
+    """在授权工程内只读查验变量、采样状态、调试会话、历史边界与 channels.toml 物理声明。"""
     resolved_ws, project_name = validate_authorized_project(workspace)
     requested = tuple(
         item.strip() for item in (variables or ()) if isinstance(item, str) and item.strip()
@@ -821,12 +1048,9 @@ def inspect_workspace_variables(
         warnings=warnings,
     )
 
-    if bridge_state["panels_meta"]:
-        details["chart_panels"] = bridge_state["panels_meta"]
-    if bridge_state["history_meta"]:
-        details["chart_history"] = bridge_state["history_meta"]
-    if bridge_state["history_err_code"]:
-        details["history_status_error"] = bridge_state["history_err_code"]
+    sampling_active, sampling_meta = _parse_sampling_status(bridge_state["sampling_payload"])
+    active_session_id, debug_meta = _parse_debug_status(bridge_state["debug_payload"])
+    _attach_inspection_details(details, bridge_state, sampling_meta, debug_meta)
 
     target_names = _collect_target_variable_names(
         requested,
@@ -834,6 +1058,7 @@ def inspect_workspace_variables(
         bridge_state["watched_set"],
         bridge_state["visible_set"],
         bridge_state["history_map"],
+        bridge_state["read_errors"],
         decl_by_var,
     )
     inspected_items = tuple(
@@ -841,6 +1066,7 @@ def inspect_workspace_variables(
             name,
             var_meta=bridge_state["listed_vars"].get(name),
             read_meta=bridge_state["read_map"].get(name),
+            variable_error=bridge_state["read_errors"].get(name),
             hist_meta=bridge_state["history_map"].get(name),
             decl=decl_by_var.get(name),
             watched=name in bridge_state["watched_set"],
@@ -850,9 +1076,6 @@ def inspect_workspace_variables(
         for name in target_names
     )
 
-    sampling_active, active_session_id, firmware = _parse_sampling_status(
-        bridge_state["sampling_payload"]
-    )
     capability: BridgeRealtimeCapability | None = bridge_state["capability"]
     realtime_capable = bool(capability is not None and capability.realtime_supported)
 
@@ -872,7 +1095,7 @@ def inspect_workspace_variables(
         capability=capability,
         sampling_active=sampling_active,
         active_session_id=active_session_id,
-        firmware=firmware,
+        firmware=None,
         history_revision=bridge_state["history_rev"],
         invoked_readonly_methods=tuple(invoked),
         hardware_write_attempted=False,

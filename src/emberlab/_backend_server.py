@@ -39,6 +39,12 @@ from emberlab._kernel_launcher import (
     RUNTIME_BOUNDARY_ENV,
     WORKSPACE_BOUNDARY_ENV,
 )
+from emberlab._replay_worker import (
+    REPLAY_WORKER_PAYLOAD_FILENAME,
+    REPLAY_WORKER_RESULT_FILENAME,
+    REPLAY_WORKER_STDERR_FILENAME,
+    REPLAY_WORKER_STDOUT_FILENAME,
+)
 from emberlab._stream_task_runner import (
     StreamBackgroundTask,
     TaskConflictError,
@@ -88,6 +94,13 @@ from emberlab.kernel_backend import (
     write_private_json_atomic,
 )
 from emberlab.live_stream import RealtimeCapabilityError
+from emberlab.replay import (
+    ReplayToleranceConfig,
+    _inspect_parent_run,
+    finalize_executed_replay,
+    prepare_replay_run,
+    solidify_non_executing_replay,
+)
 from emberlab.run_store import (
     MAX_INPUT_FILE_BYTES,
     PreparedRun,
@@ -1082,6 +1095,9 @@ class ProjectKernelBackend:
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._execute_lock = threading.Lock()
+        self._replay_lock = threading.Lock()
+        self._active_replay_proc: subprocess.Popen[bytes] | None = None
+        self._replay_interrupted = False
 
         self._km: KernelManager | None = None
         self._client: BlockingKernelClient | None = None
@@ -2021,6 +2037,499 @@ class ProjectKernelBackend:
         finally:
             self._execute_lock.release()
 
+    def _build_replay_worker_payload(self, prepared: PreparedRun) -> dict[str, object]:
+        """构造传递给独立离线重放子进程的输入与运行上下文载荷。"""
+        input_path = (
+            str(prepared.run_dir / prepared.input_info.recording_file)
+            if prepared.input_info.present and prepared.input_info.recording_file
+            else None
+        )
+        parquet_path = (
+            str(prepared.run_dir / prepared.input_info.parquet_file)
+            if prepared.input_info.present and prepared.input_info.parquet_file
+            else None
+        )
+        snap_path = str(prepared.run_dir / prepared.code_info.snapshot_file)
+        return {
+            "code_text": prepared.code_text,
+            "filename": snap_path,
+            "ctx_payload": {
+                "run_id": prepared.run_id,
+                "workspace": str(prepared.workspace),
+                "run_dir": str(prepared.run_dir),
+                "figures_dir": str(prepared.run_dir / "figures"),
+                "config": dict(prepared.config_info.user_config),
+                "selection": dict(prepared.input_info.selection),
+                "input_path": input_path,
+                "parquet_path": parquet_path,
+                "script_path": snap_path,
+                "parent_run_id": prepared.parent_run_id,
+                "snapshot_dir": str(prepared.run_dir / "snapshot"),
+            },
+        }
+
+    def _spawn_replay_worker(
+        self,
+        policy: ExecutionPolicy,
+        payload_file: Path,
+        result_file: Path,
+        guard_log_file: Path,
+        stdout_fp: BinaryIO,
+        stderr_fp: BinaryIO,
+    ) -> tuple[subprocess.Popen[bytes], Any]:
+        """启动与前台持久化 Kernel 完全隔离的独立离线重放 Python 子进程。"""
+        cmd = [
+            sys.executable,
+            "-m",
+            "emberlab._replay_worker",
+            "--workspace",
+            str(self.workspace),
+            "--runtime-dir",
+            str(self.runtime_dir),
+            "--payload-file",
+            str(payload_file),
+            "--result-file",
+            str(result_file),
+            "--guard-log-file",
+            str(guard_log_file),
+            "--parent-pid",
+            str(os.getpid()),
+            "--max-output-chars",
+            str(policy.limits.max_output_chars),
+            "--max-memory-mb",
+            str(policy.limits.max_memory_mb or 0),
+            "--max-cpu-time-s",
+            str(policy.limits.max_cpu_time_s or 0),
+        ]
+        env = build_sanitized_kernel_env(self.runtime_dir, limits=policy.limits)
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self.workspace),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": stdout_fp,
+            "stderr": stderr_fp,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        job_handle = create_windows_kill_on_close_job(proc.pid) if os.name == "nt" else None
+        return (proc, job_handle)
+
+    def _wait_replay_worker(
+        self,
+        proc: subprocess.Popen[bytes],
+        deadline: float,
+    ) -> tuple[bool, bool]:
+        """等待独立离线重放子进程结束，超时或收到停机/中断请求时安全终止子进程。"""
+        timed_out = False
+        interrupted = False
+        while proc.poll() is None:
+            if self._stopping or self._replay_interrupted:
+                interrupted = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.02)
+        if not timed_out and (self._stopping or self._replay_interrupted):
+            interrupted = True
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+        return (timed_out, interrupted)
+
+    def _read_bounded_worker_stream(self, path: Path, max_chars: int) -> tuple[str, bool]:
+        """读取并清理独立重放子进程输出流文件，同时执行凭据脱敏与字符上限截断。"""
+        if not path.is_file() or path.is_symlink():
+            return ("", False)
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        finally:
+            _unlink_regular_file(path)
+        sanitized = redact_text(raw, extra_secrets=(self.token,))
+        if len(sanitized) > max_chars:
+            return (sanitized[:max_chars], True)
+        return (sanitized, False)
+
+    def _read_guard_log_attempts(self, path: Path) -> list[dict[str, str]]:
+        """读取并清理 .runtime 内受保护的离线重放拦截日志 JSONL。"""
+        if not path.is_file() or path.is_symlink():
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        finally:
+            _unlink_regular_file(path)
+        items: list[dict[str, str]] = []
+        for line in lines:
+            parsed = self._parse_guard_log_line(line)
+            if parsed is not None:
+                items.append(parsed)
+        return items
+
+    def _parse_guard_log_line(self, line: str) -> dict[str, str] | None:
+        """解析单条拦截日志 JSONL 并执行凭据脱敏。"""
+        if not line.strip():
+            return None
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return {
+            "operation": str(raw.get("operation") or ""),
+            "target": redact_text(str(raw.get("target") or ""), extra_secrets=(self.token,)),
+        }
+
+    def _merge_blocked_attempts(
+        self,
+        worker_attempts: object,
+        sink_attempts: list[dict[str, str]],
+    ) -> tuple[dict[str, str], ...]:
+        """合并子进程返回与受保护日志通道记录的拦截尝试，去重保序。"""
+        merged: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        raw_list = worker_attempts if isinstance(worker_attempts, list) else []
+        for item in (*sink_attempts, *raw_list):
+            if not isinstance(item, dict):
+                continue
+            op = str(item.get("operation") or "")
+            tgt = redact_text(str(item.get("target") or ""), extra_secrets=(self.token,))
+            key = (op, tgt)
+            if key not in seen:
+                seen.add(key)
+                merged.append({"operation": op, "target": tgt})
+        return tuple(merged)
+
+    def _build_worker_exec_dict(
+        self,
+        *,
+        policy: ExecutionPolicy,
+        exec_id: str,
+        start_ts: float,
+        worker_data: dict[str, Any] | None,
+        sink_attempts: list[dict[str, str]],
+        stdout_text: str,
+        stderr_text: str,
+        cut_stream: bool,
+        timed_out: bool,
+        interrupted: bool,
+    ) -> tuple[dict[str, object], tuple[dict[str, str], ...]]:
+        """将独立重放子进程结果、输出流与受保护拦截日志组装为统一终态落盘字典。"""
+        duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
+        data = worker_data or {}
+        attempts = self._merge_blocked_attempts(data.get("blocked_attempts"), sink_attempts)
+        if timed_out:
+            return (
+                {
+                    "execution_id": exec_id,
+                    "status": "timeout",
+                    "execution_count": None,
+                    "stdout": stdout_text,
+                    "stderr": stderr_text,
+                    "result_text": None,
+                    "error": {
+                        "ename": "TimeoutError",
+                        "evalue": "独立离线重放子进程执行超时，已终止。",
+                        "traceback": [],
+                    },
+                    "kernel_id": "isolated-replay-worker",
+                    "kernel_generation": 0,
+                    "duration_ms": duration_ms,
+                    "truncated": cut_stream,
+                    "summary": "离线重放子进程执行超时。",
+                },
+                attempts,
+            )
+        if interrupted:
+            return (
+                {
+                    "execution_id": exec_id,
+                    "status": "interrupted",
+                    "execution_count": None,
+                    "stdout": stdout_text,
+                    "stderr": stderr_text,
+                    "result_text": None,
+                    "error": {
+                        "ename": "KeyboardInterrupt",
+                        "evalue": "离线重放子进程收到中断或停机请求。",
+                        "traceback": [],
+                    },
+                    "kernel_id": "isolated-replay-worker",
+                    "kernel_generation": 0,
+                    "duration_ms": duration_ms,
+                    "truncated": cut_stream,
+                    "summary": "离线重放子进程已被中断。",
+                },
+                attempts,
+            )
+
+        status = str(data.get("status") or "error")
+        err_obj = data.get("error") if isinstance(data.get("error"), dict) else None
+        if worker_data is None and err_obj is None:
+            err_obj = {
+                "ename": "ReplayWorkerError",
+                "evalue": "独立离线重放子进程异常退出且未写出结果文件。",
+                "traceback": [],
+            }
+        sanitized_err, cut_err = self._sanitize_error_obj(err_obj, policy.limits.max_output_chars)
+        raw_res = data.get("result_text")
+        res_text = (
+            redact_text(str(raw_res), extra_secrets=(self.token,))[: policy.limits.max_output_chars]
+            if raw_res is not None
+            else None
+        )
+        exec_dict: dict[str, object] = {
+            "execution_id": exec_id,
+            "status": status,
+            "execution_count": None,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "result_text": res_text,
+            "error": sanitized_err,
+            "kernel_id": "isolated-replay-worker",
+            "kernel_generation": 0,
+            "duration_ms": float(data.get("duration_ms") or duration_ms),
+            "truncated": cut_stream or cut_err or bool(data.get("truncated", False)),
+            "summary": f"独立离线重放子进程执行结束（状态：{status}）。",
+        }
+        return (exec_dict, attempts)
+
+    def _set_active_replay_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        """登记或清理当前活跃的独立离线重放子进程句柄。"""
+        with self._state_lock:
+            self._active_replay_proc = proc
+            self._replay_interrupted = False
+
+    def _run_replay_worker_process(
+        self,
+        policy: ExecutionPolicy,
+        payload_file: Path,
+        result_file: Path,
+        guard_log_file: Path,
+        stdout_file: Path,
+        stderr_file: Path,
+        timeout_s: float,
+    ) -> tuple[bool, bool]:
+        """在独立子进程中执行重放并等待其完成、超时或被中断。"""
+        job_handle: Any = None
+        try:
+            with open(stdout_file, "wb") as out_fp, open(stderr_file, "wb") as err_fp:
+                proc, job_handle = self._spawn_replay_worker(
+                    policy,
+                    payload_file,
+                    result_file,
+                    guard_log_file,
+                    out_fp,
+                    err_fp,
+                )
+                self._set_active_replay_proc(proc)
+                return self._wait_replay_worker(proc, deadline=time.monotonic() + timeout_s)
+        finally:
+            self._set_active_replay_proc(None)
+            _close_windows_handle(job_handle)
+            _unlink_regular_file(payload_file)
+
+    def _replay_run_isolated(
+        self,
+        policy: ExecutionPolicy,
+        parent: Any,
+        materials: Any,
+        tolerance: ReplayToleranceConfig,
+        experiment_name: str | None,
+        exec_id: str,
+        timeout_s: float,
+        start_ts: float,
+    ) -> dict[str, object]:
+        """在独立隔离 Python 子进程中执行固化快照，绝不共享前台 Kernel 状态。"""
+        prepared = prepare_replay_run(
+            policy,
+            parent,
+            backend_id=self.backend_id,
+            kernel_id="isolated-replay-worker",
+            kernel_generation=0,
+            experiment_name=experiment_name,
+        )
+        payload_file = prepared.run_dir / REPLAY_WORKER_PAYLOAD_FILENAME
+        result_file = prepared.run_dir / REPLAY_WORKER_RESULT_FILENAME
+        guard_log_file = self.runtime_dir / f"replay-guard-{exec_id}.jsonl"
+        stdout_file = prepared.run_dir / REPLAY_WORKER_STDOUT_FILENAME
+        stderr_file = prepared.run_dir / REPLAY_WORKER_STDERR_FILENAME
+        payload_file.write_text(
+            json.dumps(self._build_replay_worker_payload(prepared), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        timed_out, interrupted = self._run_replay_worker_process(
+            policy,
+            payload_file,
+            result_file,
+            guard_log_file,
+            stdout_file,
+            stderr_file,
+            timeout_s,
+        )
+
+        worker_data = _read_optional_json_dict(result_file)
+        _unlink_regular_file(result_file)
+        sink_attempts = self._read_guard_log_attempts(guard_log_file)
+        stdout_text, cut_out = self._read_bounded_worker_stream(
+            stdout_file,
+            policy.limits.max_output_chars,
+        )
+        stderr_text, cut_err = self._read_bounded_worker_stream(
+            stderr_file,
+            policy.limits.max_output_chars,
+        )
+        exec_dict, blocked_attempts = self._build_worker_exec_dict(
+            policy=policy,
+            exec_id=exec_id,
+            start_ts=start_ts,
+            worker_data=worker_data,
+            sink_attempts=sink_attempts,
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            cut_stream=cut_out or cut_err,
+            timed_out=timed_out,
+            interrupted=interrupted,
+        )
+        replay_res = finalize_executed_replay(
+            prepared,
+            parent,
+            materials,
+            exec_dict,
+            tolerance=tolerance,
+            blocked_attempts=blocked_attempts,
+        )
+        return self._audit_and_return_replay(parent, replay_res, blocked_attempts)
+
+    def _audit_and_return_replay(
+        self,
+        parent: Any,
+        replay_res: Any,
+        blocked_attempts: tuple[dict[str, str], ...],
+    ) -> dict[str, object]:
+        """写入脱敏的离线重放审计日志并返回序列化结果。"""
+        audit_code = (
+            "OFFLINE_REPLAY_HARDWARE_BLOCKED"
+            if blocked_attempts
+            else replay_res.verdict.upper()
+        )
+        self.audit.record(
+            "replay_run",
+            outcome="rejected" if blocked_attempts else "allowed",
+            code=audit_code,
+            target=parent.run_id,
+            summary=replay_res.summary,
+            details={
+                "parent_run_id": parent.run_id,
+                "replay_run_id": replay_res.replay_run_id,
+                "verdict": replay_res.verdict,
+                "within_tolerance": replay_res.within_tolerance,
+                "blocked_hardware_attempts": len(blocked_attempts),
+            },
+        )
+        return replay_res.to_dict()
+
+    def replay_run(self, body: dict[str, Any]) -> dict[str, object]:
+        """校验工程权限与父运行持久副本完整性后，在独立子进程执行离线重放并生成差异报告。"""
+        parent_run_id = body.get("parent_run_id")
+        if not isinstance(parent_run_id, str) or not parent_run_id.strip():
+            raise ValueError("parent_run_id 必须为非空字符串。")
+        policy = self._refresh_policy()
+        tolerance = ReplayToleranceConfig.from_mapping(body.get("tolerance"))
+        require_input = bool(body.get("require_input", False))
+        require_integrity = bool(body.get("require_integrity_manifest", False))
+        reexecute_incomplete = bool(body.get("reexecute_incomplete", False))
+        raw_name = body.get("experiment_name")
+        experiment_name = str(raw_name) if isinstance(raw_name, str) and raw_name.strip() else None
+
+        raw_timeout = body.get("timeout_s")
+        timeout_s = (
+            min(DEFAULT_EXECUTE_TIMEOUT_S, policy.limits.max_execute_timeout_s)
+            if raw_timeout is None
+            else _parse_positive_timeout(raw_timeout, DEFAULT_EXECUTE_TIMEOUT_S)
+        )
+
+        parent, materials = _inspect_parent_run(
+            policy,
+            parent_run_id,
+            require_input=require_input,
+            require_integrity_manifest=require_integrity,
+        )
+        if not materials.intact:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="tampered",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+        if not materials.complete:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="missing_materials",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+        if parent.status in ("interrupted", "timeout", "running") and not reexecute_incomplete:
+            return solidify_non_executing_replay(
+                policy,
+                parent,
+                materials,
+                verdict="incomplete_parent_preserved",
+                tolerance=tolerance,
+                experiment_name=experiment_name,
+            ).to_dict()
+
+        code_text = parent.read_code_snapshot()
+        self._validate_execute_limits(
+            policy,
+            code=code_text,
+            timeout_s=timeout_s,
+            is_script=(parent.mode == "script"),
+        )
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
+        exec_id = f"exec-{uuid.uuid4().hex[:12]}"
+        if not self._replay_lock.acquire(timeout=timeout_s):
+            raise KernelBusyTimeoutError(
+                f"当前工程正有其他离线重放执行，排队等待超过 {timeout_s:.2f}s，"
+                "已取消本次重放且未创建新运行。"
+            )
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KernelBusyTimeoutError(
+                    f"离线重放排队耗尽请求期限（{timeout_s:.2f}s），"
+                    "已取消本次重放且未创建新运行。"
+                )
+            return self._replay_run_isolated(
+                policy,
+                parent,
+                materials,
+                tolerance,
+                experiment_name,
+                exec_id,
+                remaining,
+                start_ts,
+            )
+        finally:
+            self._replay_lock.release()
+
     def list_runs_payload(self) -> dict[str, object]:
         """只读返回当前工程全部固化运行摘要列表。"""
         return {"runs": [item.to_dict() for item in list_runs(self.workspace)]}
@@ -2592,8 +3101,19 @@ class ProjectKernelBackend:
         with self._state_lock:
             return self._kernel_state
 
+    def _interrupt_active_replay_worker(self) -> bool:
+        """若当前有活跃离线重放子进程，则标记中断并通知其退出，不影响前台交互变量。"""
+        with self._state_lock:
+            proc = self._active_replay_proc
+            if proc is None or proc.poll() is not None:
+                return False
+            self._replay_interrupted = True
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        return True
+
     def interrupt(self) -> dict[str, object]:
-        """无阻塞地中断当前前台计算，保留持久化 Kernel、交互变量与后台任务。"""
+        """无阻塞地中断当前前台计算或活跃重放子进程，保留持久化 Kernel、交互变量与后台任务。"""
         with self._state_lock:
             km = self._km
             interrupt_file = self._interrupt_file
@@ -2606,7 +3126,12 @@ class ProjectKernelBackend:
             raise RuntimeError("持久化 Kernel 未存活，无法中断，可执行 restart 重建。")
 
         if prev_state != "busy":
-            impact = "当前无正在运行的前台计算，Kernel 保持 idle，交互命名空间未受影响。"
+            stopped_replay = self._interrupt_active_replay_worker()
+            impact = (
+                "已中断正在运行的独立离线重放子进程；持久化 Kernel 与交互命名空间未受影响。"
+                if stopped_replay
+                else "当前无正在运行的前台计算，Kernel 保持 idle，交互命名空间未受影响。"
+            )
             with self._state_lock:
                 self._last_state_change = impact
             return {
@@ -2615,7 +3140,7 @@ class ProjectKernelBackend:
                 "kernel_generation": kernel_gen,
                 "previous_kernel_state": prev_state,
                 "kernel_state": prev_state,
-                "interrupted": False,
+                "interrupted": stopped_replay,
                 "active_execution_id": None,
                 "namespace_preserved": True,
                 "impact_summary": impact,
@@ -2781,9 +3306,10 @@ class ProjectKernelBackend:
         server.shutdown()
 
     def cleanup(self) -> None:
-        """停止托管 Kernel、清理工程任务子进程并删除状态与连接文件。"""
+        """停止托管 Kernel、清理工程任务与活跃重放子进程并删除状态与连接文件。"""
         with self._lifecycle_lock:
             self._stopping = True
+            self._interrupt_active_replay_worker()
             self.tasks.shutdown_all()
             self._shutdown_current_kernel_unlocked()
             _unlink_regular_file(self.state_file)
@@ -3039,6 +3565,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             )
         if path == "/v1/runs/submit":
             return backend.submit_run(body)
+        if path == "/v1/runs/replay":
+            return backend.replay_run(body)
         if path == "/v1/tasks":
             if body.get("mode") is not None:
                 return backend.submit_stream_task(body)

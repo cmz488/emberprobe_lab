@@ -13,7 +13,8 @@ emberlab audit <workspace> --limit 20
 ```
 
 - `emberlab status` 显示后端 PID、持久化 Kernel 代次与状态。
-- `emberlab tasks <workspace>` 列出工程全部统一隔离后台任务（同时包含 T16 三模式任务与 T18 通用任务），对存在错误、过期或待确认恢复的任务直接标注 `【错误】`、`【过期】`、`【待确认】`，损坏任务目录同样显式报错而不静默隐藏。
+- `emberlab tasks <workspace>` 在线时列出工程全部隔离后台任务（含 T16 持久化流任务与 T18 在线通用任务）；后端停止后离线列出所有持久化流任务（`rolling`/`cumulative`/`snapshot`）。对存在错误、过期或待确认恢复的任务直接标注 `【错误】`、`【过期】`、`【待确认】`，损坏任务目录同样显式报错而不静默隐藏。
+- **边界说明**：不带 `--mode` 提交的 T18 通用隔离任务仅在工程后端在线期间可查询/控制，其产物为扁平 JSON 文件（`artifact_path` 自动生成的文件名可能与 `task_id` 不同），不写入 `<task_id>/metadata.json`，后端停止后不会出现在离线任务列表且不可经 `emberlab export --task-id` 离线导出；需离线接管与无 AI 导出时请使用 `--mode snapshot|rolling|cumulative` 或 T15 固化运行（`--run-id`）。
 
 ### 1.2 连接同一持久化 Kernel 查看交互上下文
 
@@ -67,7 +68,7 @@ emberlab tasks <workspace> \
 
 ## 2. 无需 AI 导出结果（在线与离线通用）
 
-即使工程后端已经停止（`emberlab stop <workspace>`），人工仍可脱离 AI 与实时设备直接导出持久化任务（含 T16 三模式任务与 T18 通用隔离任务）或 T15 固化运行记录（严格只读、绝不自动执行脚本，导出元数据固定声明 `ai_used=false`、`hardware_verified=false`）：
+即使工程后端已经停止（`emberlab stop <workspace>`），人工仍可脱离 AI 与实时设备直接导出**持久化流任务**（`--mode rolling|cumulative|snapshot`，落盘于 `emberlab/runs/tasks/<task_id>/metadata.json`）或 **T15 固化运行记录**（`--run-id`）；导出严格只读、绝不自动执行脚本，元数据固定声明 `ai_used=false`、`hardware_verified=false`。不带 `--mode` 的 T18 通用隔离任务仅在线可查且产物为扁平 JSON，后端停止后调用 `emberlab export --task-id` 会明确返回 `INVALID_ARGUMENT`（后台任务记录不存在）：
 
 ```bash
 # 导出后台任务为中文 Markdown 报告（含顶部告警、窗口表、错误堆栈与事件轨迹）

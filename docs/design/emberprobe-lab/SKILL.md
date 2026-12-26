@@ -16,12 +16,13 @@ description: 指导 AI Agent 使用现有 EmberProbe MCP 工具与 EmberProbe La
 ## 1. 复用工具清单（零独立 MCP Server）
 
 1. **现有 EmberProbe 上游只读工具**：
-   - `variables_list`（`variables.list`）：列出 ELF/目标可查询变量及类型；
-   - `variables_read`（`variables.read`）：只读获取当前瞬时值；
+   - `variables_list`（`variables.list`）：按 `{start, count, nextStart}` 分页列出 ELF/目标 `symbols[]` 符号及类型/地址；
+   - `variables_read`（`variables.read`）：只读获取当前瞬时值、解析 `partial` / `variableErrors` 失败项与顶层 `warnings`，明确区分读取失败与未读取；
    - `watch_list`（`watch.list`）：读取侧栏 `sidebar` 与图表 `chart.variables` 观察列表；
    - `chart_panels_list`（`chart.panels.list`）：查询焦点与就绪图表面板元数据；
    - `chart_history_status`（`chart.history.status`）：读取 scope 级归档行数与起止毫秒时间戳（区分 `LIVE_PANEL_NOT_OPEN`）；
-   - `sampling_status`（`sampling.status`）：查询采样运行态与活动 `session.id`（不伪造未返回的固件字段）。
+   - `sampling_status`（`sampling.status`）：查询采样运行态与模式（不含调试会话或固件字段，不伪造）；
+   - `debug_status`（`debug.status`）：查询活动调试会话 `session.id` 与运行/暂停态（无活动调试会话时诚实返回 `null`）。
 2. **T19 复用 EmberProbe MCP 的 Lab 计算工具**（`toolset: "lab"`）：
    - `lab_status`（只读查询后端与持久化 Kernel 状态，不自动启动）；
    - `lab_start`（手动或幂等启动授权工程后端）；
@@ -30,8 +31,8 @@ description: 指导 AI Agent 使用现有 EmberProbe MCP 工具与 EmberProbe La
    - `lab_interrupt` / `lab_restart` / `lab_stop`（仅作用于选中工程）。
 3. **统一 Lab SDK / CLI 入口（Agent 与人工共享同一 T16/T18 服务与任务空间）**：
    - 只读变量查验：`emberlab inspect-vars <workspace> --json`（合并上游只读工具与 `emberlab/channels.toml`）；
-   - 统一后台任务：`emberlab tasks <workspace> ...` / `emberlab.submit_background_task(...)` / `emberlab.list_background_tasks(...)` / `emberlab.get_background_task(...)` / `emberlab.get_background_task_results(...)`；
-   - 无 AI 结果导出：`emberlab export <workspace> (--task-id <tid> | --run-id <rid>) --format markdown|json|csv -o <path>`；
+   - 统一后台任务：`emberlab tasks <workspace> ...` / `emberlab.submit_background_task(...)` / `emberlab.list_background_tasks(...)` / `emberlab.get_background_task(...)` / `emberlab.get_background_task_results(...)`（需要离线查看与无 AI 导出时务必指定 `--mode snapshot|rolling|cumulative`）；
+   - 无 AI 结果导出：`emberlab export <workspace> (--task-id <tid> | --run-id <rid>) --format markdown|json|csv -o <path>`（离线覆盖持久化流任务 `rolling`/`cumulative`/`snapshot` 与 T15 固化运行）；
    - 脱敏安全审计：`emberlab audit <workspace>`。
 
 ## 2. 标准工作流
@@ -39,7 +40,7 @@ description: 指导 AI Agent 使用现有 EmberProbe MCP 工具与 EmberProbe La
 ### 第 1 步：核查工程状态并只读查验变量
 
 1. 调用 `lab_status` 检查授权工程后端与持久化 Kernel 状态；必要时提示开发者先执行 `emberlab init` / `emberlab doctor`。
-2. 调用现有只读工具（`variables_list`、`variables_read`、`watch_list`、`chart_panels_list`、`chart_history_status`、`sampling_status`）或运行：
+2. **调用现有只读工具（`variables_list`、`variables_read`、`watch_list`、`chart_panels_list`、`chart_history_status`、`sampling_status`、`debug_status`）或运行**：
    ```bash
    emberlab inspect-vars <workspace> --json
    ```
@@ -77,7 +78,8 @@ description: 指导 AI Agent 使用现有 EmberProbe MCP 工具与 EmberProbe La
      --auto-start --json
    ```
    离线录制分析则传入 `--mode snapshot --input emberlab/<recording>.json`。
-2. 提交瞬间会在 `<workspace>/emberlab/runs/tasks/<task_id>/snapshot/` 原子固化 `code.py`（SHA-256）、`config.json`、`lab.toml`、`channels.toml`，并在 T18 进程隔离子进程（含资源配额与 audit hook）中独立运行；后续原地编辑脚本或重置 Kernel 均不影响正在运行的旧任务。
+2. 提交**持久化流任务**（`--mode rolling|cumulative|snapshot`）瞬间会在 `<workspace>/emberlab/runs/tasks/<task_id>/snapshot/` 原子固化 `code.py`（SHA-256）、`config.json`、`lab.toml`、`channels.toml` 与 `metadata.json`，并在 T18 进程隔离子进程（含资源配额与 audit hook）中独立运行；后续原地编辑脚本或重置 Kernel 均不影响正在运行的旧任务。
+   > **与 T18 通用隔离任务的边界**：不带 `--mode` 的通用任务仅在工程后端在线期间可经 `emberlab tasks` 查询/控制，其落盘产物为扁平结果 JSON（`artifact_path` 自动生成的文件名可能与 `task_id` 不同），不生成 `runs/tasks/<task_id>/metadata.json` 目录，后端停止后不可离线列表或经 `emberlab export --task-id` 导出。需要离线交接与无 AI 导出时，请使用 `--mode snapshot|rolling|cumulative` 或 T15 `emberlab submit` 固化运行。
 
 ### 第 4 步：查询后台任务状态、窗口结果与固化运行摘要
 
@@ -105,4 +107,4 @@ Agent 退出对话或断开连接不会停止工程后端、持久化 Kernel 与
 | 数据停更或超时过期 | `is_stale == true` 或 `quality_flags` 含 `"stale"` | 明确展示 `stale_reason` 与最后有效时间，禁止把过期结果当作当前有效结论；超时不伪造缺失样本数 |
 | 断连、会话或固件切换 | `state == "awaiting_reconfirm"`，`pending_confirmation != null` | 禁止静默拼接旧段与新段，禁止直接 `resume`；须由人工核对后显式提供 `--expected-session-id`（固件变更时附 `--expected-firmware`）执行 `--action confirm-recovery` |
 | 缺口或积压跳过 | `skipped_ranges` 非空或 `quality_flags` 含 `"discontinuous"` / `"missing"` | 按策略记录跳过范围或补读审计，未知缺失样本数保留 `null`（未知） |
-| 离线或后端停止 | 后端已停止，无 AI 参与 | 人工仍可只读运行 `emberlab tasks <ws>`、`emberlab runs <ws>` 与 `emberlab export` 导出全部结果与错误/过期提示，绝不自动执行代码 |
+| 离线或后端停止 | 后端已停止，无 AI 参与 | 人工仍可只读运行 `emberlab tasks <ws>`、`emberlab runs <ws>` 与 `emberlab export` 导出全部持久化流任务（`rolling`/`cumulative`/`snapshot`）与 T15 固化运行及错误/过期提示，绝不自动执行代码（T18 不带 `--mode` 的通用隔离任务仅在线可查，停机后明确报任务记录不存在） |

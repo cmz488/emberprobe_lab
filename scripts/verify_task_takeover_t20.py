@@ -109,7 +109,8 @@ class _LocalLoopbackBridge:
         self.token = f"t20-loopback-{secrets.token_hex(8)}"
         self.instance_id = secrets.token_hex(16)
         self.lock = threading.Lock()
-        self.session_id = "sess-t20-verify-01"
+        self.session_id = "lab-stream-t20-verify-01"
+        self.debug_session_id: str | None = "dbg-sess-t20-verify-01"
         self.firmware = "loopback-fw@1.0.0"
         self.write_methods_called: list[str] = []
         self.unsubscribed_ids: list[str] = []
@@ -217,7 +218,107 @@ class _LocalLoopbackBridge:
             self.firmware = new_firmware
             self._batches.setdefault(new_session_id, [])
 
-    def _readonly_response(self, method: str) -> dict[str, object] | None:
+    def _variables_list_response(self, params: dict[str, Any]) -> dict[str, object]:
+        """按上游真实 {start, count, nextStart, symbols} 形状分页返回符号表。"""
+        symbols: list[dict[str, object]] = [
+            {
+                "name": "motor.speed",
+                "displayName": "电机转速",
+                "sourceFile": "src/motor.c",
+                "address": "0x20000100",
+                "size": 8,
+                "type": "float64",
+                "composite": False,
+            },
+            {
+                "name": "sensor.raw",
+                "sourceFile": "src/sensor.c",
+                "address": "0x20000108",
+                "size": 2,
+                "type": "uint16",
+                "composite": False,
+            },
+        ]
+        for idx in range(205):
+            symbols.append(
+                {
+                    "name": f"diag.reg_{idx:03d}",
+                    "sourceFile": "src/diag.c",
+                    "address": f"0x{0x20001000 + idx * 4:08X}",
+                    "size": 4,
+                    "type": "uint32",
+                    "composite": False,
+                }
+            )
+        start = int(params.get("start") or 0)
+        count = int(params.get("count") or 50)
+        page = symbols[start : start + count]
+        res: dict[str, object] = {
+            "elf": "/tmp/t20-verify.elf",
+            "query": str(params.get("query") or ""),
+            "total": len(symbols),
+            "start": start,
+            "count": len(page),
+            "symbols": page,
+        }
+        if start + len(page) < len(symbols):
+            res["nextStart"] = start + len(page)
+        return {"ok": True, "result": res}
+
+    def _variables_read_response(self, params: dict[str, Any]) -> dict[str, object]:
+        """按上游真实 values/partial/variableErrors/warnings 形状返回只读变量值。"""
+        known: dict[str, tuple[object, str, str]] = {
+            "motor.speed": (100.0, "float64", "0x20000100"),
+            "sensor.raw": (1024, "uint16", "0x20000108"),
+        }
+        raw_req = params.get("variables")
+        requested = raw_req if isinstance(raw_req, list) else ["motor.speed", "sensor.raw"]
+        values: dict[str, dict[str, object]] = {}
+        var_errors: list[dict[str, object]] = []
+        for item in requested:
+            name = item if isinstance(item, str) else str(item.get("name") or "")
+            if name in known:
+                val, vtype, addr = known[name]
+                values[name] = {
+                    "requestedName": name,
+                    "value": val,
+                    "valueText": str(val),
+                    "type": vtype,
+                    "address": addr,
+                }
+                continue
+            if name.startswith("diag.reg_"):
+                values[name] = {
+                    "requestedName": name,
+                    "value": 0,
+                    "valueText": "0",
+                    "type": "uint32",
+                    "address": "0x20001000",
+                }
+                continue
+            var_errors.append(
+                {
+                    "requestedName": name,
+                    "error": {
+                        "code": "VARIABLE_NOT_FOUND",
+                        "message": f"Variable {name} not found",
+                    },
+                }
+            )
+        res: dict[str, object] = {
+            "source": "openocd",
+            "elf": "/tmp/t20-verify.elf",
+            "firmwareConsistency": "unchecked",
+            "timestamp": 1700000000000,
+            "values": values,
+        }
+        if var_errors:
+            res["warnings"] = ["部分变量读取失败，请检查符号路径"]
+            res["partial"] = True
+            res["variableErrors"] = var_errors
+        return {"ok": True, "result": res}
+
+    def _readonly_response(self, method: str, params: dict[str, Any]) -> dict[str, object] | None:
         """按真实上游响应形状响应基线只读方法。"""
         if method == "capabilities":
             return {
@@ -234,6 +335,7 @@ class _LocalLoopbackBridge:
                         "chart.panels.list",
                         "chart.history.status",
                         "sampling.status",
+                        "debug.status",
                         "lab.subscribe",
                         "lab.pull",
                         "lab.history.query",
@@ -244,33 +346,9 @@ class _LocalLoopbackBridge:
         if method == "config.get":
             return {"ok": True, "result": {"workspaceTrusted": True}}
         if method == "variables.list":
-            return {
-                "ok": True,
-                "result": {
-                    "variables": [
-                        {
-                            "variable": "motor.speed",
-                            "valueType": "float64",
-                            "address": "0x20000100",
-                        },
-                        {
-                            "variable": "sensor.raw",
-                            "valueType": "uint16",
-                            "address": "0x20000108",
-                        },
-                    ]
-                },
-            }
+            return self._variables_list_response(params)
         if method == "variables.read":
-            return {
-                "ok": True,
-                "result": {
-                    "values": {
-                        "motor.speed": {"ok": True, "value": 100.0},
-                        "sensor.raw": {"ok": True, "value": 1024},
-                    }
-                },
-            }
+            return self._variables_read_response(params)
         if method == "watch.list":
             return {
                 "ok": True,
@@ -318,7 +396,34 @@ class _LocalLoopbackBridge:
                 "ok": True,
                 "result": {
                     "running": True,
-                    "session": {"id": self.session_id},
+                    "mode": "standalone-sampling",
+                    "intentEnabled": True,
+                    "canRead": True,
+                    "canWrite": False,
+                    "snapshotReady": True,
+                    "source": "openocd",
+                    "key": "sb.sampling",
+                    "starting": False,
+                    "intervalMs": 50,
+                },
+            }
+        if method == "debug.status":
+            return {
+                "ok": True,
+                "result": {
+                    "state": "running" if self.debug_session_id else "none",
+                    "paused": False,
+                    "session": (
+                        {
+                            "id": self.debug_session_id,
+                            "name": "T20-Verify-Debugger",
+                            "workspace": str(self.workspace),
+                        }
+                        if self.debug_session_id
+                        else None
+                    ),
+                    "capabilities": {"read": True, "write": False},
+                    "sessions": [],
                 },
             }
         return None
@@ -475,7 +580,7 @@ class _LocalLoopbackBridge:
         if method in ("variables.write", "sampling.start", "sampling.stop", "chart.history.clear"):
             with self.lock:
                 self.write_methods_called.append(method)
-        readonly = self._readonly_response(method)
+        readonly = self._readonly_response(method, params)
         if readonly is not None:
             return readonly
         if method == "lab.subscribe":
@@ -615,10 +720,19 @@ def _verify_upstream_dev_copy(dev_dir: Path, tmp_dir: Path) -> dict[str, object]
         _send_harness_cmd(proc, {"action": "shutdown"})
         return {
             "verified": True,
+            "mode": "real_routes_and_mcp_tools_with_real_shape_host_loopback",
             "package_version": ready.get("package_version"),
             "build_version_label": ready.get("build_version_label"),
             "variables_list_ok": not vlist.get("isError"),
-            "inspect_session_id": inspect_data["active_session_id"],
+            "variables_list_total": vlist["structuredContent"]["total"],
+            "variables_list_pages_fetched": inspect_data["details"]["variables_list"][
+                "pages_fetched"
+            ],
+            "debug_session_id": inspect_data["active_session_id"],
+            "lab_stream_session_id": ready.get("lab_stream_session_id"),
+            "session_ids_distinct": (
+                inspect_data["active_session_id"] != ready.get("lab_stream_session_id")
+            ),
             "mcp_lab_execute_status": exec_res["structuredContent"]["status"],
             "mcp_lab_results_note": res_query["structuredContent"]["custom_result"]["note"],
             "human_read_mcp_kernel_context": conn["stdout"].strip() == "from_real_mcp_lab_execute",
@@ -660,6 +774,13 @@ def _execute_takeover_scenario(
 ) -> dict[str, object]:
     """依次验证变量只读查验、T19 MCP + T16/T18 统一任务提交、人工接管与离线无 AI 导出。"""
     inspect_data = _run_cli_json("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
+    partial_inspect = _run_cli_json(
+        "inspect-vars", str(ws), "--variables", "motor.speed", "mystery.var",
+        "--json", cwd=ws, extra_env=env,
+    )
+    partial_mystery = next(
+        v for v in partial_inspect["variables"] if v["variable"] == "mystery.var"
+    )
 
     script_path = ws / "emberlab" / "scripts" / "rolling_speed.py"
     v1_code = (
@@ -799,8 +920,27 @@ def _execute_takeover_scenario(
         desc="新段再次超时以便离线导出检验过期提示",
     )
 
-    # 停机后完全离线无 AI 导出（Markdown / JSON / CSV）
+    # 在线提交 T18 通用隔离任务并验证其停机后离线不可导出边界
+    gen_submit = _run_cli_json(
+        "tasks", str(ws), "--submit-code", "print('generic-ok')", "--json", cwd=ws, extra_env=env
+    )
+    gen_id = str(gen_submit["task_id"])
+    _wait_until(
+        lambda: _run_cli_json(
+            "tasks", str(ws), "--task-id", gen_id, "--action", "get", "--json",
+            cwd=ws, extra_env=env,
+        ).get("state")
+        == "completed",
+        desc="T18 通用隔离任务在线完成",
+    )
+
+    # 停机后完全离线无 AI 导出（Markdown / JSON / CSV）并核实通用任务离线边界
     _run_cli_json("stop", str(ws), "--json", cwd=ws)
+    gen_offline_exp = _run_cli(
+        "export", str(ws), "--task-id", gen_id, "--format", "json",
+        "-o", str(tmp_dir / "exports" / "generic_offline.json"), "--json", cwd=ws,
+    )
+    gen_offline_code = json.loads(gen_offline_exp.stderr)["error"]["code"]
     out_dir = tmp_dir / "exports"
     roll_exp = _run_cli_json(
         "export", str(ws), "--task-id", roll_id, "--format", "markdown",
@@ -837,10 +977,20 @@ def _execute_takeover_scenario(
         "variable_inspection": {
             "bridge_connected": inspect_data["bridge_connected"],
             "realtime_capable": inspect_data["realtime_capable"],
+            "sampling_active": inspect_data["sampling_active"],
             "active_session_id": inspect_data["active_session_id"],
+            "active_session_from_debug_status_distinct_from_lab_stream": (
+                inspect_data["active_session_id"] == "dbg-sess-t20-verify-01"
+                and inspect_data["active_session_id"] != bridge.session_id
+            ),
             "firmware_not_fabricated": inspect_data["firmware"] is None,
             "invoked_readonly_methods": inspect_data["invoked_readonly_methods"],
+            "variables_list_pagination": inspect_data["details"].get("variables_list"),
             "variable_count": len(inspect_data["variables"]),
+            "partial_read_error_detected": (
+                partial_mystery["read_ok"] is False
+                and "VARIABLE_NOT_FOUND" in str(partial_mystery["read_error"] or "")
+            ),
             "motor_speed": next(
                 (v for v in inspect_data["variables"] if v["variable"] == "motor.speed"),
                 None,
@@ -872,6 +1022,11 @@ def _execute_takeover_scenario(
                 "ai_used": fail_csv_exp["ai_used"],
                 "has_error": fail_csv_exp["has_error"],
                 "alert_codes": [a["code"] for a in fail_csv_exp["alerts"]],
+            },
+            "t18_generic_task_offline_boundary": {
+                "online_completed": True,
+                "offline_export_returncode": gen_offline_exp.returncode,
+                "offline_export_error_code": gen_offline_code,
             },
         },
         "pending_real_hardware_items": list(PENDING_REAL_HARDWARE_ITEMS),

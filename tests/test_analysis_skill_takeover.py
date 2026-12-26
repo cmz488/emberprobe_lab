@@ -91,16 +91,20 @@ class _LoopbackBridgeState:
         *,
         token: str,
         realtime_enabled: bool = True,
-        session_id: str = "sess-t20-01",
+        session_id: str = "lab-stream-t20-01",
+        debug_session_id: str | None = "dbg-sess-t20-01",
         firmware: str = "fw-t20@1.0.0",
         live_panel_open: bool = True,
+        extra_symbol_count: int = 0,
     ) -> None:
         self.token = token
         self.realtime_enabled = realtime_enabled
         self.live_panel_open = live_panel_open
         self.lock = threading.Lock()
         self.session_id = session_id
+        self.debug_session_id = debug_session_id
         self.firmware = firmware
+        self.extra_symbol_count = extra_symbol_count
         self.history_revision = 0
         self.methods_called: list[str] = []
         self.write_methods_called: list[str] = []
@@ -144,6 +148,7 @@ class _LoopbackBridgeState:
             "chart.panels.list",
             "chart.history.status",
             "sampling.status",
+            "debug.status",
         ]
         if self.realtime_enabled:
             methods.extend(["lab.subscribe", "lab.pull", "lab.history.query", "lab.unsubscribe"])
@@ -319,46 +324,163 @@ class _LoopbackBridgeState:
                 },
             }
 
-    def _handle_readonly_baseline(self, method: str) -> dict[str, object] | None:
-        """按真实上游 EmberProbe 响应形状返回只读变量、观察、图表、历史与采样状态。"""
+    def _all_symbols(self) -> list[dict[str, object]]:
+        """构造符合真实上游 agentSymbolList.js 形状的符号清单。"""
+        base: list[dict[str, object]] = [
+            {
+                "name": "motor.speed",
+                "displayName": "电机转速",
+                "sourceFile": "src/motor.c",
+                "address": "0x20000100",
+                "size": 8,
+                "type": "float64",
+                "composite": False,
+            },
+            {
+                "name": "sensor.raw_adc",
+                "sourceFile": "src/sensor.c",
+                "address": "0x20000108",
+                "size": 2,
+                "type": "uint16",
+                "composite": False,
+            },
+            {
+                "name": "debug.zero_flag",
+                "sourceFile": "src/debug.c",
+                "address": "0x2000010C",
+                "size": 4,
+                "type": "int32",
+                "composite": False,
+            },
+        ]
+        for idx in range(self.extra_symbol_count):
+            base.append(
+                {
+                    "name": f"diag.reg_{idx:03d}",
+                    "sourceFile": "src/diag.c",
+                    "address": f"0x{0x20001000 + idx * 4:08X}",
+                    "size": 4,
+                    "type": "uint32",
+                    "composite": False,
+                }
+            )
+        return base
+
+    def _handle_variables_list(self, params: dict[str, Any]) -> dict[str, object]:
+        """按上游 {start, count, nextStart, symbols} 真实形状分页返回符号列表。"""
+        all_syms = self._all_symbols()
+        start = int(params.get("start") or 0)
+        count = int(params.get("count") or 50)
+        page = all_syms[start : start + count]
+        result: dict[str, object] = {
+            "elf": "/tmp/t20-loopback.elf",
+            "query": str(params.get("query") or ""),
+            "total": len(all_syms),
+            "start": start,
+            "count": len(page),
+            "symbols": page,
+        }
+        if start + len(page) < len(all_syms):
+            result["nextStart"] = start + len(page)
+        return {"ok": True, "result": result}
+
+    def _handle_variables_read(self, params: dict[str, Any]) -> dict[str, object]:
+        """按上游真实形状返回 values、partial、variableErrors 与顶层 warnings。"""
+        known: dict[str, tuple[object, str, str]] = {
+            "motor.speed": (120.5, "float64", "0x20000100"),
+            "sensor.raw_adc": (2048, "uint16", "0x20000108"),
+            "debug.zero_flag": (0, "int32", "0x2000010C"),
+            "unlisted.fallback": (3.14, "float32", "0x20000200"),
+        }
+        raw_req = params.get("variables")
+        requested = raw_req if isinstance(raw_req, list) else ["motor.speed"]
+        values: dict[str, dict[str, object]] = {}
+        var_errors: list[dict[str, object]] = []
+        for item in requested:
+            name = item if isinstance(item, str) else str(item.get("name") or "")
+            if name in known:
+                val, vtype, addr = known[name]
+                values[name] = {
+                    "requestedName": name,
+                    "value": val,
+                    "valueText": str(val),
+                    "type": vtype,
+                    "address": addr,
+                }
+                continue
+            if name.startswith("diag.reg_"):
+                values[name] = {
+                    "requestedName": name,
+                    "value": 7,
+                    "valueText": "7",
+                    "type": "uint32",
+                    "address": "0x20001000",
+                }
+                continue
+            var_errors.append(
+                {
+                    "requestedName": name,
+                    "error": {
+                        "code": "VARIABLE_NOT_FOUND",
+                        "message": f"Variable {name} not found",
+                    },
+                }
+            )
+        result: dict[str, object] = {
+            "source": "openocd",
+            "elf": "/tmp/t20-loopback.elf",
+            "firmwareConsistency": "unchecked",
+            "timestamp": 1700000000000,
+            "values": values,
+        }
+        if var_errors:
+            result["warnings"] = ["上游检测到部分变量不可解析"]
+            result["partial"] = True
+            result["variableErrors"] = var_errors
+        return {"ok": True, "result": result}
+
+    def _handle_debug_status(self) -> dict[str, object]:
+        """按真实上游 debugSessionBridge.agentStatus() 形状返回活动调试会话。"""
+        if self.debug_session_id is None:
+            return {
+                "ok": True,
+                "result": {
+                    "state": "none",
+                    "paused": False,
+                    "session": None,
+                    "capabilities": {"read": False, "write": False},
+                    "sessions": [],
+                },
+            }
+        return {
+            "ok": True,
+            "result": {
+                "state": "running",
+                "paused": False,
+                "session": {
+                    "id": self.debug_session_id,
+                    "name": "T20-Loopback-Debugger",
+                    "workspace": "",
+                },
+                "capabilities": {"read": True, "write": False},
+                "sessions": [{"id": self.debug_session_id, "name": "T20-Loopback-Debugger"}],
+            },
+        }
+
+    def _handle_readonly_baseline(
+        self,
+        method: str,
+        params: dict[str, Any],
+    ) -> dict[str, object] | None:
+        """按真实上游 EmberProbe 响应形状返回只读变量、观察、图表、历史、采样与调试状态。"""
         if method == "capabilities":
             return self._capabilities_payload()
         if method == "config.get":
             return {"ok": True, "result": {"workspaceTrusted": True}}
         if method == "variables.list":
-            return {
-                "ok": True,
-                "result": {
-                    "variables": [
-                        {
-                            "variable": "motor.speed",
-                            "valueType": "float64",
-                            "address": "0x20000100",
-                        },
-                        {
-                            "variable": "sensor.raw_adc",
-                            "valueType": "uint16",
-                            "address": "0x20000108",
-                        },
-                        {
-                            "variable": "debug.zero_flag",
-                            "valueType": "int32",
-                            "address": "0x2000010c",
-                        },
-                    ]
-                },
-            }
+            return self._handle_variables_list(params)
         if method == "variables.read":
-            return {
-                "ok": True,
-                "result": {
-                    "values": {
-                        "motor.speed": {"ok": True, "value": 120.5},
-                        "sensor.raw_adc": {"ok": True, "value": 2048},
-                        "debug.zero_flag": {"ok": True, "value": 0},
-                    }
-                },
-            }
+            return self._handle_variables_read(params)
         if method == "watch.list":
             return {
                 "ok": True,
@@ -416,9 +538,19 @@ class _LoopbackBridgeState:
                 "ok": True,
                 "result": {
                     "running": self.sampling_running,
-                    "session": {"id": self.session_id},
+                    "mode": "standalone-sampling",
+                    "intentEnabled": self.sampling_running,
+                    "canRead": True,
+                    "canWrite": False,
+                    "snapshotReady": True,
+                    "source": "openocd",
+                    "key": "sb.sampling",
+                    "starting": False,
+                    "intervalMs": 50,
                 },
             }
+        if method == "debug.status":
+            return self._handle_debug_status()
         return None
 
     def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, object]:
@@ -433,7 +565,7 @@ class _LoopbackBridgeState:
             )
             if method in write_ops:
                 self.write_methods_called.append(method)
-        readonly = self._handle_readonly_baseline(method)
+        readonly = self._handle_readonly_baseline(method, params)
         if readonly is not None:
             return readonly
         if method == "lab.subscribe":
@@ -583,7 +715,13 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
     reg_dir = tmp_path / "isolated_registry"
     token = f"secret-loopback-{secrets.token_hex(8)}"
 
-    state = _LoopbackBridgeState(token=token, realtime_enabled=True)
+    state = _LoopbackBridgeState(
+        token=token,
+        realtime_enabled=True,
+        session_id="lab-stream-t20-01",
+        debug_session_id="dbg-sess-t20-01",
+        extra_symbol_count=205,
+    )
     srv = _LoopbackBridgeServer(state, reg_dir, [ws])
     srv.start()
     try:
@@ -595,13 +733,20 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         payload = json.loads(proc.stdout)
         assert payload["bridge_connected"] is True
         assert payload["realtime_capable"] is True
-        assert payload["active_session_id"] == "sess-t20-01"
+        assert payload["sampling_active"] is True
+        # active_session_id 来自 debug.status，与 lab 流会话 ID 明确区分
+        assert payload["active_session_id"] == "dbg-sess-t20-01"
+        assert payload["active_session_id"] != state.session_id
         assert payload["firmware"] is None
         assert payload["hardware_write_attempted"] is False
         assert state.write_methods_called == []
         assert "variables.list" in payload["invoked_readonly_methods"]
         assert "variables.read" in payload["invoked_readonly_methods"]
         assert "chart.history.status" in payload["invoked_readonly_methods"]
+        assert "debug.status" in payload["invoked_readonly_methods"]
+        assert payload["details"]["variables_list"]["pages_fetched"] == 2
+        assert payload["details"]["variables_list"]["listed_count"] == 208
+        assert payload["details"]["variables_list"]["truncated"] is False
 
         by_var = {item["variable"]: item for item in payload["variables"]}
         assert by_var["motor.speed"]["unit"] == "rpm"
@@ -612,6 +757,7 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         assert by_var["motor.speed"]["earliest_available_time"] == 1000.0
         assert by_var["motor.speed"]["latest_available_time"] == 5000.0
         assert by_var["motor.speed"]["history_sample_count"] == 42
+        assert by_var["diag.reg_204"]["value_type"] == "uint32"
 
         assert by_var["sensor.raw_adc"]["unit"] is None
         assert by_var["sensor.raw_adc"]["watched"] is True
@@ -621,6 +767,93 @@ def test_variable_inspection_uses_readonly_bridge_tools_and_channel_map(
         assert by_var["debug.zero_flag"]["current_value"] == 0
         assert by_var["debug.zero_flag"]["has_history"] is False
         assert any("区分从未观测与测量值为 0" in w for w in by_var["debug.zero_flag"]["warnings"])
+
+        # 验证 variables.read 的 partial/variableErrors/warnings 与未读取变量严格区分
+        partial_proc = _run_cli(
+            "inspect-vars",
+            str(ws),
+            "--variables",
+            "motor.speed",
+            "mystery.var",
+            "unlisted.fallback",
+            "--json",
+            cwd=ws,
+            extra_env=env,
+        )
+        assert partial_proc.returncode == 0, partial_proc.stderr
+        partial_payload = json.loads(partial_proc.stdout)
+        p_vars = {item["variable"]: item for item in partial_payload["variables"]}
+        assert p_vars["motor.speed"]["read_ok"] is True
+        assert p_vars["motor.speed"]["current_value"] == 120.5
+        assert p_vars["unlisted.fallback"]["read_ok"] is True
+        assert p_vars["unlisted.fallback"]["value_type"] == "float32"
+        assert p_vars["unlisted.fallback"]["address"] == "0x20000200"
+        assert p_vars["mystery.var"]["read_ok"] is False
+        assert p_vars["mystery.var"]["current_value"] is None
+        assert p_vars["mystery.var"]["read_error"] == (
+            "VARIABLE_NOT_FOUND: Variable mystery.var not found"
+        )
+        assert any("VARIABLE_NOT_FOUND" in w for w in p_vars["mystery.var"]["warnings"])
+        assert any("上游检测到部分变量不可解析" in w for w in partial_payload["warnings"])
+        assert any("部分变量读取失败" in w for w in partial_payload["warnings"])
+        assert partial_payload["details"].get("read_partial") is True
+
+        # --no-read 时未读取变量的 read_ok 为 None，明确区分于读取失败（False）
+        noread_proc = _run_cli(
+            "inspect-vars", str(ws), "--var", "mystery.var", "--no-read", "--json",
+            cwd=ws, extra_env=env,
+        )
+        assert noread_proc.returncode == 0, noread_proc.stderr
+        nr_var = json.loads(noread_proc.stdout)["variables"][0]
+        assert nr_var["read_ok"] is None
+        assert nr_var["read_error"] is None
+
+        # 无活动调试会话时 active_session_id 诚实为 None，绝不伪造
+        state.debug_session_id = None
+        no_dbg = _run_cli(
+            "inspect-vars", str(ws), "--var", "motor.speed", "--json", cwd=ws, extra_env=env
+        )
+        assert no_dbg.returncode == 0, no_dbg.stderr
+        assert json.loads(no_dbg.stdout)["active_session_id"] is None
+        state.debug_session_id = "dbg-sess-t20-01"
+
+        # 验证分页上限保护：超限时显式告警并标记 truncated=True，绝不静默截断
+        class _EndlessPageClient:
+            source_ref = "memory://endless-pages"
+
+            def call(
+                self,
+                method: str,
+                params: dict[str, object] | None = None,
+                *,
+                timeout_s: float = 1.5,
+            ) -> dict[str, object]:
+                if method == "variables.list":
+                    start = int((params or {}).get("start") or 0)
+                    return {
+                        "ok": True,
+                        "result": {
+                            "total": 99999,
+                            "start": start,
+                            "count": 1,
+                            "nextStart": start + 1,
+                            "symbols": [{"name": f"bulk.sym_{start}", "type": "uint32"}],
+                        },
+                    }
+                if method == "capabilities":
+                    return {"ok": True, "result": {"protocol": 2, "methods": ["variables.list"]}}
+                return {"ok": True, "result": {}}
+
+            def close(self) -> None:
+                return
+
+        trunc_rep = emberlab.inspect_workspace_variables(
+            ws,
+            read_values=False,
+            rpc_client=_EndlessPageClient(),  # type: ignore[arg-type]
+        )
+        assert trunc_rep.details["variables_list"]["truncated"] is True
+        assert any("分页已达上限" in w for w in trunc_rep.warnings)
 
         other_ws = tmp_path / "other_workspace"
         other_ws.mkdir()
@@ -1287,7 +1520,39 @@ def test_cross_project_isolation_security_boundaries_and_skill_docs(
     assert corrupt_entry["has_error"] is True
     assert "损坏" in (corrupt_entry["last_error"] or "")
 
-    # 核验分析 Skill 与人工交接手册对齐 T16/T18/T19 真实工具并保留全部红线
+    # T18 通用隔离任务边界：在线可查询，后端停止后离线不可查询也不可导出，明确报记录不存在
+    gen_submit = _run_cli(
+        "tasks", str(ws_a), "--submit-code", "print('generic-ok')", "--auto-start", "--json",
+        cwd=ws_a,
+    )
+    assert gen_submit.returncode == 0, gen_submit.stderr
+    gen_id = json.loads(gen_submit.stdout)["task_id"]
+    _wait_until(
+        lambda: (
+            (
+                p := _run_cli(
+                    "tasks", str(ws_a), "--task-id", gen_id, "--action", "get", "--json",
+                    cwd=ws_a,
+                )
+            ).returncode
+            == 0
+            and json.loads(p.stdout).get("state") == "completed"
+        ),
+        desc="T18 通用任务在线执行完成",
+    )
+    assert _run_cli("stop", str(ws_a), "--json", cwd=ws_a).returncode == 0
+    offline_list = json.loads(_run_cli("tasks", str(ws_a), "--json", cwd=ws_a).stdout)["tasks"]
+    assert all(item["task_id"] != gen_id for item in offline_list)
+    gen_export_path = tmp_path / "generic_offline.json"
+    gen_export_cli = _run_cli(
+        "export", str(ws_a), "--task-id", gen_id, "--format", "json",
+        "-o", str(gen_export_path), "--json", cwd=ws_a,
+    )
+    assert gen_export_cli.returncode == 1
+    assert json.loads(gen_export_cli.stderr)["error"]["code"] == "INVALID_ARGUMENT"
+    assert not gen_export_path.exists()
+
+    # 核验分析 Skill 与人工交接手册对齐 T16/T18/T19 真实工具并保留全部红线与离线边界
     skill_md = (REPO_ROOT / "docs" / "design" / "emberprobe-lab" / "SKILL.md").read_text(
         encoding="utf-8"
     )
@@ -1297,6 +1562,7 @@ def test_cross_project_isolation_security_boundaries_and_skill_docs(
     for keyword in (
         "name: emberprobe-lab",
         "variables_list",
+        "debug_status",
         "lab_execute",
         "lab_results",
         "inspect-vars",
@@ -1306,7 +1572,13 @@ def test_cross_project_isolation_security_boundaries_and_skill_docs(
         "绝不等于真实 MCU 实机验收通过",
     ):
         assert keyword in skill_md, f"SKILL.md 缺少关键条款：{keyword}"
-    for keyword in ("TASK_ERROR", "STALE_DATA", "AWAITING_RECONFIRM", "ai_used=false"):
+    for keyword in (
+        "TASK_ERROR",
+        "STALE_DATA",
+        "AWAITING_RECONFIRM",
+        "ai_used=false",
+        "仅在线可查",
+    ):
         assert keyword in handover_md, f"handover.md 缺少关键条款：{keyword}"
 
 
@@ -1367,18 +1639,35 @@ def test_upstream_t19_dev_copy_mcp_tool_takeover_e2e(
         assert ready["ready"] is True
         env = {"EMBERPROBE_BRIDGE_REGISTRY": str(reg_dir)}
 
-        # 1. Agent 经真实上游 MCP 工具查验变量与采样状态 + inspect-vars 对照 channels.toml
+        # 1. Agent 经真实上游 MCP 工具查验变量与调试会话 + inspect-vars 验证分页与 partial 错误
         vlist = _send_harness_cmd(proc, {"action": "call_tool", "tool": "variables_list"})
         assert not vlist.get("isError"), vlist
+        assert vlist["structuredContent"]["total"] == 207
+        assert vlist["structuredContent"].get("nextStart") == 50
         assert any(
             item.get("name") == "motor.speed"
-            for item in vlist["structuredContent"].get("items", [])
+            for item in vlist["structuredContent"].get("symbols", [])
         )
         inspect_cli = _run_cli("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
         assert inspect_cli.returncode == 0, inspect_cli.stderr
         insp = json.loads(inspect_cli.stdout)
-        assert insp["active_session_id"] == "sess-t20-up-01"
+        # active_session_id 来自 debug.status，与 lab 流 session_id 明确区分
+        assert insp["active_session_id"] == "dbg-sess-t20-up-01"
+        assert insp["active_session_id"] != ready["lab_stream_session_id"]
         assert insp["firmware"] is None
+        assert insp["details"]["variables_list"]["pages_fetched"] == 2
+        assert insp["details"]["variables_list"]["listed_count"] == 207
+
+        partial_up = _run_cli(
+            "inspect-vars", str(ws), "--var", "motor.speed", "--var", "mystery.var",
+            "--json", cwd=ws, extra_env=env,
+        )
+        assert partial_up.returncode == 0, partial_up.stderr
+        p_up = json.loads(partial_up.stdout)
+        p_up_by = {item["variable"]: item for item in p_up["variables"]}
+        assert p_up_by["motor.speed"]["read_ok"] is True
+        assert p_up_by["mystery.var"]["read_ok"] is False
+        assert "VARIABLE_NOT_FOUND" in (p_up_by["mystery.var"]["read_error"] or "")
 
         # 2. Agent 经真实上游 MCP lab_execute 沉淀 Kernel 上下文，并用统一 tasks CLI 提交 T16 任务
         exec_res = _send_harness_cmd(

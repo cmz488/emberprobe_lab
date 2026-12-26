@@ -48,9 +48,10 @@ def _register_inspect_vars_parser(
     _add_ws_and_json(parser, "已初始化的工程工作区目录（默认当前目录）")
     parser.add_argument(
         "--variables",
+        action="extend",
         nargs="+",
         default=None,
-        help="可选：限定查验的变量路径列表",
+        help="可选：限定查验的变量路径列表（支持空格分隔或重复传参）",
     )
     parser.add_argument(
         "--no-read",
