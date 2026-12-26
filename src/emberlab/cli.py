@@ -7,6 +7,7 @@ import codeop
 import importlib.metadata
 import json
 import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,10 +23,12 @@ from emberlab.kernel_backend import (
     KernelInterruptResult,
     KernelRestartResult,
     PersistentKernelClient,
+    ProjectAuthorizationError,
     connect_kernel,
     get_backend_status,
     interrupt_kernel,
     restart_kernel,
+    runtime_dir_path,
     start_backend,
     stop_backend,
 )
@@ -35,6 +38,15 @@ from emberlab.raw_verification import (
     load_verification_bundle,
     render_raw_verification_markdown,
     verify_bundle,
+)
+from emberlab.run_store import (
+    RunSummary,
+    SolidifiedRunResult,
+    _is_path_within,
+    get_run_record,
+    list_runs,
+    submit_script,
+    submit_snippet,
 )
 
 STATUS_LABELS = {
@@ -173,6 +185,62 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_START_TIMEOUT_S,
         help="等待新 Kernel 启动就绪的超时秒数",
+    )
+
+    submit_parser = subparsers.add_parser(
+        "submit",
+        help="在授权工程持久化 Kernel 中提交临时代码或正式脚本并固化完整运行记录",
+    )
+    _add_workspace_and_json_args(submit_parser, "已初始化的工程工作区目录（默认当前目录）")
+    src_group = submit_parser.add_mutually_exclusive_group(required=True)
+    src_group.add_argument(
+        "-c",
+        "--code",
+        default=None,
+        help="提交临时 Python 代码片段（传 '-' 从标准输入读取整段代码）",
+    )
+    src_group.add_argument(
+        "-s",
+        "--script",
+        default=None,
+        help="提交工程工作区内的正式 Python 脚本路径",
+    )
+    submit_parser.add_argument(
+        "--input",
+        default=None,
+        help="可选：录制数据 JSON 路径，提交时将固化原副本与 Parquet 数值存档",
+    )
+    submit_parser.add_argument(
+        "--config",
+        default=None,
+        help="可选：JSON 对象字符串，或指向 JSON/TOML 配置文件的路径",
+    )
+    submit_parser.add_argument(
+        "--name",
+        default=None,
+        help="可选：本次运行的实验名称",
+    )
+    submit_parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="若工程后端尚未运行，提交前先按需启动",
+    )
+    submit_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_EXECUTE_TIMEOUT_S,
+        help="单次脚本或代码执行超时秒数",
+    )
+
+    runs_parser = subparsers.add_parser(
+        "runs",
+        help="只读列出工程内固化运行记录或查看指定运行详情（离线可用，不执行代码）",
+    )
+    _add_workspace_and_json_args(runs_parser, "已初始化的工程工作区目录（默认当前目录）")
+    runs_parser.add_argument(
+        "--run-id",
+        default=None,
+        help="可选：查看指定 run_id 的完整固化快照与日志摘要",
     )
 
     verify_parser = subparsers.add_parser(
@@ -639,6 +707,184 @@ def _run_connect(args: argparse.Namespace) -> int:
         return _print_error(exc, as_json=args.as_json)
 
 
+def _resolve_cli_workspace_path(workspace: Path, raw_path: str) -> Path:
+    """将 CLI 相对路径优先按工作区解析、其次按当前目录解析，返回规范绝对路径。"""
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    ws_candidate = workspace.expanduser().resolve() / candidate
+    if ws_candidate.exists():
+        return ws_candidate.resolve()
+    cwd_candidate = Path.cwd() / candidate
+    if cwd_candidate.exists():
+        return cwd_candidate.resolve()
+    return ws_candidate.resolve()
+
+
+def _parse_cli_config(raw: str | None, workspace: Path) -> dict[str, object] | None:
+    """解析 --config 参数（JSON 对象字符串，或位于当前授权工程内的 JSON/TOML 文件）。"""
+    if raw is None or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--config JSON 解析失败：{exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("--config 必须为 JSON 对象。")
+        return parsed
+
+    ws_resolved = workspace.expanduser().resolve()
+    cfg_path = _resolve_cli_workspace_path(ws_resolved, stripped)
+    if not _is_path_within(cfg_path, ws_resolved):
+        raise ProjectAuthorizationError(
+            f"拒绝读取工程工作区之外的配置文件：{raw}",
+            code="CONFIG_OUT_OF_WORKSPACE",
+        )
+    if _is_path_within(cfg_path, runtime_dir_path(ws_resolved)):
+        raise ProjectAuthorizationError(
+            f"禁止将运行态目录文件作为配置文件：{raw}",
+            code="CONFIG_PATH_FORBIDDEN",
+        )
+    if not cfg_path.is_file():
+        raise ValueError(f"--config 既不是 JSON 对象字符串，也不是工程内存在的文件：{raw}")
+    text = cfg_path.read_text(encoding="utf-8")
+    if cfg_path.suffix.lower() == ".toml":
+        return dict(tomllib.loads(text))
+    parsed_file = json.loads(text)
+    if not isinstance(parsed_file, dict):
+        raise ValueError(f"配置文件顶层必须为对象：{cfg_path}")
+    return parsed_file
+
+
+def _solidified_exit_code(status: str) -> int:
+    """将固化运行状态映射为 CLI 退出码。"""
+    if status == "completed":
+        return 0
+    if status == "interrupted":
+        return 130
+    return 1
+
+
+def _format_solidified_run_text(result: SolidifiedRunResult) -> str:
+    """将单次固化运行摘要、输出、产物与异常渲染为中文文本。"""
+    lines = [
+        f"运行标识：{result.run_id} | 模式：{result.mode} | 状态：{result.status}",
+        f"实验名称：{result.experiment_name} | 固化目录：{result.run_dir}",
+        f"代码快照：{result.code.snapshot_file} (sha256={result.code.sha256[:12]}...)",
+    ]
+    if result.code.source_path:
+        lines.append(f"原脚本路径：{result.code.source_path}")
+    if result.input.present:
+        lines.append(
+            f"输入数据集：{result.input.dataset_id} | 会话：{result.input.session_id} | "
+            f"样本数：{result.input.sample_count}"
+        )
+    if result.stdout:
+        lines.append("标准输出：\n" + result.stdout.rstrip("\n"))
+    if result.stderr:
+        lines.append("标准错误：\n" + result.stderr.rstrip("\n"))
+    if result.result_text is not None:
+        lines.append(f"表达式结果：{result.result_text}")
+    if result.custom_result is not None:
+        lines.append(
+            "自定义结果：" + json.dumps(result.custom_result, ensure_ascii=False)
+        )
+    if result.figures:
+        lines.append("图表产物：" + ", ".join(fig.path for fig in result.figures))
+    if result.error is not None:
+        lines.append(f"异常：{result.error.ename}: {result.error.evalue}")
+    lines.append(f"说明：{result.summary}")
+    return "\n".join(lines)
+
+
+def _format_runs_list_text(items: Sequence[RunSummary]) -> str:
+    """将固化运行列表渲染为紧凑中文表格文本。"""
+    if not items:
+        return "当前工程尚无固化运行记录。"
+    lines = [f"共找到 {len(items)} 条固化运行记录（按时间倒序）："]
+    for item in items:
+        src = item.source_path or "<snippet>"
+        lines.append(
+            f"- {item.run_id} | {item.status} | {item.mode} | {item.experiment_name} | "
+            f"{src} | sha256={item.code_sha256[:12]}"
+        )
+    return "\n".join(lines)
+
+
+def _run_submit(args: argparse.Namespace) -> int:
+    """执行 emberlab submit 子命令，提交临时片段或正式脚本并固化运行。"""
+    try:
+        ws = Path(args.workspace)
+        cfg = _parse_cli_config(args.config, ws)
+        input_arg = (
+            _resolve_cli_workspace_path(ws, args.input)
+            if args.input is not None and str(args.input).strip()
+            else None
+        )
+        if args.code is not None:
+            snippet = sys.stdin.read() if args.code == "-" else args.code
+            result = submit_snippet(
+                ws,
+                snippet,
+                experiment_name=args.name,
+                input_path=input_arg,
+                config=cfg,
+                auto_start=args.auto_start,
+                timeout_s=args.timeout,
+            )
+        else:
+            resolved_script = _resolve_cli_workspace_path(ws, args.script)
+            result = submit_script(
+                ws,
+                resolved_script,
+                experiment_name=args.name,
+                input_path=input_arg,
+                config=cfg,
+                auto_start=args.auto_start,
+                timeout_s=args.timeout,
+            )
+    except (KernelBackendError, ValueError, OSError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_solidified_run_text(result))
+    return _solidified_exit_code(result.status)
+
+
+def _run_single_record(workspace: Path, run_id: str, *, as_json: bool) -> int:
+    """只读读取并输出单个固化运行详情。"""
+    try:
+        record = get_run_record(workspace, run_id)
+    except (KernelBackendError, ValueError, OSError) as exc:
+        return _print_error(exc, as_json=as_json)
+    if as_json:
+        print(json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_solidified_run_text(record))
+    return 0
+
+
+def _run_runs(args: argparse.Namespace) -> int:
+    """执行 emberlab runs 子命令（严格只读，离线可用，不自动执行代码）。"""
+    ws = Path(args.workspace)
+    if args.run_id:
+        return _run_single_record(ws, args.run_id, as_json=args.as_json)
+    try:
+        items = list_runs(ws)
+    except (KernelBackendError, ValueError, OSError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps([item.to_dict() for item in items], ensure_ascii=False, indent=2))
+    else:
+        print(_format_runs_list_text(items))
+    return 0
+
+
 COMMAND_DISPATCH = {
     "init": _run_init,
     "doctor": _run_doctor,
@@ -648,6 +894,8 @@ COMMAND_DISPATCH = {
     "connect": _run_connect,
     "interrupt": _run_interrupt,
     "restart": _run_restart,
+    "submit": _run_submit,
+    "runs": _run_runs,
     "verify-raw": _run_verify_raw,
 }
 

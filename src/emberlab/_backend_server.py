@@ -22,6 +22,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import unquote
 
 from jupyter_client import BlockingKernelClient, KernelManager
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
@@ -36,9 +37,20 @@ from emberlab.kernel_backend import (
     MAX_OUTPUT_CHARS,
     WORKSPACE_HEADER,
     KernelState,
+    ProjectAuthorizationError,
     canonical_workspace_path,
     workspace_key,
     write_private_json_atomic,
+)
+from emberlab.run_store import (
+    PreparedRun,
+    RunPreparationFailedError,
+    ValidatedSubmission,
+    finalize_solidified_run,
+    get_run_record,
+    list_runs,
+    prepare_solidified_run,
+    validate_submission,
 )
 
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
@@ -701,6 +713,225 @@ class ProjectKernelBackend:
             "summary": summary,
         }
 
+    def _run_silent_helper(
+        self,
+        client: BlockingKernelClient,
+        km: KernelManager,
+        code: str,
+        *,
+        timeout_s: float = 3.0,
+    ) -> None:
+        """在 Kernel 内静默执行上下文注入或恢复代码，不污染执行历史计数。"""
+        _drain_channel(client.get_iopub_msg)
+        _drain_channel(client.get_shell_msg)
+        msg_id = client.execute(code, silent=True, store_history=False, allow_stdin=False)
+        collector = _ExecutionCollector(msg_id)
+        deadline = time.monotonic() + timeout_s
+        while not collector.shell_done:
+            if time.monotonic() >= deadline or not km.is_alive():
+                return
+            self._poll_once(client, collector)
+
+    def _build_context_setup_code(self, prepared: PreparedRun) -> str:
+        """构造在持久化 Kernel 内注入 emberlab_ctx 的安全序列化代码。"""
+        input_path = (
+            str(prepared.run_dir / prepared.input_info.recording_file)
+            if prepared.input_info.present and prepared.input_info.recording_file
+            else None
+        )
+        parquet_path = (
+            str(prepared.run_dir / prepared.input_info.parquet_file)
+            if prepared.input_info.present and prepared.input_info.parquet_file
+            else None
+        )
+        payload = {
+            "run_id": prepared.run_id,
+            "workspace": str(prepared.workspace),
+            "run_dir": str(prepared.run_dir),
+            "figures_dir": str(prepared.run_dir / "figures"),
+            "config": dict(prepared.config_info.user_config),
+            "selection": dict(prepared.input_info.selection),
+            "input_path": input_path,
+            "parquet_path": parquet_path,
+            "script_path": str(prepared.script_abs_path) if prepared.script_abs_path else None,
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        return (
+            "import json as _el_json\n"
+            "from emberlab import _run_runtime as _el_rt\n"
+            f"_el_rt.prepare_run_context(globals(), **_el_json.loads({payload_json!r}))\n"
+            "del _el_json, _el_rt\n"
+        )
+
+    def _build_exec_result_dict(
+        self,
+        *,
+        exec_id: str,
+        kernel_id: str,
+        kernel_gen: int,
+        start_ts: float,
+        collector: _ExecutionCollector | None,
+        timed_out: bool,
+        aborted: bool,
+        setup_exc: Exception | None,
+    ) -> dict[str, object]:
+        """将执行采集结果或启动期异常汇总为统一的终态落盘字典。"""
+        duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
+        if collector is None:
+            ename = type(setup_exc).__name__ if setup_exc else "KernelExecutionError"
+            evalue = str(setup_exc) if setup_exc else "执行前上下文准备失败。"
+            return {
+                "execution_id": exec_id,
+                "status": "error",
+                "execution_count": None,
+                "stdout": "",
+                "stderr": "",
+                "result_text": None,
+                "error": {"ename": ename, "evalue": evalue, "traceback": []},
+                "kernel_id": kernel_id,
+                "kernel_generation": kernel_gen,
+                "duration_ms": duration_ms,
+                "truncated": False,
+                "summary": f"运行准备或发送阶段失败：{ename}。",
+            }
+        status, summary = self._finalize_execution_status(
+            collector,
+            exec_id,
+            timed_out=timed_out,
+            aborted_by_lifecycle=aborted,
+        )
+        return {
+            "execution_id": exec_id,
+            "status": status,
+            "execution_count": collector.execution_count,
+            "stdout": "".join(collector.stdout_chunks),
+            "stderr": "".join(collector.stderr_chunks),
+            "result_text": collector.result_text,
+            "error": collector.error,
+            "kernel_id": kernel_id,
+            "kernel_generation": kernel_gen,
+            "duration_ms": duration_ms,
+            "truncated": collector.truncated,
+            "summary": summary,
+        }
+
+    def _restore_run_context_safe(
+        self,
+        client: BlockingKernelClient,
+        km: KernelManager,
+    ) -> None:
+        """在 Kernel 存活且未停止时静默恢复 __file__ 状态。"""
+        if not km.is_alive() or self._stopping or self._restart_requested:
+            return
+        teardown = (
+            "from emberlab import _run_runtime as _el_rt\n"
+            "_el_rt.restore_run_context(globals())\n"
+            "del _el_rt\n"
+        )
+        self._run_silent_helper(client, km, teardown, timeout_s=2.0)
+
+    def _submit_run_locked(
+        self,
+        submission: ValidatedSubmission,
+        exec_id: str,
+        timeout_s: float,
+        start_ts: float,
+    ) -> dict[str, object]:
+        """在持有执行锁下先固化运行快照，再执行代码并确保异常后恢复 idle 与终态落盘。"""
+        km, client, kernel_id, kernel_gen = self._begin_execution(exec_id)
+        prepared: PreparedRun | None = None
+        collector: _ExecutionCollector | None = None
+        timed_out = False
+        aborted = False
+        setup_exc: Exception | None = None
+        try:
+            prepared = prepare_solidified_run(
+                submission,
+                backend_id=self.backend_id,
+                kernel_id=kernel_id,
+                kernel_generation=kernel_gen,
+            )
+            self._run_silent_helper(client, km, self._build_context_setup_code(prepared))
+            _drain_channel(client.get_iopub_msg)
+            _drain_channel(client.get_shell_msg)
+            msg_id = client.execute(prepared.code_text, store_history=True, allow_stdin=False)
+            collector = _ExecutionCollector(msg_id)
+            timed_out, aborted = self._poll_execution(
+                client,
+                km,
+                collector,
+                deadline=time.monotonic() + timeout_s,
+            )
+        except RunPreparationFailedError as prep_err:
+            return prep_err.solidified_result.to_dict()
+        except Exception as exc:
+            if prepared is None:
+                raise
+            setup_exc = exc
+        finally:
+            if prepared is not None:
+                self._restore_run_context_safe(client, km)
+            ec = collector.execution_count if collector is not None else None
+            self._finish_execution(exec_id, kernel_gen, ec)
+
+        exec_dict = self._build_exec_result_dict(
+            exec_id=exec_id,
+            kernel_id=kernel_id,
+            kernel_gen=kernel_gen,
+            start_ts=start_ts,
+            collector=collector,
+            timed_out=timed_out,
+            aborted=aborted,
+            setup_exc=setup_exc,
+        )
+        solidified = finalize_solidified_run(prepared, exec_dict)
+        return solidified.to_dict()
+
+    def submit_run(self, body: dict[str, Any]) -> dict[str, object]:
+        """校验提交边界、按总期限排队并在持久化 Kernel 中固化执行脚本或临时代码。"""
+        mode = body.get("mode")
+        if mode not in ("snippet", "script"):
+            raise ValueError("mode 必须为 'snippet' 或 'script'。")
+        timeout_s = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_EXECUTE_TIMEOUT_S)
+
+        submission = validate_submission(
+            self.workspace,
+            mode=mode,
+            code=body.get("code"),
+            script_path=body.get("script_path"),
+            experiment_name=body.get("experiment_name"),
+            input_path=body.get("input_path"),
+            config=body.get("config"),
+            selection=body.get("selection"),
+        )
+
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
+        exec_id = f"exec-{uuid.uuid4().hex[:12]}"
+        if not self._execute_lock.acquire(timeout=timeout_s):
+            raise KernelBusyTimeoutError(
+                f"持久化 Kernel 正忙于其他前台计算，排队等待超过 {timeout_s:.2f}s，"
+                "已取消本次提交且未创建运行快照。"
+            )
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KernelBusyTimeoutError(
+                    f"持久化 Kernel 排队耗尽请求期限（{timeout_s:.2f}s），"
+                    "已取消本次提交且未创建运行快照。"
+                )
+            return self._submit_run_locked(submission, exec_id, remaining, start_ts)
+        finally:
+            self._execute_lock.release()
+
+    def list_runs_payload(self) -> dict[str, object]:
+        """只读返回当前工程全部固化运行摘要列表。"""
+        return {"runs": [item.to_dict() for item in list_runs(self.workspace)]}
+
+    def get_run_payload(self, run_id: str) -> dict[str, object]:
+        """只读返回当前工程指定 run_id 的完整固化运行记录。"""
+        return get_run_record(self.workspace, run_id).to_dict()
+
     def execute(
         self,
         code: str,
@@ -984,17 +1215,44 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return None
         return parsed
 
+    def _handle_get_runs(self) -> None:
+        """处理 GET /v1/runs 只读列表请求。"""
+        try:
+            data = self.server.backend.list_runs_payload()
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+
+    def _handle_get_run_detail(self, run_id: str) -> None:
+        """处理 GET /v1/runs/<run_id> 只读详情请求。"""
+        try:
+            data = self.server.backend.get_run_payload(run_id)
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
+            return
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "RUN_NOT_FOUND", str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+
     def do_GET(self) -> None:
-        """处理 GET /v1/status 健康与状态查询。"""
+        """处理 GET /v1/status 及只读运行查询路由。"""
         if not self._authorize():
             return
-        if self.path != "/v1/status":
-            self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
+        if self.path == "/v1/status":
+            self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.backend.status_dict()})
             return
-        self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.backend.status_dict()})
+        if self.path == "/v1/runs":
+            self._handle_get_runs()
+            return
+        if self.path.startswith("/v1/runs/"):
+            self._handle_get_run_detail(unquote(self.path[len("/v1/runs/") :]))
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
 
     def do_POST(self) -> None:
-        """分发执行、中断、重置与停机 POST 控制请求。"""
+        """分发执行、脚本提交、中断、重置与停机 POST 控制请求。"""
         if not self._authorize():
             return
         body = self._read_json_body()
@@ -1004,6 +1262,9 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             data = self._dispatch_post(body)
         except KeyError:
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
+            return
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
             return
         except KernelBusyTimeoutError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))
@@ -1025,6 +1286,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("code 必须为字符串。")
             timeout = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_EXECUTE_TIMEOUT_S)
             return backend.execute(code, timeout_s=timeout)
+        if self.path == "/v1/runs/submit":
+            return backend.submit_run(body)
         if self.path == "/v1/kernel/interrupt":
             return backend.interrupt()
         if self.path == "/v1/kernel/restart":
