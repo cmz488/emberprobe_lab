@@ -1211,26 +1211,33 @@ def _execution_result_from_payload(data: Mapping[str, Any]) -> KernelExecutionRe
 
 
 def _task_info_from_payload(data: Mapping[str, Any]) -> IsolatedTaskInfo:
-    """将后端任务响应字典组装为不可变 IsolatedTaskInfo 对象。"""
-    raw_exit = data.get("exit_code")
-    raw_res = data.get("result")
+    """将后端统一任务响应或控制响应组装为不可变 IsolatedTaskInfo 对象。"""
+    source = data["task"] if isinstance(data.get("task"), Mapping) else data
+    raw_exit = source.get("exit_code")
+    raw_res = source.get("result")
+    if raw_res is None and isinstance(source.get("latest_result"), Mapping):
+        raw_res = source["latest_result"]
+    raw_status = source.get("status") or source.get("state") or "running"
+    script_path = source.get("script_path")
+    if script_path is None:
+        script_path = source.get("source_script_path")
     return IsolatedTaskInfo(
-        task_id=str(data["task_id"]),
-        backend_id=str(data["backend_id"]),
-        workspace=Path(str(data["workspace"])),
-        project_name=str(data["project_name"]),
-        kind=str(data["kind"]),
-        script_path=str(data["script_path"]) if data.get("script_path") else None,
-        artifact_path=str(data["artifact_path"]),
-        pid=int(data["pid"]),
-        status=str(data["status"]),
-        pause_mode=str(data.get("pause_mode") or "cooperative_checkpoint"),
-        created_at=str(data["created_at"]),
-        updated_at=str(data["updated_at"]),
-        finished_at=str(data["finished_at"]) if data.get("finished_at") else None,
+        task_id=str(source["task_id"]),
+        backend_id=str(source.get("backend_id") or ""),
+        workspace=Path(str(source.get("workspace") or ".")),
+        project_name=str(source.get("project_name") or ""),
+        kind=str(source.get("kind") or "script"),
+        script_path=str(script_path) if script_path else None,
+        artifact_path=str(source.get("artifact_path") or ""),
+        pid=int(source.get("pid") or 0),
+        status=str(raw_status),
+        pause_mode=str(source.get("pause_mode") or "cooperative_checkpoint"),
+        created_at=str(source.get("created_at") or ""),
+        updated_at=str(source.get("updated_at") or ""),
+        finished_at=str(source["finished_at"]) if source.get("finished_at") else None,
         exit_code=int(raw_exit) if _is_strict_int(raw_exit) else None,
         result=dict(raw_res) if isinstance(raw_res, dict) else None,
-        summary=str(data.get("summary") or ""),
+        summary=str(source.get("summary") or ""),
     )
 
 

@@ -121,28 +121,37 @@ def get_blocked_hardware_attempts() -> tuple[dict[str, str], ...]:
         return tuple(dict(item) for item in _BLOCKED_ATTEMPTS)
 
 
-def _blocked_urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:
-    """离线重放期间替代 urllib.request.urlopen，拒绝一切网络与本地 Bridge 请求。"""
-    del args, kwargs
-    target = getattr(url, "full_url", str(url))
-    assert_hardware_allowed("urllib.request.urlopen", target=str(target))
-    raise AssertionError("unreachable")
+def _make_network_blockers(
+    check_fn: Callable[[str, str], None],
+) -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    """构造闭包绑定原始守卫校验入口的 urllib 与 httpx 拦截包装器，防止被模块全局覆写绕过。"""
+    get_attr = getattr
+    to_str = str
+
+    def _urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        target = get_attr(url, "full_url", to_str(url))
+        check_fn("urllib.request.urlopen", to_str(target))
+        raise AssertionError("unreachable")
+
+    def _httpx_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        del self, args, kwargs
+        target = to_str(get_attr(request, "url", ""))
+        check_fn("httpx.Client.send", target)
+        raise AssertionError("unreachable")
+
+    async def _httpx_async_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+        del self, args, kwargs
+        target = to_str(get_attr(request, "url", ""))
+        check_fn("httpx.AsyncClient.send", target)
+        raise AssertionError("unreachable")
+
+    return (_urlopen, _httpx_send, _httpx_async_send)
 
 
-def _blocked_httpx_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-    """离线重放期间替代 httpx.Client.send，拒绝发送任何 HTTP 请求。"""
-    del self, args, kwargs
-    target = str(getattr(request, "url", ""))
-    assert_hardware_allowed("httpx.Client.send", target=target)
-    raise AssertionError("unreachable")
-
-
-async def _blocked_httpx_async_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-    """离线重放期间替代 httpx.AsyncClient.send，拒绝发送任何异步 HTTP 请求。"""
-    del self, args, kwargs
-    target = str(getattr(request, "url", ""))
-    assert_hardware_allowed("httpx.AsyncClient.send", target=target)
-    raise AssertionError("unreachable")
+_blocked_urlopen, _blocked_httpx_send, _blocked_httpx_async_send = _make_network_blockers(
+    assert_hardware_allowed
+)
 
 
 def _install_network_patches() -> None:

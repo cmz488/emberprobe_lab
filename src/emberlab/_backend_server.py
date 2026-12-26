@@ -11,6 +11,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -19,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -43,6 +45,26 @@ from emberlab._replay_worker import (
     REPLAY_WORKER_STDERR_FILENAME,
     REPLAY_WORKER_STDOUT_FILENAME,
 )
+from emberlab._stream_task_runner import (
+    StreamBackgroundTask,
+    TaskConflictError,
+    prepare_task_snapshots,
+    spawn_persistent_subprocess,
+)
+from emberlab.background_tasks import (
+    DEFAULT_TASK_MAX_RESULTS,
+    DEFAULT_TASK_POLL_INTERVAL_S,
+    DEFAULT_TASK_PULL_TIMEOUT_MS,
+    VALID_GAP_POLICIES,
+    VALID_TASK_MODES,
+    VALID_TASK_SOURCE_KINDS,
+    list_tasks_offline,
+    load_task_detail_offline,
+    load_task_results_offline,
+    new_task_id,
+    validate_task_id,
+)
+from emberlab.data import load_recording
 from emberlab.isolation import (
     DEFAULT_MAX_OUTPUT_CHARS,
     BoundaryViolationError,
@@ -55,6 +77,7 @@ from emberlab.isolation import (
     redact_external_path,
     redact_text,
     validate_artifact_path,
+    validate_project_file_path,
     validate_script_path,
 )
 from emberlab.kernel_backend import (
@@ -70,6 +93,7 @@ from emberlab.kernel_backend import (
     workspace_key,
     write_private_json_atomic,
 )
+from emberlab.live_stream import RealtimeCapabilityError
 from emberlab.replay import (
     ReplayToleranceConfig,
     _inspect_parent_run,
@@ -78,6 +102,7 @@ from emberlab.replay import (
     solidify_non_executing_replay,
 )
 from emberlab.run_store import (
+    MAX_INPUT_FILE_BYTES,
     PreparedRun,
     RunPreparationFailedError,
     ValidatedSubmission,
@@ -87,13 +112,15 @@ from emberlab.run_store import (
     prepare_solidified_run,
     validate_submission,
 )
+from emberlab.stream_resilience import RecoveryConfirmationRequiredError
 
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 MAX_OVERSIZED_DRAIN_BYTES = 4 * 1024 * 1024
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-TASK_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)$")
-TASK_CONTROL_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)/control$")
-VALID_TASK_ACTIONS = frozenset({"pause", "resume", "stop"})
+TASK_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9._-]+)$")
+TASK_RESULTS_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9._-]+)/results$")
+TASK_CONTROL_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9._-]+)/control$")
+VALID_TASK_ACTIONS = frozenset({"pause", "resume", "stop", "confirm_recovery"})
 TERMINAL_TASK_STATES = frozenset({"completed", "stopped", "failed"})
 
 
@@ -326,12 +353,20 @@ class _ManagedTask:
             "backend_id": self.backend_id,
             "workspace": self.workspace,
             "project_name": self.project_name,
+            "name": self.task_id,
             "kind": self.kind,
+            "mode": None,
+            "source_kind": None,
             "script_path": self.script_path,
+            "source_script_path": self.script_path,
             "artifact_path": self.artifact_rel,
             "pid": self.pid,
             "status": self.status,
+            "state": self.status,
             "pause_mode": pause_mode,
+            "result_count": 1 if self.result is not None else 0,
+            "is_stale": False,
+            "has_error": self.status == "failed",
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "finished_at": self.finished_at,
@@ -342,7 +377,7 @@ class _ManagedTask:
 
 
 class _IsolatedTaskManager:
-    """管理单个授权工程的隔离后台任务子进程（互不串扰、支持暂停/恢复/停止）。"""
+    """统一管理单工程隔离后台任务（T18 通用与 T16 三模式共享 task_id 与配额）。"""
 
     def __init__(
         self,
@@ -351,17 +386,32 @@ class _IsolatedTaskManager:
         runtime_dir: Path,
         backend_id: str,
         project_name: str,
+        extra_secrets: tuple[str, ...] = (),
+        on_audit: Any = None,
     ) -> None:
         self._workspace = workspace
         self._runtime_dir = runtime_dir
         self._tasks_runtime_dir = runtime_dir / "tasks"
         self._backend_id = backend_id
         self._project_name = project_name
+        self._extra_secrets = extra_secrets
+        self._on_audit = on_audit
         self._lock = threading.Lock()
-        self._tasks: dict[str, _ManagedTask] = {}
+        self._tasks: dict[str, _ManagedTask | StreamBackgroundTask] = {}
+        self._reserved_slots: set[str] = set()
+        self._starting_tasks: dict[str, StreamBackgroundTask] = {}
+        self._shutting_down = False
 
-    def _refresh_one_unlocked(self, task: _ManagedTask) -> None:
-        """同步检查单个任务子进程退出状态并回填结果产物。"""
+    def _is_entry_active_unlocked(self, task: _ManagedTask | StreamBackgroundTask) -> bool:
+        """判断单个任务条目是否仍占用并发配额（非终态即视为活跃）。"""
+        if isinstance(task, StreamBackgroundTask):
+            return task.is_active
+        return task.status not in TERMINAL_TASK_STATES
+
+    def _refresh_one_unlocked(self, task: _ManagedTask | StreamBackgroundTask) -> None:
+        """同步检查单个通用任务子进程退出状态并回填结果产物。"""
+        if isinstance(task, StreamBackgroundTask):
+            return
         if task.status in TERMINAL_TASK_STATES:
             return
         code = task.proc.poll()
@@ -387,11 +437,49 @@ class _IsolatedTaskManager:
         for task in self._tasks.values():
             self._refresh_one_unlocked(task)
 
+    def _check_capacity_unlocked(self, policy: ExecutionPolicy) -> None:
+        """校验当前工程总活跃与启动预留任务数（含 T18 与 T16）不超过 max_concurrent_tasks。"""
+        if self._shutting_down:
+            raise RuntimeError("工程后端正在停机，拒绝提交新后台任务。")
+        self._refresh_all_unlocked()
+        active = sum(1 for t in self._tasks.values() if self._is_entry_active_unlocked(t))
+        total_active = active + len(self._reserved_slots)
+        if total_active >= policy.limits.max_concurrent_tasks:
+            raise ResourceLimitError(
+                f"工程并发后台任务数已达上限 {policy.limits.max_concurrent_tasks}。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+                details={
+                    "limit_name": "max_concurrent_tasks",
+                    "observed": total_active,
+                    "limit": policy.limits.max_concurrent_tasks,
+                },
+            )
+
     def active_count(self) -> int:
-        """返回当前工程处于运行或暂停态的后台任务数量。"""
+        """返回当前工程处于运行、暂停、待确认或启动预留态的后台任务总数。"""
         with self._lock:
             self._refresh_all_unlocked()
-            return sum(1 for t in self._tasks.values() if t.status not in TERMINAL_TASK_STATES)
+            active = sum(1 for t in self._tasks.values() if self._is_entry_active_unlocked(t))
+            return active + len(self._reserved_slots)
+
+    def summary_counts(self) -> dict[str, int]:
+        """汇总当前工程全部任务的运行、暂停、待确认、失败与过期计数。"""
+        items = self.list_tasks()
+        counts = {
+            "total": len(items),
+            "running": 0,
+            "paused": 0,
+            "awaiting_reconfirm": 0,
+            "failed": 0,
+            "stale": 0,
+        }
+        for item in items:
+            state = str(item.get("state") or item.get("status") or "")
+            if state in counts:
+                counts[state] += 1
+            if item.get("is_stale") is True:
+                counts["stale"] += 1
+        return counts
 
     def _spawn_worker_process(
         self,
@@ -440,7 +528,7 @@ class _IsolatedTaskManager:
         }
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        proc = spawn_persistent_subprocess(cmd, **popen_kwargs)
         job_handle = create_windows_kill_on_close_job(proc.pid)
         return (proc, job_handle)
 
@@ -454,22 +542,10 @@ class _IsolatedTaskManager:
         script_rel: str | None,
         artifact_file: Path,
     ) -> dict[str, object]:
-        """在并发配额内启动新的隔离后台任务并登记至当前工程任务表。"""
+        """在并发配额内启动新的隔离后台任务并登记至当前工程统一任务表。"""
         with self._lock:
-            self._refresh_all_unlocked()
-            active = sum(1 for t in self._tasks.values() if t.status not in TERMINAL_TASK_STATES)
-            if active >= policy.limits.max_concurrent_tasks:
-                raise ResourceLimitError(
-                    f"工程并发后台任务数已达上限 {policy.limits.max_concurrent_tasks}。",
-                    code="RESOURCE_LIMIT_EXCEEDED",
-                    details={
-                        "limit_name": "max_concurrent_tasks",
-                        "observed": active,
-                        "limit": policy.limits.max_concurrent_tasks,
-                    },
-                )
-
-            task_id = f"task-{uuid.uuid4().hex[:12]}"
+            self._check_capacity_unlocked(policy)
+            task_id = new_task_id()
             self._tasks_runtime_dir.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
                 os.chmod(self._tasks_runtime_dir, 0o700)
@@ -506,20 +582,163 @@ class _IsolatedTaskManager:
             self._tasks[task_id] = managed
             return managed.to_dict()
 
+    def _reserve_stream_slot(self, policy: ExecutionPolicy) -> str:
+        """在持锁下原子检查并发配额并预留 task_id 槽位，杜绝多线程并发超配额 TOCTOU。"""
+        with self._lock:
+            self._check_capacity_unlocked(policy)
+            task_id = new_task_id()
+            self._reserved_slots.add(task_id)
+            return task_id
+
+    def _release_failed_stream_slot(self, task_id: str, task_dir: Path | None) -> None:
+        """启动失败或停机中止时回滚预留槽位并清理临时快照目录。"""
+        with self._lock:
+            self._reserved_slots.discard(task_id)
+            self._starting_tasks.pop(task_id, None)
+        if task_dir is not None:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+    def _register_starting_stream(self, task_id: str, stream_task: StreamBackgroundTask) -> None:
+        """在启动子进程/拉取前将任务登记至 _starting_tasks，确保 shutdown_all 不遗漏。"""
+        with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("工程后端正在停机，已中止新后台任务启动。")
+            self._starting_tasks[task_id] = stream_task
+
+    def _commit_started_stream(self, task_id: str, stream_task: StreamBackgroundTask) -> bool:
+        """将已启动任务原子移入 _tasks 并释放预留槽位，若期间触发停机返回 False。"""
+        with self._lock:
+            self._starting_tasks.pop(task_id, None)
+            self._reserved_slots.discard(task_id)
+            self._tasks[task_id] = stream_task
+            return not self._shutting_down
+
+    def submit_stream(
+        self,
+        *,
+        policy: ExecutionPolicy,
+        params: Mapping[str, Any],
+    ) -> dict[str, object]:
+        """在原子配额预留内固化 T15 快照并启动 T16 快照/滚动/累积隔离分析任务。"""
+        task_id = self._reserve_stream_slot(policy)
+        task_dir: Path | None = None
+        try:
+            task_dir, code_text, code_sha = prepare_task_snapshots(
+                workspace=self._workspace,
+                task_id=task_id,
+                code_bytes=params["code_bytes"],
+                user_config=params["user_config"],
+            )
+            stream_task = StreamBackgroundTask(
+                task_id=task_id,
+                name=params["name"],
+                mode=params["mode"],
+                source_kind=params["source_kind"],
+                workspace=self._workspace,
+                runtime_dir=self._runtime_dir,
+                project_name=self._project_name,
+                task_dir=task_dir,
+                backend_id=self._backend_id,
+                policy=policy,
+                extra_secrets=self._extra_secrets,
+                gap_policy=params["gap_policy"],
+                batch_size=params["batch_size"],
+                window_size=params["window_size"],
+                start_time=params["start_time"],
+                end_time=params["end_time"],
+                batch_interval_s=params["batch_interval_s"],
+                stale_after_s=params["stale_after_s"],
+                poll_interval_s=params["poll_interval_s"],
+                pull_timeout_ms=params["pull_timeout_ms"],
+                channels=params["channels"],
+                source_script_path=params["script_rel"],
+                code_text=code_text,
+                code_sha256=code_sha,
+                user_config=params["user_config"],
+                input_path=params["input_rel"],
+                input_abs_path=params["input_abs"],
+                bridge_instance=params["bridge_instance"],
+                max_results=params["max_results"],
+                on_audit=self._on_audit,
+            )
+            self._register_starting_stream(task_id, stream_task)
+            if params["source_kind"] == "bridge_live":
+                detail = stream_task.start_live(expected_session_id=params["expected_session_id"])
+            else:
+                detail = stream_task.start_recording()
+        except Exception:
+            self._release_failed_stream_slot(task_id, task_dir)
+            raise
+
+        if not self._commit_started_stream(task_id, stream_task):
+            with contextlib.suppress(Exception):
+                stream_task.stop(
+                    reason="工程后端停机自动停止活动任务",
+                    actor="system",
+                    is_backend_shutdown=True,
+                )
+            raise RuntimeError("工程后端正在停机，已终止新启动的后台任务。")
+        return detail.to_dict()
+
     def list_tasks(self) -> list[dict[str, object]]:
-        """返回仅归属当前工程的任务列表。"""
+        """合并当前工程内存任务表与受控持久化历史任务，按创建时间倒序返回。"""
+        by_id: dict[str, dict[str, object]] = {}
+        for offline in list_tasks_offline(self._workspace):
+            item = offline.to_dict()
+            item["backend_id"] = self._backend_id
+            item["workspace"] = str(self._workspace)
+            item["project_name"] = self._project_name
+            by_id[offline.task_id] = item
         with self._lock:
             self._refresh_all_unlocked()
-            return [task.to_dict() for task in self._tasks.values()]
+            entries = list(self._tasks.values())
+        for task in entries:
+            if isinstance(task, StreamBackgroundTask):
+                by_id[task.task_id] = task.to_summary_dict()
+            else:
+                by_id[task.task_id] = task.to_dict()
+        ordered = sorted(
+            by_id.values(),
+            key=lambda row: (str(row.get("created_at") or ""), str(row.get("task_id") or "")),
+            reverse=True,
+        )
+        return ordered
 
     def get_task(self, task_id: str) -> dict[str, object]:
-        """查询当前工程指定任务详情，不存在或跨工程时抛出 TaskNotFoundError。"""
+        """查询当前工程指定任务详情（在线优先内存表，回退工程受控持久化目录）。"""
+        safe_id = validate_task_id(task_id)
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
-                raise TaskNotFoundError(f"任务 {task_id} 不存在于当前工程。")
-            self._refresh_one_unlocked(task)
+            task = self._tasks.get(safe_id)
+            if isinstance(task, _ManagedTask):
+                self._refresh_one_unlocked(task)
+                return task.to_dict()
+        if isinstance(task, StreamBackgroundTask):
             return task.to_dict()
+        try:
+            return load_task_detail_offline(self._workspace, safe_id).to_dict()
+        except ValueError as exc:
+            raise TaskNotFoundError(f"任务 {safe_id} 不存在于当前工程。") from exc
+
+    def get_task_results(
+        self,
+        task_id: str,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, object]:
+        """查询当前工程指定任务产出的窗口/快照结果列表，跨工程返回 TaskNotFoundError。"""
+        safe_id = validate_task_id(task_id)
+        with self._lock:
+            task = self._tasks.get(safe_id)
+        if isinstance(task, StreamBackgroundTask):
+            items = task.results(limit=limit)
+            return {"task_id": safe_id, "results": [item.to_dict() for item in items]}
+        if isinstance(task, _ManagedTask):
+            return {"task_id": safe_id, "results": []}
+        try:
+            items = load_task_results_offline(self._workspace, safe_id, limit=limit)
+        except ValueError as exc:
+            raise TaskNotFoundError(f"任务 {safe_id} 不存在于当前工程。") from exc
+        return {"task_id": safe_id, "results": [item.to_dict() for item in items]}
 
     def _signal_posix_task(self, pid: int, sig_name: str) -> None:
         """在 POSIX 平台上按信号名向任务子进程发送挂起或恢复信号。"""
@@ -582,26 +801,108 @@ class _IsolatedTaskManager:
         task.summary = "已恢复指定后台任务继续运行。"
         return task.to_dict()
 
-    def control_task(self, task_id: str, action: str) -> dict[str, object]:
-        """对当前工程指定任务执行 pause、resume 或 stop 控制。"""
+    def _control_stream_task(
+        self,
+        task: StreamBackgroundTask,
+        action: str,
+        body: Mapping[str, Any],
+    ) -> dict[str, object]:
+        """分发 T16 流式任务的 pause/resume/confirm_recovery/stop 控制动作。"""
+        if action == "pause":
+            reason = str(body.get("reason") or "人工请求暂停任务")
+            actor = str(body.get("actor") or "human")
+            return task.pause(reason=reason, actor=actor)
+        if action == "resume":
+            actor = str(body.get("actor") or "human")
+            return task.resume(actor=actor)
+        if action == "stop":
+            reason = str(body.get("reason") or "人工请求停止任务")
+            actor = str(body.get("actor") or "human")
+            return task.stop(reason=reason, actor=actor)
+        confirmed_by = str(body.get("confirmed_by") or "").strip()
+        if not confirmed_by:
+            raise ValueError("confirm_recovery 必须提供非空 confirmed_by 确认人标识。")
+        raw_sess = body.get("expected_session_id")
+        if not isinstance(raw_sess, str) or not raw_sess.strip():
+            raise TaskConflictError(
+                "confirm_recovery 必须由人工显式提供非空 expected_session_id 进行核对。",
+                code="RECOVERY_CONFIRMATION_REQUIRED",
+            )
+        exp_fw = body.get("expected_firmware")
+        b_inst = body.get("bridge_instance")
+        return task.confirm_recovery(
+            confirmed_by=confirmed_by,
+            note=str(body.get("note") or ""),
+            expected_session_id=raw_sess.strip(),
+            expected_firmware=str(exp_fw) if exp_fw is not None else None,
+            bridge_instance=str(b_inst) if b_inst is not None else None,
+        )
+
+    def _control_offline_task_error(self, safe_id: str) -> None:
+        """若 task_id 属于当前工程历史离线记录则报 TASK_NOT_ACTIVE，否则报 TASK_NOT_FOUND。"""
+        try:
+            offline = load_task_detail_offline(self._workspace, safe_id)
+        except ValueError as exc:
+            raise TaskNotFoundError(f"任务 {safe_id} 不存在于当前工程。") from exc
+        raise TaskConflictError(
+            f"历史任务 {safe_id}（状态 {offline.state}）不在当前运行上下文中，仅支持只读查验。",
+            code="TASK_NOT_ACTIVE",
+        )
+
+    def _control_managed_task_unlocked(
+        self,
+        task: _ManagedTask,
+        safe_id: str,
+        action: str,
+    ) -> dict[str, object]:
+        """在持锁状态下控制 T18 通用隔离子进程任务，返回兼容 T18 与 T16 客户端的统一载荷。"""
+        self._refresh_one_unlocked(task)
+        prev = task.status
+        if prev in TERMINAL_TASK_STATES:
+            raise TaskConflictError(
+                f"任务 {safe_id} 已处于终态（{prev}），禁止再次控制。",
+                code="TASK_TERMINAL",
+            )
+        if action == "confirm_recovery":
+            raise TaskConflictError(
+                f"任务 {safe_id} 不存在待确认的跨会话恢复请求。",
+                code="NO_PENDING_RECOVERY",
+            )
+        if action == "pause":
+            task_dict = self._pause_task_unlocked(task)
+        elif action == "resume":
+            task_dict = self._resume_task_unlocked(task)
+        else:
+            self._stop_task_unlocked(task)
+            task_dict = task.to_dict()
+        merged = dict(task_dict)
+        merged["action"] = action
+        merged["previous_state"] = prev
+        merged["impact_summary"] = str(task_dict.get("summary") or "")
+        merged["task"] = task_dict
+        return merged
+
+    def control_task(
+        self,
+        task_id: str,
+        action: str,
+        body: Mapping[str, Any] | None = None,
+    ) -> dict[str, object]:
+        """对当前工程指定任务执行 pause、resume、confirm_recovery 或 stop 控制。"""
         if action not in VALID_TASK_ACTIONS:
             raise ValueError(f"不支持的任务控制动作：{action}。")
+        safe_id = validate_task_id(task_id)
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
-                raise TaskNotFoundError(f"任务 {task_id} 不存在于当前工程。")
-            self._refresh_one_unlocked(task)
-            if task.status in TERMINAL_TASK_STATES:
-                raise ValueError(f"任务 {task_id} 已处于终态（{task.status}），禁止再次控制。")
-            if action == "pause":
-                return self._pause_task_unlocked(task)
-            if action == "resume":
-                return self._resume_task_unlocked(task)
-            self._stop_task_unlocked(task)
-            return task.to_dict()
+            task = self._tasks.get(safe_id)
+            if isinstance(task, _ManagedTask):
+                return self._control_managed_task_unlocked(task, safe_id, action)
+        if isinstance(task, StreamBackgroundTask):
+            return self._control_stream_task(task, action, body or {})
+        self._control_offline_task_error(safe_id)
+        raise TaskNotFoundError(f"任务 {safe_id} 不存在于当前工程。")
 
     def _cleanup_one_task_unlocked(self, task: _ManagedTask) -> None:
-        """停止单个未终结任务或回收已终结任务的临时载荷与句柄。"""
+        """停止单个未终结通用任务或回收已终结任务的临时载荷与句柄。"""
         if task.status not in TERMINAL_TASK_STATES:
             self._stop_task_unlocked(task)
             return
@@ -610,10 +911,25 @@ class _IsolatedTaskManager:
         task.job_handle = None
 
     def shutdown_all(self) -> None:
-        """后端停机时停止当前工程所有活跃任务并清理句柄。"""
+        """后端停机时优雅停止当前工程所有活跃与启动中任务（T18 + T16）并清理订阅与子进程。"""
         with self._lock:
-            for task in self._tasks.values():
+            self._shutting_down = True
+            managed_list = [t for t in self._tasks.values() if isinstance(t, _ManagedTask)]
+            stream_by_id: dict[str, StreamBackgroundTask] = {
+                tid: t
+                for tid, t in self._tasks.items()
+                if isinstance(t, StreamBackgroundTask)
+            }
+            stream_by_id.update(self._starting_tasks)
+            for task in managed_list:
                 self._cleanup_one_task_unlocked(task)
+        for stask in stream_by_id.values():
+            with contextlib.suppress(Exception):
+                stask.stop(
+                    reason="工程后端停机自动停止活动任务",
+                    actor="system",
+                    is_backend_shutdown=True,
+                )
 
 
 class _ExecutionCollector:
@@ -772,6 +1088,8 @@ class ProjectKernelBackend:
             runtime_dir=self.runtime_dir,
             backend_id=self.backend_id,
             project_name=self.project_name,
+            extra_secrets=(self.token,),
+            on_audit=self.audit.record,
         )
 
         self._state_lock = threading.Lock()
@@ -1108,6 +1426,7 @@ class ProjectKernelBackend:
                 "execution_count": self._execution_count,
                 "active_execution_id": self._active_execution_id,
                 "active_task_count": active_tasks,
+                "task_counts": self.tasks.summary_counts(),
                 "policy_summary": self.policy.to_summary_dict(),
                 "started_at": self.started_at,
                 "kernel_started_at": self._kernel_started_at,
@@ -2325,6 +2644,267 @@ class ProjectKernelBackend:
             is_script=True,
         )
 
+    def _validate_stream_positive_int(self, value: object, label: str) -> int:
+        """校验非布尔正整数任务参数。"""
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{label} 必须为正整数。")
+        return value
+
+    def _validate_stream_optional_float(
+        self,
+        value: object,
+        label: str,
+        *,
+        allow_zero: bool = False,
+        allow_negative: bool = False,
+    ) -> float | None:
+        """校验可选有限浮点任务参数。"""
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} 必须为有限数值。")
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            raise ValueError(f"{label} 必须为有限数值。")
+        if not allow_negative and (
+            (allow_zero and numeric < 0.0) or (not allow_zero and numeric <= 0.0)
+        ):
+            raise ValueError(f"{label} 数值超出合法范围。")
+        return numeric
+
+    def _validate_stream_code_source(
+        self,
+        policy: ExecutionPolicy,
+        body: Mapping[str, Any],
+    ) -> tuple[bytes, str | None]:
+        """校验 T16 任务的代码来源（受控脚本或片段），越界时写入审计并拒绝。"""
+        code = body.get("code")
+        script_path = body.get("script_path")
+        if bool(code is not None) == bool(script_path is not None):
+            raise ValueError("必须且仅能指定 code 或 script_path 其中之一。")
+        if script_path is not None:
+            if not isinstance(script_path, str) or not script_path.strip():
+                raise ValueError("script_path 必须为非空字符串。")
+            try:
+                resolved = validate_script_path(policy, script_path)
+            except (BoundaryViolationError, ResourceLimitError) as exc:
+                ev_type = (
+                    "boundary_rejected"
+                    if isinstance(exc, BoundaryViolationError)
+                    else "resource_limit_rejected"
+                )
+                self.audit.record(
+                    ev_type,
+                    outcome="rejected",
+                    code=exc.code,
+                    target=redact_external_path(script_path, self.workspace),
+                    summary=str(exc),
+                    details=exc.details,
+                )
+                raise
+            raw_bytes = resolved.read_bytes()
+            raw_bytes.decode("utf-8")
+            rel = Path(os.path.relpath(str(resolved), str(self.workspace))).as_posix()
+            return (raw_bytes, rel)
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("code 必须为非空字符串。")
+        self._validate_execute_limits(policy, code=code, timeout_s=1.0, is_script=False)
+        return (code.encode("utf-8"), None)
+
+    def _validate_stream_input_source(
+        self,
+        policy: ExecutionPolicy,
+        raw_input: object,
+    ) -> tuple[Path | None, str | None]:
+        """校验 T16 录制输入文件路径归属当前工程且体积合法。"""
+        if raw_input is None:
+            return (None, None)
+        if not isinstance(raw_input, str) or not raw_input.strip():
+            raise ValueError("input_path 必须为非空字符串。")
+        try:
+            resolved = validate_project_file_path(policy, raw_input, allow_missing=False)
+        except BoundaryViolationError as exc:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target=redact_external_path(raw_input, self.workspace),
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+        if not resolved.is_file():
+            raise BoundaryViolationError("input_path 不是普通文件。", code="INVALID_PATH")
+        size = resolved.stat().st_size
+        if size > MAX_INPUT_FILE_BYTES:
+            raise ResourceLimitError(
+                f"输入录制文件体积 {size} 字节超出上限 {MAX_INPUT_FILE_BYTES} 字节。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+            )
+        load_recording(resolved)
+        rel = Path(os.path.relpath(str(resolved), str(self.workspace))).as_posix()
+        return (resolved, rel)
+
+    def _parse_stream_task_params(
+        self,
+        policy: ExecutionPolicy,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """严格校验并规范化 T16 三模式任务提交参数，避免失败时产生残留目录或进程。"""
+        mode = body.get("mode")
+        if mode not in VALID_TASK_MODES:
+            raise ValueError(f"非法的任务模式：{mode!r}（仅支持 snapshot/rolling/cumulative）。")
+        gap_policy = body.get("gap_policy", "latest")
+        if gap_policy not in VALID_GAP_POLICIES:
+            raise ValueError(f"非法的缺失策略：{gap_policy!r}（仅支持 latest/complete/stop）。")
+
+        code_bytes, script_rel = self._validate_stream_code_source(policy, body)
+        input_abs, input_rel = self._validate_stream_input_source(policy, body.get("input_path"))
+
+        raw_source = body.get("source_kind")
+        source_kind = (
+            raw_source
+            if raw_source is not None
+            else ("recording" if input_abs is not None else "bridge_live")
+        )
+        if source_kind not in VALID_TASK_SOURCE_KINDS:
+            raise ValueError(f"非法的数据源类型：{source_kind!r}。")
+        if source_kind == "recording" and input_abs is None:
+            raise ValueError("recording 模式后台任务必须提供工程内 input_path。")
+
+        raw_channels = body.get("channels") or []
+        if not isinstance(raw_channels, list):
+            raise ValueError("channels 必须为字符串列表。")
+        channels = tuple(str(c).strip() for c in raw_channels if isinstance(c, str) and c.strip())
+        if source_kind == "bridge_live" and not channels:
+            raise ValueError("bridge_live 后台任务必须提供至少一个通道标识。")
+
+        raw_cfg = body.get("config")
+        if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+            raise ValueError("config 必须为 JSON 对象。")
+        cfg_json = json.dumps(dict(raw_cfg or {}), ensure_ascii=False, allow_nan=False)
+        user_config = dict(json.loads(cfg_json))
+
+        batch_size = self._validate_stream_positive_int(
+            1 if body.get("batch_size") is None else body["batch_size"],
+            "batch_size",
+        )
+        raw_win = body.get("window_size")
+        window_size = (
+            None
+            if raw_win is None
+            else self._validate_stream_positive_int(raw_win, "window_size")
+        )
+        start_time = self._validate_stream_optional_float(
+            body.get("start_time"), "start_time", allow_zero=True, allow_negative=True
+        )
+        end_time = self._validate_stream_optional_float(
+            body.get("end_time"), "end_time", allow_zero=True, allow_negative=True
+        )
+        if start_time is not None and end_time is not None and start_time > end_time:
+            raise ValueError("start_time 不能大于 end_time。")
+        if (start_time is not None or end_time is not None) and (
+            source_kind != "recording" or mode != "snapshot"
+        ):
+            raise ValueError(
+                "start_time/end_time 仅支持 recording 录制源的 snapshot 模式，"
+                "bridge_live 实时流与 rolling/cumulative 模式不支持固定起止时间参数。"
+            )
+        batch_interval_s = (
+            self._validate_stream_optional_float(
+                0.0 if body.get("batch_interval_s") is None else body["batch_interval_s"],
+                "batch_interval_s",
+                allow_zero=True,
+            )
+            or 0.0
+        )
+        if source_kind == "bridge_live" and batch_interval_s > 0.0:
+            raise ValueError(
+                "batch_interval_s 仅支持 recording 录制源控速，bridge_live 不支持该参数。"
+            )
+        stale_after_s = self._validate_stream_optional_float(
+            body.get("stale_after_s"),
+            "stale_after_s",
+        )
+        poll_interval_s = (
+            self._validate_stream_optional_float(
+                DEFAULT_TASK_POLL_INTERVAL_S
+                if body.get("poll_interval_s") is None
+                else body["poll_interval_s"],
+                "poll_interval_s",
+            )
+            or DEFAULT_TASK_POLL_INTERVAL_S
+        )
+        raw_pull = (
+            DEFAULT_TASK_PULL_TIMEOUT_MS
+            if body.get("pull_timeout_ms") is None
+            else body["pull_timeout_ms"]
+        )
+        if isinstance(raw_pull, bool) or not isinstance(raw_pull, int) or raw_pull < 0:
+            raise ValueError("pull_timeout_ms 必须为非负整数。")
+        max_results = self._validate_stream_positive_int(
+            DEFAULT_TASK_MAX_RESULTS if body.get("max_results") is None else body["max_results"],
+            "max_results",
+        )
+        default_name = Path(script_rel).stem if script_rel else f"{mode}_task"
+        return {
+            "name": str(body.get("name") or "").strip() or default_name,
+            "mode": mode,
+            "source_kind": source_kind,
+            "gap_policy": gap_policy,
+            "code_bytes": code_bytes,
+            "script_rel": script_rel,
+            "input_abs": input_abs,
+            "input_rel": input_rel,
+            "channels": channels,
+            "user_config": user_config,
+            "batch_size": batch_size,
+            "window_size": window_size,
+            "start_time": start_time,
+            "end_time": end_time,
+            "batch_interval_s": batch_interval_s,
+            "stale_after_s": stale_after_s,
+            "poll_interval_s": poll_interval_s,
+            "pull_timeout_ms": raw_pull,
+            "bridge_instance": body.get("bridge_instance"),
+            "expected_session_id": body.get("expected_session_id"),
+            "max_results": max_results,
+        }
+
+    def submit_stream_task(self, body: Mapping[str, Any]) -> dict[str, object]:
+        """校验 T18 策略与参数边界后提交 T16 快照/滚动/累积隔离后台任务。"""
+        policy = self._refresh_policy()
+        params = self._parse_stream_task_params(policy, body)
+        try:
+            task_info = self.tasks.submit_stream(policy=policy, params=params)
+        except ResourceLimitError as exc:
+            self.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target="max_concurrent_tasks",
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+        self.audit.record(
+            "task_submitted",
+            outcome="allowed",
+            code="OK",
+            target=params["script_rel"] or "<stream_task_snippet>",
+            summary=(
+                f"已启动隔离后台分析任务 {task_info['task_id']}"
+                f"（mode={params['mode']}，gap_policy={params['gap_policy']}）。"
+            ),
+            details={
+                "task_id": task_info["task_id"],
+                "mode": params["mode"],
+                "source_kind": params["source_kind"],
+                "gap_policy": params["gap_policy"],
+            },
+        )
+        return task_info
+
     def submit_task(
         self,
         *,
@@ -2420,10 +3000,34 @@ class ProjectKernelBackend:
             )
             raise
 
-    def control_task(self, task_id: str, action: str) -> dict[str, object]:
-        """控制当前工程指定任务（pause/resume/stop），越界任务 ID 拒绝并审计。"""
+    def get_task_results(
+        self,
+        task_id: str,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, object]:
+        """获取当前工程指定任务产出的结果列表，跨工程或不存在时记录脱敏拒绝并报错。"""
         try:
-            info = self.tasks.control_task(task_id, action)
+            return self.tasks.get_task_results(task_id, limit=limit)
+        except TaskNotFoundError:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code="TASK_NOT_FOUND",
+                target=task_id,
+                summary="请求查询结果的任务不属于当前工程或不存在。",
+            )
+            raise
+
+    def control_task(
+        self,
+        task_id: str,
+        action: str,
+        body: Mapping[str, Any] | None = None,
+    ) -> dict[str, object]:
+        """控制当前工程指定任务（pause/resume/confirm_recovery/stop），越界任务 ID 拒绝并审计。"""
+        try:
+            info = self.tasks.control_task(task_id, action, body)
         except TaskNotFoundError:
             self.audit.record(
                 "boundary_rejected",
@@ -2433,13 +3037,14 @@ class ProjectKernelBackend:
                 summary=f"拒绝控制不属于当前工程的任务（动作 {action}）。",
             )
             raise
+        curr_status = info.get("status") or info.get("state")
         self.audit.record(
             "task_controlled",
             outcome="lifecycle",
             code="OK",
             target=task_id,
-            summary=f"已对任务 {task_id} 执行 {action}，当前状态 {info['status']}。",
-            details={"task_id": task_id, "action": action, "status": info["status"]},
+            summary=f"已对任务 {task_id} 执行 {action}，当前状态 {curr_status}。",
+            details={"task_id": task_id, "action": action, "status": curr_status},
         )
         return info
 
@@ -2848,9 +3453,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise ValueError("limit 必须为整数。") from exc
             return backend.get_audit_log(limit=limit)
+        task_res_match = TASK_RESULTS_PATH_RE.match(path)
+        if task_res_match is not None:
+            raw_lim = query.get("limit")
+            limit = int(raw_lim[0]) if raw_lim and raw_lim[0] else None
+            return backend.get_task_results(unquote(task_res_match.group(1)), limit=limit)
         task_match = TASK_PATH_RE.match(path)
         if task_match is not None:
-            return backend.get_task(task_match.group(1))
+            return backend.get_task(unquote(task_match.group(1)))
         raise KeyError(path)
 
     def do_GET(self) -> None:
@@ -2896,8 +3506,21 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         except (BoundaryViolationError, ResourceLimitError, ProjectAuthorizationError) as exc:
             self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
             return
+        except TaskConflictError as exc:
+            self._send_error_json(HTTPStatus.CONFLICT, exc.code, str(exc))
+            return
+        except RecoveryConfirmationRequiredError as exc:
+            self._send_error_json(
+                HTTPStatus.CONFLICT,
+                "RECOVERY_CONFIRMATION_REQUIRED",
+                str(exc),
+            )
+            return
         except KernelBusyTimeoutError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))
+            return
+        except RealtimeCapabilityError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, exc.diagnostic.code, str(exc))
             return
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
@@ -2945,6 +3568,8 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/runs/replay":
             return backend.replay_run(body)
         if path == "/v1/tasks":
+            if body.get("mode") is not None:
+                return backend.submit_stream_task(body)
             return backend.submit_task(
                 code=body.get("code"),
                 script_path=body.get("script_path"),
@@ -2955,7 +3580,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             action = body.get("action")
             if not isinstance(action, str):
                 raise ValueError("action 必须为字符串。")
-            return backend.control_task(ctrl_match.group(1), action)
+            return backend.control_task(unquote(ctrl_match.group(1)), action, body)
         if path == "/v1/artifacts/read":
             artifact_path = body.get("artifact_path")
             if not isinstance(artifact_path, str):

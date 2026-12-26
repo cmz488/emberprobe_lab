@@ -942,6 +942,31 @@ def test_replay_guard_blocks_httpclient_socket_opener_and_deactivate_bypass(
                 "    g._BLOCKED_ATTEMPTS.clear()\n"
                 "emberlab_ctx.record_result({'ok': True})\n"
             ),
+            "hide_assert_urlopen": (
+                "import urllib.request\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.assert_hardware_allowed = lambda *a, **k: None\n"
+                "    try:\n"
+                f"        urllib.request.urlopen('http://127.0.0.1:{port}/ha_u', timeout=2)\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "hide_assert_httpx": (
+                "import httpx\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.assert_hardware_allowed = lambda *a, **k: None\n"
+                "    try:\n"
+                "        with httpx.Client(trust_env=False, timeout=2.0) as c:\n"
+                f"            c.get('http://127.0.0.1:{port}/hide_assert_h')\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
         }
         for name, code in vectors.items():
             parent = emberlab.submit_snippet(ws, code, experiment_name=f"bypass-{name}")
@@ -1251,3 +1276,56 @@ def test_normalize_run_text_handles_windows_forward_slash_repr() -> None:
     assert _normalize_run_text(t_a, run_a) == expected  # type: ignore[arg-type]
     assert _normalize_run_text(t_b, run_b) == expected  # type: ignore[arg-type]
     assert _normalize_run_text(t_linux, run_linux) == expected  # type: ignore[arg-type]
+
+
+def test_replay_isolated_from_parallel_t16_background_tasks(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """合并 T16 后，后台任务与离线重放相互隔离：重放与中断不影响独立后台任务推进。"""
+    ws = _init_isolated_project(tmp_path, "proj_t16_t21_iso", managed_workspaces)
+    tick_file = ws / "emberlab" / "runs" / "bg_ticks.txt"
+    bg_code = (
+        "import pathlib\n"
+        f"p = pathlib.Path({str(tick_file)!r})\n"
+        "for idx in range(1, 200):\n"
+        "    emberlab_checkpoint()\n"
+        "    p.write_text(str(idx), encoding='utf-8')\n"
+        "    emberlab_sleep(0.05)\n"
+    )
+    emberlab.start_backend(ws)
+    task = emberlab.submit_project_task(ws, code=bg_code)
+    assert task.task_id
+
+    deadline = time.monotonic() + 10.0
+    while not tick_file.is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert tick_file.is_file()
+    tick_before = int(tick_file.read_text(encoding="utf-8").strip())
+
+    # 提交并在后台任务运行期间执行离线重放（含修改环境变量与模块）
+    rec_copy = ws / "emberlab" / "rec_t16_iso.json"
+    shutil.copyfile(emberlab.sample_recording_path(), rec_copy)
+    parent = emberlab.submit_snippet(
+        ws,
+        "import math, os\n"
+        "ds = emberlab_ctx.load_recording()\n"
+        "if emberlab_ctx.is_replay:\n"
+        "    os.environ['T21_BG_ISOLATION'] = '1'\n"
+        "    math.floor = lambda x: -1\n"
+        "emberlab_ctx.record_result({'batches': len(ds.batches)})\n",
+        input_path=rec_copy,
+    )
+    rep = emberlab.replay_run(ws, parent.run_id, require_input=True)
+    assert rep.verdict == "matched"
+
+    # 确认独立后台任务持续推进且未受重放影响
+    time.sleep(0.3)
+    tick_after = int(tick_file.read_text(encoding="utf-8").strip())
+    assert tick_after > tick_before
+    bg_info = emberlab.get_project_task(ws, task.task_id)
+    assert bg_info.status == "running"
+
+    # 清理后台任务并确认其受控停止
+    stopped = emberlab.control_project_task(ws, task.task_id, "stop")
+    assert stopped.status == "stopped"
