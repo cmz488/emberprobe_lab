@@ -1,0 +1,613 @@
+{
+  "schema_version": 1,
+  "ticket": "v0.1 T17",
+  "issue": "#18",
+  "acceptance_target": "A5",
+  "evidence_origin": "local_deviceless_loopback_and_contract_fixtures",
+  "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+  "python_version": "3.12.12",
+  "hardware_executed": false,
+  "hardware_verified": false,
+  "a5_hardware_status": "unverified",
+  "real_credentials_used": false,
+  "permissions_modified": false,
+  "software_verification_passed": true,
+  "pending_real_hardware_items": [
+    "真实 MCU + 普通传感器在线持续采样条件下注入慢消费者积压，核对上游采样与图表不被 Lab 阻塞。",
+    "真实 MCU 物理断连重连、重新刷写固件（ELF 变更）与重启采样会话下的暂停与分段恢复实机签收。",
+    "真实 VS Code + 兼容 EmberProbe 构建下注入 Lab 脚本异常与 Lab 后端退出，验证上游原采样零中断。"
+  ],
+  "scenarios": {
+    "same_gap_policy_and_batch_matrix": {
+      "latest_b1": {
+        "policy": "latest",
+        "batch_size": 1,
+        "task_state": "running",
+        "pause_reason": null,
+        "is_stale": false,
+        "quality_flags": [
+          "valid"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 4.0,
+        "result_batch_seqs": [
+          [
+            10
+          ],
+          [
+            12
+          ],
+          [
+            13
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ],
+          [
+            "discontinuous"
+          ],
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [
+          {
+            "gap_id": "gap-dba7c230b4",
+            "segment_id": "seg-001",
+            "gap_kind": "batch_seq_gap",
+            "from_cursor": "cur:sess-loop-01:rev0:seq10",
+            "to_cursor": "cur:sess-loop-01:rev0:seq12",
+            "missing_seq_range": [
+              11,
+              11
+            ],
+            "discarded_pending_seqs": [],
+            "time_range": [
+              1.0,
+              3.0
+            ],
+            "missing_sample_count": null,
+            "reason": "Latest 策略显式跳过缺失批次 [11, 11]。",
+            "detected_at": "2026-12-26T02:22:59.213649+00:00"
+          }
+        ],
+        "backfill_attempts": [],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 1,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 1,
+          "skipped_batch_count": 1,
+          "total_received_batches": 3,
+          "total_processed_batches": 3
+        },
+        "history_query_calls": 0
+      },
+      "complete_ok_b1": {
+        "policy": "complete",
+        "batch_size": 1,
+        "task_state": "running",
+        "pause_reason": null,
+        "is_stale": false,
+        "quality_flags": [
+          "valid"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 4.0,
+        "result_batch_seqs": [
+          [
+            10
+          ],
+          [
+            11
+          ],
+          [
+            12
+          ],
+          [
+            13
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ],
+          [
+            "valid"
+          ],
+          [
+            "valid"
+          ],
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [],
+        "backfill_attempts": [
+          {
+            "gap_id": "gap-dcd47dff22",
+            "segment_id": "seg-001",
+            "succeeded": true,
+            "requested_seq_range": [
+              11,
+              11
+            ],
+            "requested_time_range": [
+              1.0,
+              3.0
+            ],
+            "backfilled_batch_seqs": [
+              11
+            ],
+            "backfilled_sample_count": 1,
+            "truncated": false,
+            "error_code": null,
+            "reason": "历史补读成功补齐缺失批次 [11, 11]。",
+            "attempted_at": "2026-12-26T02:22:59.215103+00:00"
+          }
+        ],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 1,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 4,
+          "total_processed_batches": 4
+        },
+        "history_query_calls": 1
+      },
+      "complete_missing_b1": {
+        "policy": "complete",
+        "batch_size": 1,
+        "task_state": "paused",
+        "pause_reason": "backfill_failed",
+        "is_stale": true,
+        "quality_flags": [
+          "stale",
+          "missing"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 1.0,
+        "result_batch_seqs": [
+          [
+            10
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [],
+        "backfill_attempts": [
+          {
+            "gap_id": "gap-e12aec24e3",
+            "segment_id": "seg-001",
+            "succeeded": false,
+            "requested_seq_range": [
+              11,
+              11
+            ],
+            "requested_time_range": [
+              1.0,
+              3.0
+            ],
+            "backfilled_batch_seqs": [],
+            "backfilled_sample_count": 0,
+            "truncated": false,
+            "error_code": null,
+            "reason": "历史补读缺少批次序号 batch_seq=11，无法补齐 [11, 11]。",
+            "attempted_at": "2026-12-26T02:22:59.216659+00:00"
+          }
+        ],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 1,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 1,
+          "total_processed_batches": 1
+        },
+        "history_query_calls": 1
+      },
+      "complete_truncated_b1": {
+        "policy": "complete",
+        "batch_size": 1,
+        "task_state": "paused",
+        "pause_reason": "backfill_failed",
+        "is_stale": true,
+        "quality_flags": [
+          "stale",
+          "missing"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 1.0,
+        "result_batch_seqs": [
+          [
+            10
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [],
+        "backfill_attempts": [
+          {
+            "gap_id": "gap-c8dcbc1ab6",
+            "segment_id": "seg-001",
+            "succeeded": false,
+            "requested_seq_range": [
+              11,
+              11
+            ],
+            "requested_time_range": [
+              1.0,
+              3.0
+            ],
+            "backfilled_batch_seqs": [],
+            "backfilled_sample_count": 0,
+            "truncated": true,
+            "error_code": null,
+            "reason": "历史补读响应 truncated=true，无法证明缺失区间完整。",
+            "attempted_at": "2026-12-26T02:22:59.217327+00:00"
+          }
+        ],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 1,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 1,
+          "total_processed_batches": 1
+        },
+        "history_query_calls": 1
+      },
+      "stop_b1": {
+        "policy": "stop",
+        "batch_size": 1,
+        "task_state": "paused",
+        "pause_reason": "gap_detected",
+        "is_stale": true,
+        "quality_flags": [
+          "stale",
+          "missing"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 1.0,
+        "result_batch_seqs": [
+          [
+            10
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [],
+        "backfill_attempts": [],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 1,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 1,
+          "total_processed_batches": 1
+        },
+        "history_query_calls": 0
+      },
+      "latest_b2": {
+        "policy": "latest",
+        "batch_size": 2,
+        "task_state": "running",
+        "pause_reason": null,
+        "is_stale": false,
+        "quality_flags": [
+          "discontinuous"
+        ],
+        "coverage": null,
+        "coverage_computable": false,
+        "last_valid_sample_time": 4.0,
+        "result_batch_seqs": [
+          [
+            12,
+            13
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "discontinuous"
+          ]
+        ],
+        "skipped_ranges": [
+          {
+            "gap_id": "gap-6e139afe78",
+            "segment_id": "seg-001",
+            "gap_kind": "batch_seq_gap",
+            "from_cursor": "cur:sess-loop-01:rev0:seq10",
+            "to_cursor": "cur:sess-loop-01:rev0:seq12",
+            "missing_seq_range": [
+              11,
+              11
+            ],
+            "discarded_pending_seqs": [
+              10
+            ],
+            "time_range": [
+              1.0,
+              3.0
+            ],
+            "missing_sample_count": null,
+            "reason": "Latest 策略显式跳过缺失批次 [11, 11]。",
+            "detected_at": "2026-12-26T02:22:59.218383+00:00"
+          }
+        ],
+        "backfill_attempts": [],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 2,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 1,
+          "skipped_batch_count": 2,
+          "total_received_batches": 3,
+          "total_processed_batches": 2
+        },
+        "history_query_calls": 0
+      },
+      "complete_ok_b2": {
+        "policy": "complete",
+        "batch_size": 2,
+        "task_state": "running",
+        "pause_reason": null,
+        "is_stale": false,
+        "quality_flags": [
+          "valid"
+        ],
+        "coverage": 1.0,
+        "coverage_computable": true,
+        "last_valid_sample_time": 4.0,
+        "result_batch_seqs": [
+          [
+            10,
+            11
+          ],
+          [
+            12,
+            13
+          ]
+        ],
+        "result_quality_flags": [
+          [
+            "valid"
+          ],
+          [
+            "valid"
+          ]
+        ],
+        "skipped_ranges": [],
+        "backfill_attempts": [
+          {
+            "gap_id": "gap-52046d2e38",
+            "segment_id": "seg-001",
+            "succeeded": true,
+            "requested_seq_range": [
+              11,
+              11
+            ],
+            "requested_time_range": [
+              1.0,
+              3.0
+            ],
+            "backfilled_batch_seqs": [
+              11
+            ],
+            "backfilled_sample_count": 1,
+            "truncated": false,
+            "error_code": null,
+            "reason": "历史补读成功补齐缺失批次 [11, 11]。",
+            "attempted_at": "2026-12-26T02:22:59.219375+00:00"
+          }
+        ],
+        "backlog": {
+          "pending_batch_count": 0,
+          "pending_sample_count": 0,
+          "batch_size": 2,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 4,
+          "total_processed_batches": 4
+        },
+        "history_query_calls": 1
+      },
+      "complete_fail_b2": {
+        "policy": "complete",
+        "batch_size": 2,
+        "task_state": "paused",
+        "pause_reason": "backfill_failed",
+        "is_stale": true,
+        "quality_flags": [
+          "stale",
+          "missing"
+        ],
+        "coverage": null,
+        "coverage_computable": false,
+        "last_valid_sample_time": null,
+        "result_batch_seqs": [],
+        "result_quality_flags": [],
+        "skipped_ranges": [],
+        "backfill_attempts": [
+          {
+            "gap_id": "gap-d64df4c93d",
+            "segment_id": "seg-001",
+            "succeeded": false,
+            "requested_seq_range": [
+              11,
+              11
+            ],
+            "requested_time_range": [
+              1.0,
+              3.0
+            ],
+            "backfilled_batch_seqs": [],
+            "backfilled_sample_count": 0,
+            "truncated": false,
+            "error_code": null,
+            "reason": "历史补读缺少批次序号 batch_seq=11，无法补齐 [11, 11]。",
+            "attempted_at": "2026-12-26T02:22:59.220593+00:00"
+          }
+        ],
+        "backlog": {
+          "pending_batch_count": 1,
+          "pending_sample_count": 1,
+          "batch_size": 2,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 1,
+          "total_processed_batches": 0
+        },
+        "history_query_calls": 1
+      },
+      "stop_b2": {
+        "policy": "stop",
+        "batch_size": 2,
+        "task_state": "paused",
+        "pause_reason": "gap_detected",
+        "is_stale": true,
+        "quality_flags": [
+          "stale",
+          "missing"
+        ],
+        "coverage": null,
+        "coverage_computable": false,
+        "last_valid_sample_time": null,
+        "result_batch_seqs": [],
+        "result_quality_flags": [],
+        "skipped_ranges": [],
+        "backfill_attempts": [],
+        "backlog": {
+          "pending_batch_count": 1,
+          "pending_sample_count": 1,
+          "batch_size": 2,
+          "upstream_has_more": false,
+          "evicted_sample_count": 0,
+          "evicted_batch_count": 0,
+          "skipped_gap_count": 0,
+          "skipped_batch_count": 0,
+          "total_received_batches": 1,
+          "total_processed_batches": 0
+        },
+        "history_query_calls": 0
+      }
+    },
+    "timeout_and_staleness": {
+      "long_poll_missing_sample_count": null,
+      "transport_timeout_missing_sample_count": null,
+      "task_state_while_stale": "running",
+      "is_stale_after_freshness_threshold": true,
+      "is_stale_after_transport_timeout": true,
+      "quality_flags_while_stale": [
+        "stale"
+      ],
+      "last_valid_sample_time": 1.0,
+      "gap_events_triggered_by_timeout": 0
+    },
+    "http_loopback_cross_session_segmented_recovery": {
+      "triggered_confirmation": {
+        "confirmation_id": "confirm-280726afb5",
+        "trigger": "session_changed",
+        "reason": "Active session switched to sess-loop-02",
+        "previous_segment_id": "seg-001",
+        "previous_session_id": "sess-loop-01",
+        "previous_firmware": "fw@1.0",
+        "previous_clock_source": "device_monotonic",
+        "previous_time_unit": "s",
+        "previous_history_revision": 0,
+        "boundary": {
+          "kind": "session_changed",
+          "timestamp": null,
+          "received_at": null,
+          "reason": "Active session switched to sess-loop-02",
+          "batch_seq": null
+        },
+        "paused_task_ids": [
+          "task-1f0c02d446"
+        ],
+        "detected_at": "2026-12-26T02:22:59.259541+00:00",
+        "expected_new_session_id": "sess-loop-02",
+        "expected_new_firmware": null
+      },
+      "unconfirmed_resume_rejected": true,
+      "recovery_record": {
+        "confirmation_id": "confirm-280726afb5",
+        "trigger": "session_changed",
+        "confirmed_by": "t17-loopback-script",
+        "confirmed_at": "2026-12-26T02:22:59.272194+00:00",
+        "note": "核对会话与固件变化后开启分段 2",
+        "previous_segment_id": "seg-001",
+        "new_segment_id": "seg-002",
+        "previous_session_id": "sess-loop-01",
+        "new_session_id": "sess-loop-02",
+        "previous_firmware": "fw@1.0",
+        "new_firmware": "fw@2.0",
+        "differences": [
+          "session_id: sess-loop-01 -> sess-loop-02",
+          "firmware: fw@1.0 -> fw@2.0"
+        ],
+        "resumed_task_ids": [
+          "task-1f0c02d446"
+        ],
+        "unchanged_paused_task_ids": [],
+        "unchanged_stopped_task_ids": [
+          "task-1ab086c633"
+        ],
+        "silent_stitching_occurred": false
+      },
+      "seg1_values": [
+        100.0
+      ],
+      "seg2_values": [
+        250.0
+      ],
+      "silent_stitching_occurred": false,
+      "stopped_task_remained_stopped": true,
+      "upstream_sampling_stopped_on_close": false
+    }
+  }
+}

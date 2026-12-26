@@ -22,6 +22,7 @@ from emberlab.bridge_contract import (
     BridgeChannelDescriptor,
     BridgeContinuationOutcome,
     BridgeContinuationTracker,
+    BridgeHistoryQueryPage,
     BridgeOutcomeKind,
     BridgeRealtimeCapability,
     BridgeSubscription,
@@ -31,6 +32,8 @@ from emberlab.bridge_contract import (
     assert_not_legacy_realtime_masquerade,
     classify_bridge_error,
     evaluate_bridge_capabilities,
+    parse_bridge_history_query_response,
+    parse_bridge_pull_response,
     parse_bridge_subscription,
     probe_bridge_realtime_capability,
     subscription_metadata_bytes,
@@ -134,6 +137,15 @@ def _sanitize_outcome(outcome: BridgeContinuationOutcome) -> BridgeContinuationO
         offline_recording_allowed=outcome.offline_recording_allowed,
         boundary=_sanitize_boundary(outcome.boundary),
         reason=_truncate_utf8(outcome.reason, MAX_STORED_REASON_BYTES),
+        earliest_available_cursor=_sanitize_optional_str(
+            outcome.earliest_available_cursor, MAX_STORED_CURSOR_PREVIEW_BYTES
+        ),
+        latest_available_cursor=_sanitize_optional_str(
+            outcome.latest_available_cursor, MAX_STORED_CURSOR_PREVIEW_BYTES
+        ),
+        current_session_id=_sanitize_optional_str(
+            outcome.current_session_id, MAX_STORED_CURSOR_PREVIEW_BYTES
+        ),
     )
 
 
@@ -179,6 +191,9 @@ def _stored_summary_bytes(
             _utf8_len(outcome.cursor)
             + _utf8_len(outcome.next_cursor)
             + _utf8_len(outcome.reason)
+            + _utf8_len(outcome.earliest_available_cursor)
+            + _utf8_len(outcome.latest_available_cursor)
+            + _utf8_len(outcome.current_session_id)
             + seq_items * ESTIMATED_STORED_SEQ_ITEM_BYTES
         )
     if diag is not None:
@@ -314,11 +329,13 @@ class LivePullStepResult:
     accepted_sample_count: int = 0
     retransmitted_batch_count: int = 0
     transport_boundary: SessionBoundary | None = None
+    gap_candidate_batches: tuple[Batch, ...] = ()
 
     def __post_init__(self) -> None:
         """冻结本轮接受的批次元组并同步精确计数摘要。"""
         frozen_batches = tuple(self.batches)
         object.__setattr__(self, "batches", frozen_batches)
+        object.__setattr__(self, "gap_candidate_batches", tuple(self.gap_candidate_batches))
         if self.accepted_batch_count == 0:
             batch_count = (
                 len(frozen_batches)
@@ -347,6 +364,7 @@ class LivePullStepResult:
             accepted_sample_count=self.accepted_sample_count,
             retransmitted_batch_count=self.retransmitted_batch_count,
             transport_boundary=_sanitize_boundary(self.transport_boundary),
+            gap_candidate_batches=(),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -361,6 +379,25 @@ class LivePullStepResult:
             "transport_boundary": (
                 None if self.transport_boundary is None else self.transport_boundary.to_dict()
             ),
+        }
+
+
+@dataclass(frozen=True)
+class LiveHistoryQueryResult:
+    """单次 lab.history.query 历史补读查询的结构化结果。"""
+
+    ok: bool
+    page: BridgeHistoryQueryPage | None = None
+    outcome: BridgeContinuationOutcome | None = None
+    diagnostic: RealtimeFailureDiagnostic | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """导出可 JSON 序列化的历史补读查询摘要。"""
+        return {
+            "ok": self.ok,
+            "page": None if self.page is None else self.page.to_dict(),
+            "outcome": None if self.outcome is None else self.outcome.to_dict(),
+            "diagnostic": None if self.diagnostic is None else self.diagnostic.to_dict(),
         }
 
 
@@ -1356,11 +1393,20 @@ class BridgeLiveSource:
         default_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         max_history_entries: int = DEFAULT_TRACKER_MAX_HISTORY,
         max_boundaries: int = DEFAULT_TRACKER_MAX_BOUNDARIES,
+        requested_channels: Sequence[str | Mapping[str, object]] | None = None,
     ) -> None:
         self._rpc_client = rpc_client
         self._subscription = subscription
         self._owns_client = owns_client
         self._default_timeout_s = float(default_timeout_s)
+        self._requested_channels: tuple[str | dict[str, object], ...] = tuple(
+            dict(item) if isinstance(item, Mapping) else item
+            for item in (
+                requested_channels
+                if requested_channels is not None
+                else [desc.channel.variable for desc in subscription.channel_descriptors]
+            )
+        )
         self._tracker = BridgeContinuationTracker(
             subscription,
             max_history_entries=max_history_entries,
@@ -1435,6 +1481,7 @@ class BridgeLiveSource:
                 default_timeout_s=timeout_s,
                 max_history_entries=max_history_entries,
                 max_boundaries=max_boundaries,
+                requested_channels=normalized_channels,
             )
         except Exception:
             if owns_client:
@@ -1722,13 +1769,289 @@ class BridgeLiveSource:
         fault_boundary: SessionBoundary | None = None
         if outcome.error_code in TRANSPORT_FAULT_ERROR_CODES:
             fault_boundary = self._record_transport_fault(outcome.error_code, outcome.reason)
+        gap_candidates: tuple[Batch, ...] = ()
+        if outcome.error_code == "BATCH_SEQ_GAP":
+            gap_candidates = self._extract_gap_candidate_batches(envelope)
         return LivePullStepResult(
             outcome=outcome,
             batches=(),
             has_more=False,
             diagnostic=raw_diag,
             transport_boundary=fault_boundary,
+            gap_candidate_batches=gap_candidates,
         )
+
+    def _extract_gap_candidate_batches(
+        self, envelope: Mapping[str, object]
+    ) -> tuple[Batch, ...]:
+        """提取 BATCH_SEQ_GAP 拒绝页中的已契约校验候选批次，供策略层核对跳号范围。"""
+        try:
+            page = parse_bridge_pull_response(envelope, self._subscription.channels)
+        except (ContractValidationError, ValueError):
+            return ()
+        return page.batches
+
+    def query_history(
+        self,
+        *,
+        channels: Sequence[str] | None = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        max_batches: int = 32,
+        timeout_s: float | None = None,
+    ) -> LiveHistoryQueryResult:
+        """调用 lab.history.query 执行只读历史补读查询，并严格校验会话、代次与时钟契约。"""
+        _validate_positive_int(max_batches, "max_batches")
+        if self._closed:
+            outcome = BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="subscription_not_found",
+                interface_status=self._subscription.interface_status,
+                error_code="SUBSCRIPTION_CLOSED",
+                session_id=self.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                reason="实时订阅已关闭，无法执行历史补读查询。",
+            )
+            return LiveHistoryQueryResult(
+                ok=False,
+                outcome=outcome,
+                diagnostic=_diagnostic_from_outcome(outcome),
+            )
+
+        params: dict[str, object] = {
+            "subscription_id": self.subscription_id,
+            "max_batches": max_batches,
+        }
+        if channels is not None:
+            params["channels"] = list(channels)
+        if start_time is not None:
+            params["start_time"] = float(start_time)
+        if end_time is not None:
+            params["end_time"] = float(end_time)
+
+        effective_timeout = self._default_timeout_s if timeout_s is None else float(timeout_s)
+        envelope = self._rpc_client.call("lab.history.query", params, timeout_s=effective_timeout)
+        return self._validate_history_envelope(envelope)
+
+    def _validate_history_envelope(
+        self, envelope: Mapping[str, object]
+    ) -> LiveHistoryQueryResult:
+        """校验 lab.history.query 响应，确保会话、订阅、历史代次与时钟单位严格匹配。"""
+        if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
+            context = {
+                "session_id": self.session_id,
+                "subscription_id": self.subscription_id,
+                "cursor": self.current_cursor,
+            }
+            outcome = classify_bridge_error(
+                envelope, method="lab.history.query", context=context
+            )
+            return LiveHistoryQueryResult(
+                ok=False,
+                outcome=outcome,
+                diagnostic=_diagnostic_from_outcome(outcome),
+            )
+
+        try:
+            page = parse_bridge_history_query_response(envelope, self._subscription.channels)
+        except (ContractValidationError, ValueError) as exc:
+            code = exc.error_code if isinstance(exc, ContractValidationError) else "INVALID_HISTORY"
+            outcome = BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="invalid_response",
+                interface_status="proposed",
+                error_code=code,
+                session_id=self.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                reason=str(exc),
+            )
+            return LiveHistoryQueryResult(
+                ok=False,
+                outcome=outcome,
+                diagnostic=_diagnostic_from_outcome(outcome),
+            )
+
+        mismatch_outcome = self._check_history_page_identity(page)
+        if mismatch_outcome is not None:
+            return LiveHistoryQueryResult(
+                ok=False,
+                page=page,
+                outcome=mismatch_outcome,
+                diagnostic=_diagnostic_from_outcome(mismatch_outcome),
+            )
+        return LiveHistoryQueryResult(ok=True, page=page)
+
+    def _check_history_page_identity(
+        self, page: BridgeHistoryQueryPage
+    ) -> BridgeContinuationOutcome | None:
+        """核对历史补读响应与当前订阅的会话、订阅、历史代次及时钟契约是否一致。"""
+        if page.session_id != self.session_id:
+            return BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="session_changed",
+                interface_status=page.interface_status,
+                error_code="SESSION_CHANGED",
+                session_id=self.session_id,
+                current_session_id=page.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                requires_resubscribe=True,
+                requires_user_reconfirm=True,
+                boundary=SessionBoundary(
+                    kind="session_changed",
+                    reason=f"history_session_mismatch:{page.session_id}",
+                ),
+                reason=(
+                    f"历史补读响应会话 {page.session_id} 与当前绑定会话 {self.session_id} 不一致，"
+                    "禁止静默拼接。"
+                ),
+            )
+        if page.subscription_id != self.subscription_id:
+            return BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="subscription_not_found",
+                interface_status=page.interface_status,
+                error_code="SUBSCRIPTION_MISMATCH",
+                session_id=self.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                reason="历史补读响应订阅标识与当前订阅不匹配。",
+            )
+        if page.history_revision != self.history_revision:
+            return BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="history_cleared",
+                interface_status=page.interface_status,
+                error_code="HISTORY_CLEARED",
+                session_id=self.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                history_revision=page.history_revision,
+                requires_resubscribe=True,
+                requires_user_reconfirm=True,
+                boundary=SessionBoundary(
+                    kind="history_cleared",
+                    reason=f"history_revision_changed:{page.history_revision}",
+                ),
+                reason="历史补读响应代次与当前订阅不一致，历史已清空。",
+            )
+        clock_mismatch = (
+            page.clock_source != self.session.clock_source
+            or page.time_source_role != self._subscription.time_source_role
+            or page.time_unit != self.session.time_unit
+        )
+        if clock_mismatch:
+            return BridgeContinuationOutcome(
+                ok=False,
+                outcome_kind="invalid_response",
+                interface_status=page.interface_status,
+                error_code="CLOCK_CONTRACT_MISMATCH",
+                session_id=self.session_id,
+                subscription_id=self.subscription_id,
+                cursor=self.current_cursor,
+                next_cursor=self.current_cursor,
+                reason="历史补读响应时钟来源或时间单位与当前订阅不一致。",
+            )
+        return None
+
+    def commit_recovered_batches(
+        self,
+        batches: Sequence[Batch],
+        *,
+        allow_gap: bool = False,
+        gap_boundary: SessionBoundary | None = None,
+        pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
+    ) -> tuple[Batch, ...]:
+        """在显式缺失策略下原子提交补读或同会话跳缺口批次。"""
+        if self._closed:
+            raise ValueError("实时订阅已关闭，无法提交恢复批次")
+        return self._tracker.commit_recovered_batches(
+            batches,
+            allow_gap=allow_gap,
+            gap_boundary=gap_boundary,
+            pre_commit_check=pre_commit_check,
+        )
+
+    def resubscribe_same_session(
+        self,
+        *,
+        start_position: StartPosition = "latest",
+        timeout_s: float | None = None,
+        max_bytes: int | None = None,
+    ) -> BridgeLiveSource:
+        """在同一会话、固件、代次与时钟契约不变前提下重建订阅；若身份变化则拒收并释放。"""
+        effective_timeout = self._default_timeout_s if timeout_s is None else float(timeout_s)
+        candidate = BridgeLiveSource.connect(
+            channels=self._requested_channels,
+            rpc_client=self._rpc_client,
+            expected_session_id=self.session_id,
+            consumer_id=self.consumer_id,
+            start_position=start_position,
+            timeout_s=effective_timeout,
+            max_bytes=max_bytes,
+            max_history_entries=self._tracker._max_history_entries,
+            max_boundaries=self._max_transport_boundaries,
+        )
+        identity_err = self._check_same_session_candidate(candidate)
+        if identity_err is not None:
+            candidate.close()
+            raise RealtimeCapabilityError(identity_err)
+        if self._owns_client:
+            candidate._owns_client = True
+            self._owns_client = False
+        return candidate
+
+    def _check_same_session_candidate(
+        self, candidate: BridgeLiveSource
+    ) -> RealtimeFailureDiagnostic | None:
+        """核对同会话重订阅候选流的固件、历史代次与时钟契约未发生变化。"""
+        if candidate.session.firmware != self.session.firmware:
+            return RealtimeFailureDiagnostic(
+                code="FIRMWARE_CHANGED",
+                outcome_kind="session_changed",
+                reason=(
+                    f"重订阅检测到固件变化（{self.session.firmware} -> "
+                    f"{candidate.session.firmware}），禁止静默跳过，需人工确认。"
+                ),
+                interface_status=candidate.subscription.interface_status,
+                remediation=_remediation_for_outcome("session_changed"),
+                details={
+                    "previous_firmware": self.session.firmware,
+                    "new_firmware": candidate.session.firmware,
+                },
+            )
+        if candidate.history_revision != self.history_revision:
+            return RealtimeFailureDiagnostic(
+                code="HISTORY_CLEARED",
+                outcome_kind="history_cleared",
+                reason=(
+                    f"重订阅检测到历史代次变化（{self.history_revision} -> "
+                    f"{candidate.history_revision}），需人工确认后恢复。"
+                ),
+                interface_status=candidate.subscription.interface_status,
+                remediation=_remediation_for_outcome("history_cleared"),
+            )
+        clock_changed = (
+            candidate.session.clock_source != self.session.clock_source
+            or candidate.subscription.time_source_role != self._subscription.time_source_role
+            or candidate.session.time_unit != self.session.time_unit
+        )
+        if clock_changed:
+            return RealtimeFailureDiagnostic(
+                code="CLOCK_CONTRACT_MISMATCH",
+                outcome_kind="session_changed",
+                reason="重订阅检测到时钟来源或时间单位变化，禁止静默继续。",
+                interface_status=candidate.subscription.interface_status,
+                remediation=_remediation_for_outcome("session_changed"),
+            )
+        return None
 
     def status(self) -> LiveStreamStatus:
         """导出当前绑定身份、可见/隐藏通道分布及跟踪器有界元数据计数。"""
@@ -1946,6 +2269,63 @@ class LiveDataStream(DataStream):
             if should_stop:
                 break
         return tuple(steps)
+
+    def query_history(
+        self,
+        *,
+        channels: Sequence[str] | None = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        max_batches: int = 32,
+        timeout_s: float | None = None,
+    ) -> LiveHistoryQueryResult:
+        """通过底层实时订阅执行只读历史补读查询。"""
+        return self._live_source.query_history(
+            channels=channels,
+            start_time=start_time,
+            end_time=end_time,
+            max_batches=max_batches,
+            timeout_s=timeout_s,
+        )
+
+    def commit_recovered_batches(
+        self,
+        batches: Sequence[Batch],
+        *,
+        allow_gap: bool = False,
+        gap_boundary: SessionBoundary | None = None,
+    ) -> tuple[Batch, ...]:
+        """在显式缺失策略下原子提交补读或同会话跳缺口批次并同步有界缓存。"""
+        committed = self._live_source.commit_recovered_batches(
+            batches,
+            allow_gap=allow_gap,
+            gap_boundary=gap_boundary,
+            pre_commit_check=self._pre_commit_check,
+        )
+        for batch in committed:
+            self._append_batch_impl(batch)
+        if gap_boundary is not None:
+            self.record_boundary(gap_boundary)
+        self._enforce_budget()
+        return committed
+
+    def resubscribe_same_session(
+        self,
+        *,
+        start_position: StartPosition = "latest",
+        timeout_s: float | None = None,
+    ) -> LiveDataStream:
+        """在同一会话与固件契约不变的前提下建立替代实时流（保持相同总缓存预算）。"""
+        new_source = self._live_source.resubscribe_same_session(
+            start_position=start_position,
+            timeout_s=timeout_s,
+            max_bytes=self._budget.max_bytes,
+        )
+        try:
+            return LiveDataStream(new_source, cache_budget=self._budget)
+        except Exception:
+            new_source.close()
+            raise
 
     def status(self) -> LiveStreamStatus:
         """返回底层实时订阅身份、游标与元数据有界统计。"""

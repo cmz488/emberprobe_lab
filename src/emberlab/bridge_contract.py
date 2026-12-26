@@ -363,6 +363,41 @@ class BridgePullPage:
 
 
 @dataclass(frozen=True)
+class BridgeHistoryQueryPage:
+    """单次 lab.history.query 成功响应的结构化视图。"""
+
+    session_id: str
+    subscription_id: str
+    history_revision: int
+    clock_source: str
+    time_source_role: ClockSourceRole
+    time_unit: str
+    earliest_available_time: float | None
+    latest_available_time: float | None
+    truncated: bool
+    batches: tuple[Batch, ...]
+    interface_status: InterfaceStatus = "proposed"
+
+    def to_dict(self) -> dict[str, object]:
+        """导出可 JSON 序列化的历史查询响应摘要。"""
+        return {
+            "interface_status": self.interface_status,
+            "session_id": self.session_id,
+            "subscription_id": self.subscription_id,
+            "history_revision": self.history_revision,
+            "clock_source": self.clock_source,
+            "time_source_role": self.time_source_role,
+            "time_unit": self.time_unit,
+            "earliest_available_time": self.earliest_available_time,
+            "latest_available_time": self.latest_available_time,
+            "truncated": self.truncated,
+            "batch_seqs": [batch.batch_seq for batch in self.batches],
+            "batch_count": len(self.batches),
+            "sample_count": sum(len(batch.samples) for batch in self.batches),
+        }
+
+
+@dataclass(frozen=True)
 class BridgeContinuationOutcome:
     """单步续读或错误响应的归一化分类结果。"""
 
@@ -387,6 +422,9 @@ class BridgeContinuationOutcome:
     offline_recording_allowed: bool = True
     boundary: SessionBoundary | None = None
     reason: str = ""
+    earliest_available_cursor: str | None = None
+    latest_available_cursor: str | None = None
+    current_session_id: str | None = None
 
     def __post_init__(self) -> None:
         """校验旧版禁伪装红线并规整批次序号元组。"""
@@ -419,6 +457,9 @@ class BridgeContinuationOutcome:
             "offline_recording_allowed": self.offline_recording_allowed,
             "boundary": None if self.boundary is None else self.boundary.to_dict(),
             "reason": self.reason,
+            "earliest_available_cursor": self.earliest_available_cursor,
+            "latest_available_cursor": self.latest_available_cursor,
+            "current_session_id": self.current_session_id,
         }
 
 
@@ -827,6 +868,15 @@ def _parse_classified_error_details(
         if code == "METHOD_NOT_FOUND" and effective_method
         else message
     )
+    earliest_cursor = _optional_str(
+        details, "earliest_available_cursor", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
+    latest_cursor = _optional_str(
+        details, "latest_available_cursor", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
+    current_session = _optional_str(
+        details, "current_session_id", "error.details", code="INVALID_ERROR_ENVELOPE"
+    )
     return BridgeContinuationOutcome(
         ok=False,
         outcome_kind=outcome_kind,
@@ -847,6 +897,9 @@ def _parse_classified_error_details(
         offline_recording_allowed=True,
         boundary=boundary,
         reason=reason,
+        earliest_available_cursor=earliest_cursor,
+        latest_available_cursor=latest_cursor,
+        current_session_id=current_session,
     )
 
 
@@ -1204,6 +1257,100 @@ def parse_bridge_pull_response(
         batches=batches,
         atomic_sync_guaranteed=atomic_sync,
         missing_sample_count=missing_count,
+        interface_status=iface_status,
+    )
+
+
+def parse_bridge_history_query_response(
+    envelope: Mapping[str, object],
+    channels: Mapping[str, Channel],
+) -> BridgeHistoryQueryPage:
+    """解析并严格校验单次 lab.history.query 成功响应。"""
+    if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
+        raise ContractValidationError(
+            "INVALID_HISTORY_RESPONSE", "lab.history.query 成功响应 ok 必须为 true"
+        )
+    result = envelope.get("result")
+    if not isinstance(result, Mapping):
+        raise ContractValidationError(
+            "INVALID_HISTORY_RESPONSE", "lab.history.query 响应缺少 result 对象"
+        )
+
+    iface_status = _validate_interface_status(
+        result.get("interface_status"), "lab.history.query.result"
+    )
+    session_id = _require_str(
+        result, "session_id", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    subscription_id = _require_str(
+        result, "subscription_id", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    history_revision = _require_int(
+        result, "history_revision", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    if history_revision < 0:
+        raise ContractValidationError(
+            "INVALID_HISTORY_RESPONSE", "lab.history.query.result.history_revision 不能为负数"
+        )
+
+    clock_source = _require_str(
+        result, "clock_source", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    time_unit = _require_str(
+        result, "time_unit", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    time_source_role = _validate_clock_contract(
+        clock_source, result.get("time_source_role"), time_unit, "lab.history.query.result"
+    )
+    earliest = _optional_float(
+        result,
+        "earliest_available_time",
+        "lab.history.query.result",
+        code="INVALID_HISTORY_RESPONSE",
+    )
+    latest = _optional_float(
+        result,
+        "latest_available_time",
+        "lab.history.query.result",
+        code="INVALID_HISTORY_RESPONSE",
+    )
+    if earliest is not None and latest is not None and earliest > latest:
+        raise ContractValidationError(
+            "INVALID_HISTORY_RESPONSE",
+            "lab.history.query.result.earliest_available_time 不能晚于 latest_available_time",
+        )
+    truncated = _require_bool(
+        result, "truncated", "lab.history.query.result", code="INVALID_HISTORY_RESPONSE"
+    )
+    raw_batches = result.get("batches")
+    if not isinstance(raw_batches, (list, tuple)):
+        raise ContractValidationError(
+            "INVALID_HISTORY_RESPONSE", "lab.history.query.result 缺少 batches 数组"
+        )
+    batches = tuple(
+        _parse_wire_batch(
+            item,
+            f"lab.history.query.batches[{idx}]",
+            channels,
+            expected_session_id=session_id,
+            expected_subscription_id=subscription_id,
+            expected_clock_source=clock_source,
+            expected_time_source_role=time_source_role,
+            expected_time_unit=time_unit,
+        )
+        for idx, item in enumerate(raw_batches)
+    )
+    return BridgeHistoryQueryPage(
+        session_id=session_id,
+        subscription_id=subscription_id,
+        history_revision=history_revision,
+        clock_source=clock_source,
+        time_source_role=time_source_role,
+        time_unit=time_unit,
+        earliest_available_time=earliest,
+        latest_available_time=latest,
+        truncated=truncated,
+        batches=batches,
         interface_status=iface_status,
     )
 
@@ -2021,6 +2168,153 @@ class BridgeContinuationTracker:
         """消费一次 lab.pull 响应（成功或失败），执行游标链、时钟绑定与幂等去重校验。"""
         outcome, _batches = self.consume_pull_envelope(envelope)
         return outcome
+
+    def _validate_recovery_batch(
+        self,
+        batch: Batch,
+        *,
+        expected_highest: int | None,
+        allow_gap: bool,
+        staged_digests: Mapping[tuple[str, str, int], str],
+        staged_cursors: Mapping[str, int],
+    ) -> tuple[tuple[str, str, int], str, str] | None:
+        """校验单条补读或跳缺口恢复批次的身份、序号连续性与幂等摘要，重传返回 None。"""
+        sub = self._subscription
+        if batch.session_id != sub.session.session_id:
+            raise ValueError("恢复批次会话标识与当前订阅不匹配，禁止跨会话静默拼接")
+        if batch.subscription_id not in (None, sub.subscription_id):
+            raise ValueError("恢复批次订阅标识与当前订阅不匹配")
+        if batch.clock_source not in (None, sub.session.clock_source):
+            raise ValueError("恢复批次时钟来源与当前订阅不一致")
+        if batch.time_unit not in (None, sub.session.time_unit):
+            raise ValueError("恢复批次时间单位与当前订阅不一致")
+
+        batch_cursor = batch.cursor or f"recovered:{sub.subscription_id}:seq{batch.batch_seq}"
+        key = (batch.session_id, sub.subscription_id, batch.batch_seq)
+        digest = batch_payload_signature(batch, sub.channels)
+        existing = self._lookup_digest(key, staged_digests)
+        if existing is not None:
+            if existing != digest:
+                raise ValueError(f"恢复批次 batch_seq={batch.batch_seq} 与既有批次载荷冲突")
+            return None
+
+        if (
+            self._evicted_seq_watermark is not None
+            and batch.batch_seq <= self._evicted_seq_watermark
+        ):
+            raise ValueError(
+                f"恢复批次 batch_seq={batch.batch_seq} 低于已淘汰水位线 "
+                f"{self._evicted_seq_watermark}"
+            )
+        if expected_highest is not None and batch.batch_seq <= expected_highest:
+            raise ValueError(
+                f"恢复批次序号 {batch.batch_seq} 倒退于已接收最大序号 {expected_highest}"
+            )
+        is_seq_gap = (
+            not allow_gap
+            and expected_highest is not None
+            and batch.batch_seq != expected_highest + 1
+        )
+        if is_seq_gap:
+            raise ValueError(
+                f"补读批次序号 {batch.batch_seq} 未连续衔接预期序号 {expected_highest + 1}"
+            )
+        if self._lookup_rank(batch_cursor, staged_cursors) is not None:
+            raise ValueError(f"恢复批次 batch_seq={batch.batch_seq} 复用了历史游标 {batch_cursor}")
+        return (key, digest, batch_cursor)
+
+    def _mark_gap_head_batch(
+        self, batch: Batch, batch_cursor: str, gap_boundary: SessionBoundary | None
+    ) -> tuple[Batch, str]:
+        """为同会话显式跳缺口后的首条批次补齐 discontinuous 标记与摘要。"""
+        if batch.discontinuous:
+            return (batch, batch_payload_signature(batch, self._subscription.channels))
+        reason = gap_boundary.reason if gap_boundary is not None else "latest_gap_skipped"
+        marked = Batch(
+            batch_seq=batch.batch_seq,
+            session_id=batch.session_id,
+            samples=batch.samples,
+            received_at=batch.received_at,
+            discontinuous=True,
+            boundary_reason=batch.boundary_reason or reason,
+            subscription_id=batch.subscription_id or self._subscription.subscription_id,
+            cursor=batch_cursor,
+            clock_source=batch.clock_source or self._subscription.session.clock_source,
+            time_unit=batch.time_unit or self._subscription.session.time_unit,
+        )
+        return (marked, batch_payload_signature(marked, self._subscription.channels))
+
+    def commit_recovered_batches(
+        self,
+        batches: Sequence[Batch],
+        *,
+        allow_gap: bool = False,
+        gap_boundary: SessionBoundary | None = None,
+        pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
+    ) -> tuple[Batch, ...]:
+        """在显式策略（Complete 补读或同会话 Latest 跳缺口）下原子提交恢复批次并推进游标链。"""
+        if self._state not in ("active", "resubscribe_required"):
+            raise ValueError(
+                f"当前续读状态为 {self._state}，会话或历史已失效，必须经人工确认后开启新分段"
+            )
+        if allow_gap and gap_boundary is None:
+            raise ValueError("显式跳缺口提交必须附带 gap_boundary 断点记录")
+        if not batches:
+            return ()
+
+        staged_items: list[tuple[tuple[str, str, int], str, Batch, str]] = []
+        staged_digests: dict[tuple[str, str, int], str] = {}
+        staged_ranks: dict[str, int] = {}
+        highest = self._highest_accepted_seq
+        next_rank = self._next_rank
+
+        for idx, batch in enumerate(batches):
+            is_gap_head = allow_gap and idx == 0
+            checked = self._validate_recovery_batch(
+                batch,
+                expected_highest=highest,
+                allow_gap=is_gap_head,
+                staged_digests=staged_digests,
+                staged_cursors=staged_ranks,
+            )
+            if checked is None:
+                continue
+            key, digest, batch_cursor = checked
+            effective = batch
+            if is_gap_head:
+                effective, digest = self._mark_gap_head_batch(batch, batch_cursor, gap_boundary)
+            staged_digests[key] = digest
+            staged_ranks[batch_cursor] = next_rank
+            next_rank += 1
+            highest = effective.batch_seq
+            staged_items.append((key, digest, effective, batch_cursor))
+
+        candidate_batches = tuple(item[2] for item in staged_items)
+        if pre_commit_check is not None and candidate_batches:
+            pre_commit_check(candidate_batches)
+
+        if gap_boundary is not None:
+            self._record_boundary(gap_boundary)
+        for key, digest, effective, batch_cursor in staged_items:
+            self._seen_digests[key] = digest
+            self._history_key_order.append(key)
+            self._history_key_str_bytes += _utf8_len(key[0]) + _utf8_len(key[1])
+            if self._max_retained_batches > 0:
+                self._accepted_batches.append(effective)
+            self._accepted_batch_seqs.append(effective.batch_seq)
+            self._total_accepted_batches += 1
+            self._cursor_ranks[batch_cursor] = staged_ranks[batch_cursor]
+            self._cursor_order.append(batch_cursor)
+            self._cursor_str_bytes += _utf8_len(batch_cursor)
+            self._batch_cursors[key] = batch_cursor
+
+        if staged_items:
+            self._highest_accepted_seq = highest
+            self._next_rank = next_rank
+            self._current_cursor = staged_items[-1][3]
+            self._state = "active"
+            self._trim_history_metadata()
+        return candidate_batches
 
     def to_data_stream(self) -> DataStream:
         """将当前已接受批次与边界导出为标准 DataStream，便于窗口冻结核对。"""
