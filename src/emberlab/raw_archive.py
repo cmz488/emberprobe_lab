@@ -42,6 +42,12 @@ ArchiveIndependence = Literal[
     "self_comparison_rejected",
 ]
 
+_ALLOWED_SOURCE_KINDS = frozenset(
+    {"upstream_export_csv", "upstream_lab_history_query", "recorded_json"}
+)
+_ALLOWED_INDEPENDENCE_KINDS = frozenset(
+    {"independent_upstream_export", "same_source_auxiliary", "self_comparison_rejected"}
+)
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _HEADER_TYPED_RE = re.compile(r"^(?P<var>.+?)\s+\[(?P<vtype>[A-Za-z0-9_]+)\]$")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
@@ -210,6 +216,10 @@ class UpstreamRawArchive:
         object.__setattr__(self, "clock_source", cs)
         object.__setattr__(self, "time_source_role", role)
         object.__setattr__(self, "time_unit", unit)
+        if self.source_kind not in _ALLOWED_SOURCE_KINDS:
+            raise ValueError(f"不支持的归档来源类型：{self.source_kind!r}")
+        if self.independence_kind not in _ALLOWED_INDEPENDENCE_KINDS:
+            raise ValueError(f"不支持的归档独立性标记：{self.independence_kind!r}")
         if not isinstance(self.history_truncated, bool):
             raise ValueError("history_truncated 必须为布尔值")
         if not isinstance(self.supports_boundaries, bool):

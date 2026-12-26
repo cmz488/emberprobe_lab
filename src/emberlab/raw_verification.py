@@ -2156,6 +2156,25 @@ def _evaluate_archive_independence(
             "检测到归档与 Lab 记录同路径或同内容自比，已拒收为非独立归档。",
         )
 
+    if archive.independence_kind == "self_comparison_rejected":
+        return (
+            "self_comparison_rejected",
+            False,
+            "归档已显式标记为 self_comparison_rejected，拒绝作为独立原始归档通过 A2。",
+        )
+    if archive.independence_kind == "same_source_auxiliary":
+        return (
+            "same_source_auxiliary",
+            False,
+            "归档已显式标记为 same_source_auxiliary，仅作辅助对照，不得作为独立原始归档通过 A2。",
+        )
+    if archive.independence_kind != "independent_upstream_export":
+        return (
+            "same_source_auxiliary",
+            False,
+            f"非独立归档标记 {archive.independence_kind!r}，拒绝作为独立原始归档通过 A2。",
+        )
+
     if archive.source_kind == "upstream_lab_history_query":
         return (
             "same_source_auxiliary",
@@ -2165,7 +2184,7 @@ def _evaluate_archive_independence(
         )
     if archive.source_kind == "recorded_json":
         proof_ok = not _is_placeholder_text(archive.independent_source_proof)
-        if archive.independence_kind != "independent_upstream_export" or not proof_ok:
+        if not proof_ok:
             return (
                 "same_source_auxiliary",
                 False,
@@ -2803,7 +2822,10 @@ def load_verification_bundle(path: Path | str) -> RawVerificationBundle:
         lab_raw.get("recording_path"),
         "lab_source.recording_path",
     )
-    lab_sha = hashlib.sha256(rec_path.read_bytes()).hexdigest()
+    try:
+        lab_sha = hashlib.sha256(rec_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"无法读取 Lab 录制文件（{rec_path}）：{exc}") from exc
     dataset = load_recording(rec_path)
     stream = DataStream(RecordingSource(dataset))
 
