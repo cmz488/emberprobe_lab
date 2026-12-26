@@ -62,6 +62,7 @@ def install_windows_interrupt_bridge() -> threading.Event:
     _WAKE_EVENT.clear()
     _ORIG_INTERRUPT_MAIN = parentpoller.interrupt_main
     _ORIG_SLEEP = time.sleep
+    _interruptible_sleep.__module__ = "emberlab._kernel_launcher"
     parentpoller.interrupt_main = _trigger_main_interrupt  # type: ignore[assignment]
     time.sleep = _interruptible_sleep  # type: ignore[assignment]
     return _WAKE_EVENT
