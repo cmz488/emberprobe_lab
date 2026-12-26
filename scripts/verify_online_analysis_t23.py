@@ -21,6 +21,7 @@ import os
 import platform
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,7 @@ def _run_cli(
         env=env,
         text=True,
         encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -337,13 +339,18 @@ class _DevCopyNodeHarness:
             str(_emberlab_exe()),
             json.dumps(["mcp-dispatch"]),
         ]
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         self._proc = subprocess.Popen(
             cmd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
         )
         assert self._proc.stdout is not None
         line = self._proc.stdout.readline()
@@ -458,7 +465,9 @@ class _PurePythonLoopbackHarness:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        server.daemon_threads = True
+        return server
 
     def _write_pointer(self, instance_id: str, ws: Path) -> None:
         """在临时注册表与测试工程写入回环 Bridge 描述文件。"""
@@ -497,16 +506,31 @@ class _PurePythonLoopbackHarness:
             encoding="utf-8",
         )
 
+    def _probe_port_closed(self, port: int) -> bool:
+        """探测本地端口是否已停止接受连接（拒绝或建连超时均视为已不可达）。"""
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+        except OSError:
+            return True
+        sock.close()
+        return False
+
     def _stop_http_listener(self) -> None:
-        """停止本地回环 HTTP 监听，用于模拟真实传输断开（BRIDGE_UNAVAILABLE）。"""
+        """停止本地回环 HTTP 监听并确认端口已关闭，用于模拟真实传输断开（BRIDGE_UNAVAILABLE）。"""
         srv = self._server
+        stopped_port = self.port
         self._server = None
         if srv is not None:
             srv.shutdown()
             srv.server_close()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=5.0)
         self._thread = None
+        deadline = time.monotonic() + 3.0
+        while not self._probe_port_closed(stopped_port):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"回环端口 127.0.0.1:{stopped_port} 在停止监听后仍可连接。")
+            time.sleep(0.05)
 
     def _restart_http_listener(self) -> None:
         """重新启动本地回环 HTTP 监听并刷新注册表与工作区指针。"""
@@ -838,6 +862,7 @@ class _PurePythonLoopbackHarness:
             input=json.dumps(dict(params), ensure_ascii=False),
             text=True,
             encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=90.0,
             check=False,
@@ -1286,6 +1311,7 @@ def _run_independent_mcp_client_observe(
         env=env,
         text=True,
         encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=60.0,
         check=False,
@@ -1455,12 +1481,18 @@ def _run_a3_online_timeline(
     )
     fg_started_at = _utc_now()
     fg_started_mono = time.monotonic()
+    fg_env = os.environ.copy()
+    fg_env["PYTHONUTF8"] = "1"
+    fg_env["PYTHONIOENCODING"] = "utf-8"
     fg_proc = subprocess.Popen(
         [str(_emberlab_exe()), "connect", str(ws_a), "-c", busy_code, "--timeout", "20", "--json"],
         cwd=ws_a,
+        env=fg_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     try:
         _wait_until(busy_flag.is_file, timeout_s=10.0, desc="前台长计算开始持有 Kernel")

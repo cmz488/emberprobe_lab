@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from emberlab._cli_online import register_online_subcommands, run_verify_online
+from emberlab._cli_release import register_release_subcommands, run_verify_release
 from emberlab._cli_takeover import (
     register_takeover_subcommands,
     run_export,
@@ -558,6 +559,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_report_subparser(subparsers)
     register_takeover_subcommands(subparsers)
     register_online_subcommands(subparsers)
+    register_release_subcommands(subparsers)
     return parser
 
 
@@ -1794,6 +1796,7 @@ COMMAND_DISPATCH = {
     "export": run_export,
     "verify-raw": _run_verify_raw,
     "verify-online": run_verify_online,
+    "verify-release": run_verify_release,
     "mcp-dispatch": _run_mcp_dispatch,
 }
 
