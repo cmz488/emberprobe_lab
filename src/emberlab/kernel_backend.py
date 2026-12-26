@@ -602,13 +602,20 @@ def _is_lock_stale(lock_path: Path) -> bool:
     """判断启动锁文件对应的持有者进程是否已退出或超时失效。"""
     try:
         stat = lock_path.stat()
+    except OSError:
+        return False
+    age = time.time() - stat.st_mtime
+    if age > LOCK_STALE_SECONDS:
+        return True
+    try:
         raw = json.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return True
+        # 刚创建的锁文件可能尚未刷完 JSON，仅在超过宽限期后视作损坏死锁。
+        return age > 2.0
     pid = raw.get("pid") if isinstance(raw, dict) else None
-    if _is_strict_int(pid) and int(pid) > 0 and not _is_pid_alive(int(pid)):
-        return True
-    return (time.time() - stat.st_mtime) > LOCK_STALE_SECONDS
+    if _is_strict_int(pid) and int(pid) > 0:
+        return not _is_pid_alive(int(pid))
+    return age > 2.0
 
 
 def _unlink_if_stale_lock(lock_path: Path) -> None:
@@ -1456,6 +1463,70 @@ class PersistentKernelClient:
         return tuple(
             _audit_event_from_payload(item) for item in raw_events if isinstance(item, dict)
         )
+
+    def submit_snippet(
+        self,
+        code: str,
+        *,
+        experiment_name: str | None = None,
+        input_path: Path | str | None = None,
+        config: Mapping[str, object] | None = None,
+        selection: Mapping[str, object] | None = None,
+        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    ) -> Any:
+        """通过当前连接在持久化 Kernel 中执行临时代码片段并固化运行记录。"""
+        self._ensure_open()
+        from emberlab.run_store import submit_snippet
+
+        return submit_snippet(
+            self._workspace,
+            code,
+            experiment_name=experiment_name,
+            input_path=input_path,
+            config=config,
+            selection=selection,
+            auto_start=False,
+            timeout_s=timeout_s,
+        )
+
+    def submit_script(
+        self,
+        script_path: Path | str,
+        *,
+        experiment_name: str | None = None,
+        input_path: Path | str | None = None,
+        config: Mapping[str, object] | None = None,
+        selection: Mapping[str, object] | None = None,
+        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    ) -> Any:
+        """通过当前连接在持久化 Kernel 中执行正式脚本并固化独立快照与运行记录。"""
+        self._ensure_open()
+        from emberlab.run_store import submit_script
+
+        return submit_script(
+            self._workspace,
+            script_path,
+            experiment_name=experiment_name,
+            input_path=input_path,
+            config=config,
+            selection=selection,
+            auto_start=False,
+            timeout_s=timeout_s,
+        )
+
+    def list_runs(self) -> tuple[Any, ...]:
+        """只读列出当前工程全部固化运行摘要。"""
+        self._ensure_open()
+        from emberlab.run_store import list_runs
+
+        return list_runs(self._workspace)
+
+    def get_run(self, run_id: str) -> Any:
+        """只读读取当前工程指定 run_id 的完整固化记录。"""
+        self._ensure_open()
+        from emberlab.run_store import get_run_record
+
+        return get_run_record(self._workspace, run_id)
 
     def interrupt(self, *, timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> KernelInterruptResult:
         """中断当前持久化 Kernel 正在运行的前台计算。"""

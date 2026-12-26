@@ -6,7 +6,7 @@
 
 ## 1. 本地验证环境与基线
 
-- 合并基线：`origin/main`（`8553bbc`，含 T13 / T14 / T17）
+- 合并基线：`origin/main`（`082776c`，含 T13 / T14 / T15 / T17）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
 - 自动化测试入口：[tests/test_execution_isolation.py](../../tests/test_execution_isolation.py)（6 项单元与真实跨进程集成测试）与全量回归测试（含 `test_persistent_kernel_cli.py`、`test_stream_resilience.py` 等）
 - 独立验证脚本：[scripts/verify_isolation_t18.py](../../scripts/verify_isolation_t18.py)（对全部关键隔离/拒绝/故障项逐项断言，任意退化均返回非零退出码）
