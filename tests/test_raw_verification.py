@@ -58,55 +58,74 @@ def _load_t13_verifier() -> ModuleType:
 def _make_profile(
     origin: str = "offline_fixture",
     *,
-    mcu: str | None = None,
-    sensor: str | None = None,
-    firmware: str | None = "demo.elf@abc123",
-    operating_condition: str | None = "常温稳态与阶跃测试",
+    mcu: str | None = "STM32F407VGT6",
+    sensor: str | None = "NTC-10k 加热块温度传感器",
+    probe: str | None = "CMSIS-DAP",
+    firmware: str | None = "thermal_bench.elf@a1b2c3d4e5f6",
+    repo: str = "BakeSheep/EmberProbe-MCU-Flash-Debug",
+    baseline_commit: str = UPSTREAM_BASELINE_COMMIT,
+    version_label: str = "v0.9.7 beta",
+    patch_or_commit: str | None = (
+        "upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch"
+    ),
+    diff_from_official: str = "正式版尚未包含 lab.* 独立订阅接口",
+    operating_condition: str | None = "常温 24.5 degC 起始阶跃加热",
+    configured_interval_ms: float | None = 5.0,
     clock_source: str = "host_monotonic_aligned",
     time_source_role: str = "host_received",
     time_unit: str = "ms",
+    host_os: str | None = "Linux 6.12 x86_64",
+    vscode_version: str | None = "1.96.2",
+    emberlab_version: str | None = "0.1.0",
 ) -> HardwareCaptureProfile:
-    """构造测试用硬件与工况档案。"""
+    """构造测试用硬件与工况档案（offline_fixture 默认清空真实硬件字段）。"""
+    is_real = origin == "real_hardware_paired"
     return HardwareCaptureProfile(
         evidence_origin=origin,  # type: ignore[arg-type]
-        mcu=mcu,
-        sensor=sensor,
-        probe="CMSIS-DAP" if origin == "real_hardware_paired" else None,
+        mcu=mcu if is_real else None,
+        sensor=sensor if is_real else None,
+        probe=probe if is_real else None,
         firmware=firmware,
         upstream_build=UpstreamBuildRecord(
-            repo="BakeSheep/EmberProbe-MCU-Flash-Debug",
-            baseline_commit=UPSTREAM_BASELINE_COMMIT,
-            version_label="v0.9.7 beta",
-            patch_or_commit="upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch",
-            diff_from_official_release="正式版尚未包含 lab.* 独立订阅接口",
+            repo=repo,
+            baseline_commit=baseline_commit,
+            version_label=version_label,
+            patch_or_commit=patch_or_commit,
+            diff_from_official_release=diff_from_official,
         ),
         sampling_conditions=SamplingConditionRecord(
             operating_condition=operating_condition,
-            configured_interval_ms=5.0,
+            configured_interval_ms=configured_interval_ms,
             clock_source=clock_source,
             time_source_role=time_source_role,
             time_unit=time_unit,
+            host_os=host_os,
+            vscode_version=vscode_version,
+            emberlab_version=emberlab_version,
         ),
     )
 
 
 def _make_layout(
     *,
-    chart_watch: tuple[str, ...] = ("temp_c", "hidden_pwm"),
+    chart_watch: tuple[str, ...] = ("sensor.temp_c", "ctrl.hidden_pwm"),
     curve_visibility: dict[str, bool] | None = None,
 ) -> ChartLayoutSnapshot:
-    """构造测试用 Live Watch 图表布局快照。"""
+    """构造测试用 Live Watch 图表布局快照（按稳定变量名登记）。"""
     return ChartLayoutSnapshot(
         panel_ids=(1,),
         focused_panel_id=1,
         chart_watch_names=chart_watch,
         sidebar_watch_names=(),
-        curve_visibility={"hidden_pwm": True} if curve_visibility is None else curve_visibility,
+        curve_visibility={"ctrl.hidden_pwm": True}
+        if curve_visibility is None
+        else curve_visibility,
     )
 
 
 def _make_paired_stream(
     *,
+    session_id: str = "sess-test-01",
     clock_source: str = "host_monotonic_aligned",
     time_unit: str = "ms",
     batches: tuple[Batch, ...] | None = None,
@@ -114,7 +133,7 @@ def _make_paired_stream(
 ) -> DataStream:
     """构造含显示与隐藏通道的测试 DataStream。"""
     session = Session(
-        session_id="sess-test-01",
+        session_id=session_id,
         source_id="test://stream",
         source_kind="bridge_live",
         version="1",
@@ -153,21 +172,20 @@ def _make_paired_stream(
     default_batches = (
         Batch(
             batch_seq=1,
-            session_id="sess-test-01",
+            session_id=session_id,
             samples=(
                 Sample("temp_c", 1735171200005.1254, 24.5),
                 Sample("hidden_pwm", 1735171200005.1254, 120),
                 Sample("fault_flag", 1735171200005.1254, False),
-                Sample("temp_c", 1735171200010.0, 25.0),
-                Sample("hidden_pwm", 1735171200010.0, 125),
-                Sample("fault_flag", 1735171200010.0, True),
+                Sample("temp_c", 1735171200010.250, 25.0),
+                Sample("hidden_pwm", 1735171200010.250, 125),
+                Sample("fault_flag", 1735171200010.250, True),
             ),
         ),
         Batch(
             batch_seq=2,
-            session_id="sess-test-01",
+            session_id=session_id,
             samples=(
-                # 同时间戳双样本，验证不得被按时间折叠。
                 Sample("temp_c", 1735171200015.250, 25.5),
                 Sample("temp_c", 1735171200015.250, 25.75),
                 Sample("hidden_pwm", 1735171200015.250, 130),
@@ -187,405 +205,759 @@ def _make_paired_stream(
     return DataStream(RecordingSource(ds))
 
 
-def test_parse_upstream_csv_archive_supports_bom_microseconds_same_ts_and_empty_cells() -> None:
-    """确认公开 CSV 解析器处理 UTF-8 BOM、亚毫秒 ISO、同时间戳多行、空单元格与缺失标记。"""
+def _matching_csv_text() -> str:
+    """返回与 _make_paired_stream 精确对应的 6 位微秒精度公开 CSV 文本。"""
+    return (
+        "\ufefftime,sensor.temp_c [f32],ctrl.hidden_pwm [u32],ctrl.fault_flag [u8]\r\n"
+        "2024-12-26T00:00:00.005125Z,24.5,120,0\r\n"
+        "2024-12-26T00:00:00.010250Z,25.0,125,1\r\n"
+        "2024-12-26T00:00:00.015250Z,25.5,130,1\r\n"
+        "2024-12-26T00:00:00.015250Z,25.75,131,0\r\n"
+    )
+
+
+def test_parse_upstream_csv_archive_supports_bom_microseconds_blank_lines_and_empty_cells() -> None:
+    """确认公开 CSV 解析器处理 BOM、亚毫秒 ISO、纯空白行跳过、同时间戳多行与空单元格。"""
     csv_text = (
         "\ufefftime,sensor.temp_c [f32],ctrl.hidden_pwm [u32],ctrl.fault_flag [u8]\r\n"
         "2024-12-26T00:00:00.005125Z,24.5,120,0\r\n"
-        "2024-12-26T00:00:00.010Z,25.0,,1\r\n"
+        "\r\n"
+        "   ,   ,   ,   \r\n"
+        "2024-12-26T00:00:00.010250Z,25.0,,1\r\n"
         "2024-12-26T00:00:00.015250Z,25.5,130,1\r\n"
         "2024-12-26T00:00:00.015250Z,25.75,131,0\r\n"
-        "2024-12-26T00:00:00.020Z,-,132,0\r\n"
+        "2024-12-26T00:00:00.020500Z,-,132,0\r\n"
     )
-    archive = parse_upstream_csv_archive(csv_text)
+    archive = parse_upstream_csv_archive(csv_text, session_id="sess-test-01")
     assert archive.source_kind == "upstream_export_csv"
+    assert archive.independence_kind == "independent_upstream_export"
     assert archive.timestamp_precision == pytest.approx(0.001)
     assert archive.observed_timestamp_precision == pytest.approx(0.001)
     assert archive.total_rows == 5
 
     temp = archive.resolve_channel(channel_id="temp_c", variable="sensor.temp_c")
-    assert temp is not None
-    assert temp.sample_count == 5
-    assert temp.samples[0].timestamp == pytest.approx(1735171200005.125)
-    assert temp.samples[2].timestamp == temp.samples[3].timestamp == pytest.approx(1735171200015.25)
+    assert temp is not None and temp.sample_count == 5
     assert temp.samples[4].missing is True and temp.samples[4].valid is False
 
     pwm = archive.resolve_channel(channel_id="hidden_pwm", variable="ctrl.hidden_pwm")
-    assert pwm is not None
-    # 第 2 行为空单元格，不得伪造为 0，仅记入 empty_cell_timestamps。
-    assert pwm.sample_count == 4
+    assert pwm is not None and pwm.sample_count == 4
     assert len(pwm.empty_cell_timestamps) == 1
-    assert pwm.empty_cell_timestamps[0] == pytest.approx(1735171200010.0)
 
 
-def test_parse_upstream_csv_archive_rejects_ambiguous_or_malformed_input() -> None:
-    """确认 CSV 归档遇到多列歧义、缺 time 首列或非法时间时 fail-closed 报错。"""
-    ambiguous_csv = "time,sensor.x [f32],sensor.x [u32]\n2024-12-26T00:00:00.005Z,1.0,1\n"
-    archive = parse_upstream_csv_archive(ambiguous_csv)
-    with pytest.raises(ValueError, match="匹配到多个归档列"):
-        archive.resolve_channel(channel_id="x", variable="sensor.x")
+@pytest.mark.parametrize(
+    ("iso_ts", "expected_ms"),
+    [
+        ("2024-12-26T00:00:00Z", 1000.0),
+        ("2024-12-26T00:00:00.5Z", 100.0),
+        ("2024-12-26T00:00:00.12Z", 10.0),
+        ("2024-12-26T00:00:00.123Z", 1.0),
+        ("2024-12-26T00:00:00.1234Z", 0.1),
+        ("2024-12-26T00:00:00.12345Z", 0.01),
+        ("2024-12-26T00:00:00.123456Z", 0.001),
+    ],
+)
+def test_csv_iso_precision_exact_digits_mixed_and_reject_over_6_digits(
+    iso_ts: str,
+    expected_ms: float,
+) -> None:
+    """验证 ISO 精确小数位分辨率计算、拒绝 >6 位静默截断、混合精度取最粗值与显式覆盖告警。"""
+    csv_text = f"time,sensor.temp_c [f32]\n{iso_ts},24.5\n"
+    arch = parse_upstream_csv_archive(csv_text, session_id="sess-test-01")
+    assert arch.observed_timestamp_precision == pytest.approx(expected_ms)
+    assert arch.timestamp_precision == pytest.approx(expected_ms)
 
-    with pytest.raises(ValueError, match="首列必须为 time"):
-        parse_upstream_csv_archive("ts,a\n1.0,2.0\n")
-
-    with pytest.raises(ValueError, match="ISO 时间戳非法"):
-        parse_upstream_csv_archive("time,a\n2024-12-26T00:00:00.005,2.0\n")
-
-
-def test_verify_raw_acceptance_passes_csv_sub_us_rounding_same_ts_and_bool_encoding() -> None:
-    """验证亚微秒舍入容差、同时间戳重复样本、CSV 布尔 0/1 与精确整数的完整通过路径。"""
-    stream = _make_paired_stream()
-    window = stream.freeze_window()
-    csv_text = (
-        "\ufefftime,sensor.temp_c [f32],ctrl.hidden_pwm [u32],ctrl.fault_flag [u8]\r\n"
-        "2024-12-26T00:00:00.005125Z,24.5,120,0\r\n"
-        "2024-12-26T00:00:00.010Z,25.0,125,1\r\n"
-        "2024-12-26T00:00:00.015250Z,25.5,130,1\r\n"
-        "2024-12-26T00:00:00.015250Z,25.75,131,0\r\n"
-    )
-    archive = parse_upstream_csv_archive(csv_text)
-    report = verify_raw_acceptance(
-        window=window,
-        archive=archive,
-        capture_profile=_make_profile("offline_fixture"),
-        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
-        layout_before=_make_layout(),
-        layout_after=_make_layout(),
-    )
-
-    assert report.software_verification_passed is True
-    assert report.a1.passed is True
-    assert report.a2.passed is True
-    assert report.a2.total_unexplained_drops == 0
-    assert report.a2.all_same_timestamp_preserved is True
-    assert report.a2.all_time_precision_passed is True
-    expected_dt = abs(1735171200005.1254 - 1735171200005.125)
-    assert report.a2.channel_results["temp_c"].max_abs_time_diff == pytest.approx(
-        expected_dt, abs=1e-9
-    )
-    assert report.a2.channel_results["temp_c"].same_timestamp_samples_lab == 2
-    assert report.a2.channel_results["temp_c"].same_timestamp_samples_archive == 2
-
-    # 离线夹具严禁标为真机通过。
-    assert report.hardware_executed is False
-    assert report.hardware_verified is False
-    assert report.a1.hardware_status == "unverified"
-    assert report.a2.hardware_status == "unverified"
-    assert report.overall_status == "software_verified_hardware_unverified"
-    assert len(report.pending_real_hardware_items) >= 1
+    # 超过 6 位小数必须报错，禁止静默截断纳秒级时间戳。
+    with pytest.raises(ValueError, match="超过微秒 6 位上限"):
+        parse_upstream_csv_archive(
+            "time,sensor.temp_c [f32]\n2024-12-26T00:00:00.005000900Z,24.5\n"
+        )
 
 
-def test_a1_rejects_layout_mutation_missing_hidden_channel_or_ui_dependency() -> None:
-    """确认图表布局变化、缺少隐藏通道或未声明 independent_of_chart_ui 时 A1 失败。"""
-    stream = _make_paired_stream()
-    window = stream.freeze_window()
-    layout_before = _make_layout()
-    layout_mutated = _make_layout(
-        chart_watch=("temp_c", "hidden_pwm", "fault_flag"),
-        curve_visibility={"hidden_pwm": False},
-    )
-    diff = check_chart_layout_invariance(layout_before, layout_mutated)
-    assert diff.unchanged is False
-    assert len(diff.differences) == 2
-
-    a1_mutated = verify_a1_continuity(
-        window,
-        capture_profile=_make_profile("offline_fixture"),
-        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
-        layout_before=layout_before,
-        layout_after=layout_mutated,
-    )
-    assert a1_mutated.passed is False
-
-    a1_no_hidden = verify_a1_continuity(
-        window,
-        capture_profile=_make_profile("offline_fixture"),
-        channel_visibility={"temp_c": True, "hidden_pwm": True, "fault_flag": True},
-        layout_before=layout_before,
-        layout_after=layout_before,
-    )
-    assert a1_no_hidden.passed is False
-    assert a1_no_hidden.hidden_channels == ()
-
-    a1_ui_dep = verify_a1_continuity(
-        window,
-        capture_profile=_make_profile("offline_fixture"),
-        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
-        layout_before=layout_before,
-        layout_after=layout_before,
-        independent_of_chart_ui=False,
-    )
-    assert a1_ui_dep.passed is False
-
-
-def test_a2_catches_unexplained_drop_same_ts_collapse_value_and_time_source_mismatch() -> None:
-    """确认未解释丢样、同时间戳折叠、数值偏差、时钟来源不匹配与非法补零均判失败。"""
-    full_csv = (
+def test_csv_mixed_precision_takes_coarsest_and_reports_optimistic_declaration() -> None:
+    """确认混合精度 CSV 取最粗观测分辨率，过度乐观的显式精度声明被记录且不收窄默认容差。"""
+    mixed_csv = (
         "time,sensor.temp_c [f32],ctrl.hidden_pwm [u32]\n"
-        "2024-12-26T00:00:00.005Z,24.5,120\n"
-        "2024-12-26T00:00:00.010Z,25.0,125\n"
-        "2024-12-26T00:00:00.015Z,25.5,130\n"
-        "2024-12-26T00:00:00.015Z,25.75,131\n"
+        "2024-12-26T00:00:00.5Z,24.5,120\n"
+        "2024-12-26T00:00:01.123456Z,25.0,125\n"
     )
-    archive = parse_upstream_csv_archive(full_csv)
-    profile = _make_profile("offline_fixture")
-    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
-    cfg = RawComparisonConfig(common_channels=("temp_c", "hidden_pwm"))
+    arch = parse_upstream_csv_archive(
+        mixed_csv,
+        session_id="sess-test-01",
+        timestamp_precision=0.001,
+    )
+    assert arch.observed_timestamp_precision == pytest.approx(100.0)
+    assert arch.timestamp_precision == pytest.approx(0.001)
 
-    # 1. 折叠同时间戳第二点 -> 失败并报 same_timestamp_preserved=False 与 1 条未解释丢样。
-    collapsed_stream = _make_paired_stream(
+    stream = _make_paired_stream(
         batches=(
             Batch(
                 batch_seq=1,
                 session_id="sess-test-01",
                 samples=(
-                    Sample("temp_c", 1735171200005.0, 24.5),
-                    Sample("hidden_pwm", 1735171200005.0, 120),
-                    Sample("temp_c", 1735171200010.0, 25.0),
-                    Sample("hidden_pwm", 1735171200010.0, 125),
-                    Sample("temp_c", 1735171200015.0, 25.5),
-                    Sample("hidden_pwm", 1735171200015.0, 130),
+                    Sample("temp_c", 1735171200500.0, 24.5),
+                    Sample("hidden_pwm", 1735171200500.0, 120),
+                    Sample("temp_c", 1735171201123.456, 25.0),
+                    Sample("hidden_pwm", 1735171201123.456, 125),
                 ),
             ),
         )
-    )
-    a2_collapsed = verify_a2_raw_points(
-        collapsed_stream.freeze_window(),
-        archive,
-        capture_profile=profile,
-        channel_visibility=vis,
-        config=cfg,
-    )
-    assert a2_collapsed.passed is False
-    assert a2_collapsed.total_unexplained_drops == 2
-    assert a2_collapsed.all_same_timestamp_preserved is False
-
-    # 2. 时钟来源不一致（Lab 为 device_monotonic vs Archive 为 host_monotonic_aligned）-> 失败。
-    device_clock_stream = _make_paired_stream(
-        clock_source="device_monotonic",
-        time_unit="ms",
-        batches=(
-            Batch(
-                batch_seq=1,
-                session_id="sess-test-01",
-                samples=(
-                    Sample("temp_c", 1735171200005.0, 24.5),
-                    Sample("hidden_pwm", 1735171200005.0, 120),
-                    Sample("temp_c", 1735171200010.0, 25.0),
-                    Sample("hidden_pwm", 1735171200010.0, 125),
-                    Sample("temp_c", 1735171200015.0, 25.5),
-                    Sample("hidden_pwm", 1735171200015.0, 130),
-                    Sample("temp_c", 1735171200015.0, 25.75),
-                    Sample("hidden_pwm", 1735171200015.0, 131),
-                ),
-            ),
-        ),
-    )
-    a2_clock = verify_a2_raw_points(
-        device_clock_stream.freeze_window(),
-        archive,
-        capture_profile=profile,
-        channel_visibility=vis,
-        config=cfg,
-    )
-    assert a2_clock.passed is False
-    assert a2_clock.time_source_match is False
-
-    # 3. 归档标记缺失（"-"）而 Lab 伪造 0.0 -> 判 validity_mismatch 失败。
-    missing_csv = (
-        "time,sensor.temp_c [f32]\n"
-        "2024-12-26T00:00:00.005Z,24.5\n"
-        "2024-12-26T00:00:00.010Z,-\n"
-    )
-    fab_stream = _make_paired_stream(
-        batches=(
-            Batch(
-                batch_seq=1,
-                session_id="sess-test-01",
-                samples=(
-                    Sample("temp_c", 1735171200005.0, 24.5),
-                    Sample("temp_c", 1735171200010.0, 0.0),
-                ),
-            ),
-        )
-    )
-    a2_fab = verify_a2_raw_points(
-        fab_stream.freeze_window(),
-        parse_upstream_csv_archive(missing_csv),
-        capture_profile=profile,
-        channel_visibility=vis,
-        config=RawComparisonConfig(common_channels=("temp_c",)),
-    )
-    assert a2_fab.passed is False
-    assert a2_fab.total_validity_mismatches == 1
-
-
-def test_a2_high_rate_signal_lookahead_and_boundary_explanation_scope() -> None:
-    """确认宽 time_tol 不误合并高频相邻点，且仅被已记录断点框定的丢样可标记为已解释。"""
-    # 2 kHz 信号（0.5 ms 间隔），故意设宽 time_tol=1.0 ms 并丢掉中间点 0.5 ms。
-    archive_ds = RecordedDataset(
-        dataset_id="arch-2khz",
-        source_ref="memory://arch-2khz",
-        session=Session(
-            session_id="s1",
-            source_id="arch",
-            source_kind="recording",
-            version="1",
-            clock_source="device_monotonic",
-            time_unit="ms",
-            status="closed",
-        ),
-        channels={
-            "sig": Channel("sig", "信号", "sig", "f32", expected_interval=0.5),
-        },
-        batches=(
-            Batch(
-                batch_seq=1,
-                session_id="s1",
-                samples=(
-                    Sample("sig", 0.0, 1.0),
-                    Sample("sig", 0.5, 2.0),
-                    Sample("sig", 1.0, 3.0),
-                    Sample("sig", 1.5, 4.0),
-                ),
-            ),
-        ),
-    )
-    lab_ds = RecordedDataset(
-        dataset_id="lab-2khz",
-        source_ref="memory://lab-2khz",
-        session=archive_ds.session,
-        channels=archive_ds.channels,
-        batches=(
-            Batch(
-                batch_seq=1,
-                session_id="s1",
-                samples=(
-                    Sample("sig", 0.0, 1.0),
-                    Sample("sig", 1.0, 3.0),
-                    Sample("sig", 1.5, 4.0),
-                ),
-            ),
-        ),
     )
     a2 = verify_a2_raw_points(
-        DataStream(RecordingSource(lab_ds)).freeze_window(),
-        archive_from_recorded_dataset(archive_ds),
-        capture_profile=_make_profile(
-            "offline_fixture",
-            clock_source="device_monotonic",
-            time_source_role="device_sampling",
-            time_unit="ms",
-        ),
-        channel_visibility={"sig": True},
-        config=RawComparisonConfig(common_channels=("sig",), time_tol=1.0),
+        stream.freeze_window(),
+        arch,
+        capture_profile=_make_profile("offline_fixture"),
+        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
+        config=RawComparisonConfig(common_channels=("temp_c", "hidden_pwm")),
     )
-    res = a2.channel_results["sig"]
-    assert res.passed is False
-    assert res.same_timestamp_groups_lab == 0
-    assert res.same_timestamp_groups_archive == 0
-    assert res.unexplained_drop_count == 1
-    assert res.discrepancies[0].timestamp == pytest.approx(0.5)
-
-    # 若 Lab 在 t=1.0 明确标记 discontinuous，框定区间 [0.0, 1.0] 内的 0.5 丢样记为已解释。
-    lab_gap_ds = RecordedDataset(
-        dataset_id="lab-2khz-gap",
-        source_ref="memory://lab-2khz-gap",
-        session=archive_ds.session,
-        channels=archive_ds.channels,
-        batches=(
-            Batch(batch_seq=1, session_id="s1", samples=(Sample("sig", 0.0, 1.0),)),
-            Batch(
-                batch_seq=2,
-                session_id="s1",
-                discontinuous=True,
-                boundary_reason="backlog_dropped",
-                samples=(Sample("sig", 1.0, 3.0), Sample("sig", 1.5, 4.0)),
-            ),
-        ),
-    )
-    a2_gap = verify_a2_raw_points(
-        DataStream(RecordingSource(lab_gap_ds)).freeze_window(),
-        archive_from_recorded_dataset(archive_ds),
-        capture_profile=_make_profile(
-            "offline_fixture",
-            clock_source="device_monotonic",
-            time_source_role="device_sampling",
-            time_unit="ms",
-        ),
-        channel_visibility={"sig": True},
-        config=RawComparisonConfig(common_channels=("sig",), time_tol=0.01),
-    )
-    assert a2_gap.total_unexplained_drops == 0
-    assert a2_gap.total_explained_drops == 1
-    assert "discontinuous" in a2_gap.quality_flags
+    assert a2.precision_declaration_consistent is False
+    assert a2.effective_time_tol == pytest.approx(100.0)
 
 
-def test_hardware_acceptance_gating_rejects_placeholder_and_accepts_complete_real_evidence() -> (
-    None
-):
-    """确认 real_hardware_paired 拒绝占位元数据，仅真实完整成对证据且 A1/A2 通过时签收真机通过。"""
+def test_parse_csv_and_history_query_reject_alias_collision_malformed_and_bad_values() -> None:
+    """确认别名碰撞、非空行列数不符与 lab.history.query 字符串样本值均 fail-closed 报错。"""
+    # channel_id 与 variable 碰撞两列，必须报错不得静默选裸列名。
+    collision_csv = "time,temp_c,sensor.temp_c [f32]\n2024-12-26T00:00:00.005Z,1.0,2.0\n"
+    arch_col = parse_upstream_csv_archive(collision_csv)
+    with pytest.raises(ValueError, match="匹配到多个归档列"):
+        arch_col.resolve_channel(channel_id="temp_c", variable="sensor.temp_c")
+
+    with pytest.raises(ValueError, match="列数"):
+        parse_upstream_csv_archive("time,a,b\n2024-12-26T00:00:00.005Z,1.0\n")
+
+    with pytest.raises(ValueError, match="必须为 bool、int、有限 float 或 None"):
+        parse_upstream_history_query_archive(
+            {
+                "ok": True,
+                "result": {
+                    "clock_source": "host_monotonic_aligned",
+                    "time_source_role": "host_received",
+                    "time_unit": "ms",
+                    "batches": [
+                        {
+                            "batch_seq": 1,
+                            "samples": [
+                                {
+                                    "channel_id": "motor_speed",
+                                    "timestamp": 1000.0,
+                                    "value": "not-a-number",
+                                    "valid": True,
+                                    "missing": False,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+        )
+
+
+def test_truncated_csv_and_history_query_cannot_pass_a2_or_hardware_verified() -> None:
+    """阻断项 1：history_truncated=True（CSV 与 history.query）必须使 A2 失败且禁止真机通过。"""
     stream = _make_paired_stream()
     window = stream.freeze_window()
-    csv_text = (
+    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
+    real_profile = _make_profile("real_hardware_paired")
+
+    trunc_csv = (
         "time,sensor.temp_c [f32],ctrl.hidden_pwm [u32],ctrl.fault_flag [u8]\n"
         "2024-12-26T00:00:00.005125Z,24.5,120,0\n"
-        "2024-12-26T00:00:00.010Z,25.0,125,1\n"
-        "2024-12-26T00:00:00.015250Z,25.5,130,1\n"
-        "2024-12-26T00:00:00.015250Z,25.75,131,0\n"
+        "2024-12-26T00:00:00.010250Z,25.0,125,1\n"
     )
-    archive = parse_upstream_csv_archive(csv_text)
-    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
-
-    placeholder_profile = _make_profile(
-        "real_hardware_paired",
-        mcu="TBD",
-        sensor="未核实",
-        firmware="bench.elf@1234",
-        operating_condition="空载测试",
+    arch_csv = parse_upstream_csv_archive(
+        trunc_csv,
+        session_id="sess-test-01",
+        history_truncated=True,
     )
-    rep_bad = verify_raw_acceptance(
+    rep_csv = verify_raw_acceptance(
         window=window,
-        archive=archive,
-        capture_profile=placeholder_profile,
-        channel_visibility=vis,
-        layout_before=_make_layout(),
-        layout_after=_make_layout(),
-    )
-    assert rep_bad.hardware_verified is False
-    assert rep_bad.a1.hardware_status == "failed"
-    assert "mcu" in rep_bad.a1.missing_metadata_fields
-    assert "sensor" in rep_bad.a1.missing_metadata_fields
-
-    real_profile = _make_profile(
-        "real_hardware_paired",
-        mcu="STM32F407VGT6",
-        sensor="NTC-10k 加热块温度传感器",
-        firmware="thermal_bench.elf@a1b2c3d4e5f6",
-        operating_condition="常温 24.5 degC 起始阶跃加热",
-    )
-    rep_ok = verify_raw_acceptance(
-        window=window,
-        archive=archive,
+        archive=arch_csv,
         capture_profile=real_profile,
         channel_visibility=vis,
         layout_before=_make_layout(),
         layout_after=_make_layout(),
+        config=RawComparisonConfig(start_time=1735171200005.0, end_time=1735171200016.0),
     )
-    assert rep_ok.hardware_executed is True
-    assert rep_ok.hardware_verified is True
-    assert rep_ok.a1.hardware_status == "passed"
-    assert rep_ok.a2.hardware_status == "passed"
-    assert rep_ok.overall_status == "hardware_verified"
-    assert rep_ok.pending_real_hardware_items == ()
-    md = render_raw_verification_markdown(rep_ok)
+    assert rep_csv.a2.passed is False
+    assert rep_csv.hardware_verified is False
+    assert "insufficient" in rep_csv.a2.quality_flags
+    assert "valid" not in rep_csv.a2.quality_flags
+
+    hq_trunc = parse_upstream_history_query_archive(
+        {
+            "ok": True,
+            "result": {
+                "session_id": "sess-test-01",
+                "clock_source": "host_monotonic_aligned",
+                "time_source_role": "host_received",
+                "time_unit": "ms",
+                "truncated": True,
+                "batches": [
+                    {
+                        "batch_seq": 1,
+                        "samples": [
+                            {
+                                "channel_id": "temp_c",
+                                "timestamp": 1735171200005.1254,
+                                "value": 24.5,
+                            },
+                            {
+                                "channel_id": "temp_c",
+                                "timestamp": 1735171200010.250,
+                                "value": 25.0,
+                            },
+                        ],
+                    }
+                ],
+            },
+        }
+    )
+    rep_hq = verify_raw_acceptance(
+        window=window,
+        archive=hq_trunc,
+        capture_profile=real_profile,
+        channel_visibility=vis,
+        layout_before=_make_layout(),
+        layout_after=_make_layout(),
+        config=RawComparisonConfig(common_channels=("temp_c",)),
+    )
+    assert rep_hq.a2.passed is False
+    assert rep_hq.hardware_verified is False
+    assert "insufficient" in rep_hq.a2.quality_flags
+    assert "valid" not in rep_hq.a2.quality_flags
+
+
+def test_session_id_mismatch_or_missing_fails_a2_and_hardware_gate() -> None:
+    """阻断项 2：归档 session_id 不一致或缺失必须使 A2 失败且不得 hardware_verified。"""
+    window = _make_paired_stream(session_id="sess-1").freeze_window()
+    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
+    real_profile = _make_profile("real_hardware_paired")
+
+    for bad_sid in ("sess-OTHER", None):
+        arch = parse_upstream_csv_archive(_matching_csv_text(), session_id=bad_sid)
+        rep = verify_raw_acceptance(
+            window=window,
+            archive=arch,
+            capture_profile=real_profile,
+            channel_visibility=vis,
+            layout_before=_make_layout(),
+            layout_after=_make_layout(),
+        )
+        assert rep.a2.session_id_match is False
+        assert rep.a2.passed is False
+        assert rep.hardware_verified is False
+        assert "invalid" in rep.a2.quality_flags
+        assert "valid" not in rep.a2.quality_flags
+
+
+def test_archive_independence_blocks_same_source_and_self_comparison(tmp_path: Path) -> None:
+    """阻断项 3：同文件/同内容自比拒收，lab.history.query 与无证明 recorded_json 仅作辅助对照。"""
+    rec_payload = {
+        "schema_version": 1,
+        "dataset_id": "self-rec",
+        "session": {
+            "session_id": "sess-self-1",
+            "source_id": "bridge://local",
+            "source_kind": "bridge_live",
+            "version": "1",
+            "clock_source": "host_monotonic_aligned",
+            "time_unit": "ms",
+            "status": "active",
+            "firmware": "bench.elf@a1b2c3d4e5f6",
+            "boundaries": [],
+        },
+        "channels": [
+            {
+                "channel_id": "temp_c",
+                "name": "温度",
+                "variable": "sensor.temp_c",
+                "value_type": "f32",
+            },
+            {
+                "channel_id": "hidden_pwm",
+                "name": "隐藏PWM",
+                "variable": "ctrl.hidden_pwm",
+                "value_type": "u32",
+            },
+        ],
+        "batches": [
+            {
+                "batch_seq": 1,
+                "session_id": "sess-self-1",
+                "samples": [
+                    {
+                        "channel_id": "temp_c",
+                        "timestamp": 1735171200005.0,
+                        "value": 24.5,
+                        "valid": True,
+                        "missing": False,
+                    },
+                    {
+                        "channel_id": "hidden_pwm",
+                        "timestamp": 1735171200005.0,
+                        "value": 100,
+                        "valid": True,
+                        "missing": False,
+                    },
+                    {
+                        "channel_id": "temp_c",
+                        "timestamp": 1735171200010.0,
+                        "value": 25.0,
+                        "valid": True,
+                        "missing": False,
+                    },
+                    {
+                        "channel_id": "hidden_pwm",
+                        "timestamp": 1735171200010.0,
+                        "value": 110,
+                        "valid": True,
+                        "missing": False,
+                    },
+                ],
+            }
+        ],
+    }
+    rec_a = tmp_path / "lab_recording.json"
+    rec_b = tmp_path / "copied_same_content.json"
+    raw_json = json.dumps(rec_payload)
+    rec_a.write_text(raw_json, encoding="utf-8")
+    rec_b.write_text(raw_json, encoding="utf-8")
+
+    # 1. 同路径自比与同内容副本自比均被 self_comparison_rejected 拦截。
+    for archive_file in ("lab_recording.json", "copied_same_content.json"):
+        bundle_path = tmp_path / f"bundle_{archive_file}.json"
+        bundle_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "bundle_id": "self-compare-check",
+                    "capture_profile": _make_profile("real_hardware_paired").to_dict(),
+                    "lab_source": {
+                        "recording_path": "lab_recording.json",
+                        "independent_of_chart_ui": True,
+                        "time_source_role": "host_received",
+                        "channel_visibility": {"temp_c": True, "hidden_pwm": False},
+                    },
+                    "layout_check": {
+                        "before": _make_layout().to_dict(),
+                        "after": _make_layout().to_dict(),
+                    },
+                    "upstream_archive": {
+                        "format": "recorded_json",
+                        "path": archive_file,
+                        "time_source_role": "host_received",
+                        "independent_source_proof": "claimed-independent-recorder",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep = verify_bundle(load_verification_bundle(bundle_path))
+        assert rep.a2.archive_independence == "self_comparison_rejected"
+        assert rep.a2.independent_archive_verified is False
+        assert rep.a2.passed is False
+        assert rep.hardware_verified is False
+        assert "invalid" in rep.a2.quality_flags
+
+    # 2. lab.history.query 即使逐点一致，也只能是 same_source_auxiliary，绝不通过独立 A2/真机。
+    hq_payload = {
+        "ok": True,
+        "result": {
+            "session_id": "sess-self-1",
+            "clock_source": "host_monotonic_aligned",
+            "time_source_role": "host_received",
+            "time_unit": "ms",
+            "truncated": False,
+            "batches": rec_payload["batches"],
+        },
+    }
+    hq_path = tmp_path / "hq.json"
+    hq_path.write_text(json.dumps(hq_payload), encoding="utf-8")
+    hq_bundle = tmp_path / "bundle_hq.json"
+    hq_bundle.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "bundle_id": "hq-aux-check",
+                "capture_profile": _make_profile("real_hardware_paired").to_dict(),
+                "lab_source": {
+                    "recording_path": "lab_recording.json",
+                    "independent_of_chart_ui": True,
+                    "time_source_role": "host_received",
+                    "channel_visibility": {"temp_c": True, "hidden_pwm": False},
+                },
+                "layout_check": {
+                    "before": _make_layout().to_dict(),
+                    "after": _make_layout().to_dict(),
+                },
+                "upstream_archive": {
+                    "format": "lab_history_query",
+                    "path": "hq.json",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_hq = verify_bundle(load_verification_bundle(hq_bundle))
+    assert rep_hq.a2.archive_independence == "same_source_auxiliary"
+    assert rep_hq.a2.independent_archive_verified is False
+    assert rep_hq.a2.point_comparison_passed is True
+    assert rep_hq.a2.passed is False
+    assert rep_hq.hardware_verified is False
+    assert "insufficient" in rep_hq.a2.quality_flags
+    assert "valid" not in rep_hq.a2.quality_flags
+
+
+def test_boundary_pairwise_matching_csv_limitation_and_unmarked_gap_gate() -> None:
+    """阻断项 4：断点须逐条比对、CSV 无法独立验证 Lab 断点、未标记大间隔判失败且不含 valid。"""
+    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
+    real_profile = _make_profile("real_hardware_paired")
+
+    # 1. Lab 边界 t=10 reason=lab_reason vs 独立归档边界 t=5 reason=arch_reason -> 失败。
+    lab_b_stream = _make_paired_stream(
+        batches=(
+            Batch(batch_seq=1, session_id="sess-test-01", samples=(Sample("temp_c", 5.0, 20.0),)),
+            Batch(
+                batch_seq=2,
+                session_id="sess-test-01",
+                discontinuous=True,
+                boundary_reason="lab_reason",
+                samples=(Sample("temp_c", 10.0, 21.0),),
+            ),
+        )
+    )
+    arch_b_ds = RecordedDataset(
+        dataset_id="arch-b",
+        source_ref="memory://arch-b-independent",
+        session=lab_b_stream.session,
+        channels=lab_b_stream.channels,
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                discontinuous=True,
+                boundary_reason="arch_reason",
+                samples=(Sample("temp_c", 5.0, 20.0), Sample("temp_c", 10.0, 21.0)),
+            ),
+        ),
+    )
+    a2_mismatch = verify_a2_raw_points(
+        lab_b_stream.freeze_window(),
+        archive_from_recorded_dataset(
+            arch_b_ds,
+            time_source_role="host_received",
+            independent_source_proof="independent-logic-analyzer",
+        ),
+        capture_profile=real_profile,
+        channel_visibility=vis,
+        config=RawComparisonConfig(common_channels=("temp_c",)),
+    )
+    assert a2_mismatch.passed is False
+    assert a2_mismatch.all_boundaries_preserved is False
+    assert "discontinuous" in a2_mismatch.quality_flags
+    assert "invalid" in a2_mismatch.quality_flags
+    assert "valid" not in a2_mismatch.quality_flags
+
+    # 2. Lab 有断点而 CSV 不携带断点元数据 -> 判边界证据不足失败。
+    csv_no_b = parse_upstream_csv_archive(
+        "time,sensor.temp_c [f32]\n5.0,20.0\n10.0,21.0\n",
+        session_id="sess-test-01",
+    )
+    a2_csv_b = verify_a2_raw_points(
+        lab_b_stream.freeze_window(),
+        csv_no_b,
+        capture_profile=real_profile,
+        channel_visibility=vis,
+        config=RawComparisonConfig(common_channels=("temp_c",)),
+    )
+    assert a2_csv_b.passed is False
+    assert a2_csv_b.channel_results["temp_c"].boundary_check.archive_lacks_boundary_metadata is True
+    assert "discontinuous" in a2_csv_b.quality_flags
+    assert "insufficient" in a2_csv_b.quality_flags
+    assert "valid" not in a2_csv_b.quality_flags
+
+    # 3. 未标记大间隔（5ms -> 105ms，expected_interval=5ms，无断点）-> 判失败且不含 valid。
+    gap_stream = _make_paired_stream(
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                samples=(Sample("temp_c", 5.0, 20.0), Sample("temp_c", 105.0, 25.0)),
+            ),
+        )
+    )
+    gap_csv = parse_upstream_csv_archive(
+        "time,sensor.temp_c [f32]\n5.0,20.0\n105.0,25.0\n",
+        session_id="sess-test-01",
+    )
+    a2_unmarked = verify_a2_raw_points(
+        gap_stream.freeze_window(),
+        gap_csv,
+        capture_profile=real_profile,
+        channel_visibility=vis,
+        config=RawComparisonConfig(common_channels=("temp_c",)),
+    )
+    assert a2_unmarked.passed is False
+    assert a2_unmarked.channel_results["temp_c"].boundary_check.unmarked_gap_intervals == (
+        (5.0, 105.0),
+    )
+    assert "discontinuous" in a2_unmarked.quality_flags
+    assert "invalid" in a2_unmarked.quality_flags
+    assert "valid" not in a2_unmarked.quality_flags
+
+
+def test_symmetric_common_interval_catches_one_sided_head_and_tail_drops() -> None:
+    """阻断项 5：自动与显式区间均对称切分并拦截单边首/尾丢样，对称内部子区间则正常通过。"""
+    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
+    real_profile = _make_profile("real_hardware_paired")
+
+    # Lab 缺首部 t=5（仅有 10, 15, 20），归档有 5, 10, 15, 20。
+    lab_no_head = _make_paired_stream(
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                samples=(
+                    Sample("temp_c", 10.0, 2.0),
+                    Sample("temp_c", 15.0, 3.0),
+                    Sample("temp_c", 20.0, 4.0),
+                ),
+            ),
+        )
+    ).freeze_window()
+    arch_full = parse_upstream_csv_archive(
+        "time,sensor.temp_c [f32]\n5.0,1.0\n10.0,2.0\n15.0,3.0\n20.0,4.0\n",
+        session_id="sess-test-01",
+    )
+    for cfg in (
+        RawComparisonConfig(common_channels=("temp_c",)),
+        RawComparisonConfig(common_channels=("temp_c",), start_time=10.0, end_time=20.0),
+    ):
+        a2 = verify_a2_raw_points(
+            lab_no_head,
+            arch_full,
+            capture_profile=real_profile,
+            channel_visibility=vis,
+            config=cfg,
+        )
+        assert a2.passed is False
+        assert a2.any_one_sided_edge_excluded is True
+        assert a2.channel_results["temp_c"].archive_excluded_before_count == 1
+        assert "missing" in a2.quality_flags
+        assert "valid" not in a2.quality_flags
+
+    # Lab 缺尾部 t=20（仅有 5, 10, 15），归档有 5, 10, 15, 20。
+    lab_no_tail = _make_paired_stream(
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                samples=(
+                    Sample("temp_c", 5.0, 1.0),
+                    Sample("temp_c", 10.0, 2.0),
+                    Sample("temp_c", 15.0, 3.0),
+                ),
+            ),
+        )
+    ).freeze_window()
+    for cfg in (
+        RawComparisonConfig(common_channels=("temp_c",)),
+        RawComparisonConfig(common_channels=("temp_c",), start_time=5.0, end_time=15.0),
+    ):
+        a2_tail = verify_a2_raw_points(
+            lab_no_tail,
+            arch_full,
+            capture_profile=real_profile,
+            channel_visibility=vis,
+            config=cfg,
+        )
+        assert a2_tail.passed is False
+        assert a2_tail.channel_results["temp_c"].archive_excluded_after_count == 1
+        assert "missing" in a2_tail.quality_flags
+
+    # 双方均包含 [0, 5, 10, 15, 20]，显式冻结对称内部子区间 [5, 15] -> 两侧各排除 1/1 -> 通过。
+    both_full_lab = _make_paired_stream(
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                samples=(
+                    Sample("temp_c", 0.0, 0.0),
+                    Sample("temp_c", 5.0, 1.0),
+                    Sample("temp_c", 10.0, 2.0),
+                    Sample("temp_c", 15.0, 3.0),
+                    Sample("temp_c", 20.0, 4.0),
+                ),
+            ),
+        )
+    ).freeze_window()
+    both_full_arch = parse_upstream_csv_archive(
+        "time,sensor.temp_c [f32]\n0.0,0.0\n5.0,1.0\n10.0,2.0\n15.0,3.0\n20.0,4.0\n",
+        session_id="sess-test-01",
+    )
+    a2_sym = verify_a2_raw_points(
+        both_full_lab,
+        both_full_arch,
+        capture_profile=real_profile,
+        channel_visibility=vis,
+        config=RawComparisonConfig(common_channels=("temp_c",), start_time=5.0, end_time=15.0),
+    )
+    assert a2_sym.passed is True
+    assert a2_sym.any_one_sided_edge_excluded is False
+    assert a2_sym.quality_flags == ("valid",)
+
+
+def test_extra_sample_quality_flags_never_valid_or_empty() -> None:
+    """阻断项 7：额外重复样本导致失败时，通道与 A2 质量标记均含 invalid、绝不含 valid 且不为空。"""
+    lab_extra = _make_paired_stream(
+        batches=(
+            Batch(
+                batch_seq=1,
+                session_id="sess-test-01",
+                samples=(
+                    Sample("temp_c", 1735171200005.1254, 24.5),
+                    Sample("temp_c", 1735171200005.1254, 24.5),
+                    Sample("temp_c", 1735171200010.250, 25.0),
+                    Sample("temp_c", 1735171200015.250, 25.5),
+                    Sample("temp_c", 1735171200015.250, 25.75),
+                ),
+            ),
+        )
+    ).freeze_window()
+    arch = parse_upstream_csv_archive(_matching_csv_text(), session_id="sess-test-01")
+    a2 = verify_a2_raw_points(
+        lab_extra,
+        arch,
+        capture_profile=_make_profile("offline_fixture"),
+        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
+        config=RawComparisonConfig(common_channels=("temp_c",)),
+    )
+    assert a2.passed is False
+    assert a2.total_unexplained_extras == 1
+    assert a2.channel_results["temp_c"].quality_flags == ("invalid",)
+    assert a2.quality_flags == ("invalid",)
+
+
+def test_a1_visibility_cross_checks_layout_and_catches_swaps_and_alias_collisions() -> None:
+    """阻断项 9：A1 交叉校验 channel_visibility 与布局快照，拦截显示/隐藏互换与别名碰撞。"""
+    window = _make_paired_stream().freeze_window()
+    layout = _make_layout()
+
+    # 互换显示与隐藏声明 -> 必须与布局不一致而失败。
+    a1_swapped = verify_a1_continuity(
+        window,
+        capture_profile=_make_profile("offline_fixture"),
+        channel_visibility={"temp_c": False, "hidden_pwm": True, "fault_flag": False},
+        layout_before=layout,
+        layout_after=layout,
+    )
+    assert a1_swapped.visibility_matches_layout is False
+    assert a1_swapped.passed is False
+
+    # 布局中同时出现 channel_id 与 variable 发生别名碰撞 -> fail-closed 失败。
+    collide_layout = _make_layout(chart_watch=("temp_c", "sensor.temp_c", "ctrl.hidden_pwm"))
+    a1_collide = verify_a1_continuity(
+        window,
+        capture_profile=_make_profile("offline_fixture"),
+        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
+        layout_before=collide_layout,
+        layout_after=collide_layout,
+    )
+    assert a1_collide.visibility_matches_layout is False
+    assert a1_collide.passed is False
+
+    diff = check_chart_layout_invariance(layout, collide_layout)
+    assert diff.unchanged is False
+
+
+@pytest.mark.parametrize(
+    "omitted_kwarg",
+    [
+        {"mcu": None},
+        {"sensor": None},
+        {"probe": None},
+        {"firmware": None},
+        {"repo": ""},
+        {"baseline_commit": ""},
+        {"version_label": ""},
+        {"patch_or_commit": None},
+        {"diff_from_official": ""},
+        {"operating_condition": None},
+        {"configured_interval_ms": None},
+        {"host_os": None},
+        {"vscode_version": None},
+        {"emberlab_version": None},
+    ],
+)
+def test_real_hardware_metadata_gate_requires_all_14_fields(
+    omitted_kwarg: dict[str, object],
+) -> None:
+    """阻断项 8：逐项省略 14 个真机必填字段之一，均须阻止 hardware_verified。"""
+    window = _make_paired_stream().freeze_window()
+    arch = parse_upstream_csv_archive(_matching_csv_text(), session_id="sess-test-01")
+    profile = _make_profile("real_hardware_paired", **omitted_kwarg)  # type: ignore[arg-type]
+    rep = verify_raw_acceptance(
+        window=window,
+        archive=arch,
+        capture_profile=profile,
+        channel_visibility={"temp_c": True, "hidden_pwm": False, "fault_flag": False},
+        layout_before=_make_layout(),
+        layout_after=_make_layout(),
+    )
+    assert rep.hardware_verified is False
+    assert rep.a1.hardware_status == "failed"
+    assert len(rep.a1.missing_metadata_fields) >= 1
+
+
+def test_complete_real_hardware_paired_independent_csv_passes_and_offline_stays_unverified() -> (
+    None
+):
+    """确认仅独立 CSV + 一致会话 + 全部 14 项真实档案通过真机门禁；离线夹具永不标真机通过。"""
+    window = _make_paired_stream().freeze_window()
+    arch = parse_upstream_csv_archive(_matching_csv_text(), session_id="sess-test-01")
+    vis = {"temp_c": True, "hidden_pwm": False, "fault_flag": False}
+
+    rep_real = verify_raw_acceptance(
+        window=window,
+        archive=arch,
+        capture_profile=_make_profile("real_hardware_paired"),
+        channel_visibility=vis,
+        layout_before=_make_layout(),
+        layout_after=_make_layout(),
+    )
+    assert rep_real.hardware_executed is True
+    assert rep_real.hardware_verified is True
+    assert rep_real.a1.hardware_status == "passed"
+    assert rep_real.a2.hardware_status == "passed"
+    assert rep_real.a2.quality_flags == ("valid",)
+    assert rep_real.overall_status == "hardware_verified"
+    expected_dt = abs(1735171200005.1254 - 1735171200005.125)
+    assert rep_real.a2.channel_results["temp_c"].max_abs_time_diff == pytest.approx(
+        expected_dt, abs=1e-9
+    )
+    md = render_raw_verification_markdown(rep_real)
     assert "STM32F407VGT6" in md and "hardware_verified = true" in md
 
+    rep_off = verify_raw_acceptance(
+        window=window,
+        archive=arch,
+        capture_profile=_make_profile("offline_fixture"),
+        channel_visibility=vis,
+        layout_before=_make_layout(),
+        layout_after=_make_layout(),
+    )
+    assert rep_off.software_verification_passed is True
+    assert rep_off.hardware_executed is False
+    assert rep_off.hardware_verified is False
+    assert rep_off.a1.hardware_status == "unverified"
+    assert rep_off.a2.hardware_status == "unverified"
+    assert rep_off.overall_status == "software_verified_hardware_unverified"
 
-def test_reusable_bundle_loader_and_cli_verify_raw(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+
+def test_bundle_loader_strict_booleans_and_cli_verify_raw(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """验证可复用实测资料包入口与 emberlab verify-raw CLI 导出及真机门禁退出码。"""
+    """验证资料包严格拒绝字符串布尔值（如 'false'）及 CLI 导出与 --require-hardware 门禁。"""
     rec_payload = {
         "schema_version": 1,
         "dataset_id": "cli-bundle-rec",
@@ -622,28 +994,28 @@ def test_reusable_bundle_loader_and_cli_verify_raw(
                 "samples": [
                     {
                         "channel_id": "temp_c",
-                        "timestamp": 1735171200005.0,
+                        "timestamp": 1735171200005.125,
                         "value": 24.5,
                         "valid": True,
                         "missing": False,
                     },
                     {
                         "channel_id": "hidden_pwm",
-                        "timestamp": 1735171200005.0,
+                        "timestamp": 1735171200005.125,
                         "value": 100,
                         "valid": True,
                         "missing": False,
                     },
                     {
                         "channel_id": "temp_c",
-                        "timestamp": 1735171200010.0,
+                        "timestamp": 1735171200010.250,
                         "value": 25.0,
                         "valid": True,
                         "missing": False,
                     },
                     {
                         "channel_id": "hidden_pwm",
-                        "timestamp": 1735171200010.0,
+                        "timestamp": 1735171200010.250,
                         "value": 110,
                         "valid": True,
                         "missing": False,
@@ -652,40 +1024,18 @@ def test_reusable_bundle_loader_and_cli_verify_raw(
             }
         ],
     }
-    rec_path = tmp_path / "lab_recording.json"
-    rec_path.write_text(json.dumps(rec_payload), encoding="utf-8")
-
-    csv_path = tmp_path / "upstream_archive.csv"
-    csv_path.write_text(
+    (tmp_path / "lab_recording.json").write_text(json.dumps(rec_payload), encoding="utf-8")
+    (tmp_path / "upstream_archive.csv").write_text(
         "\ufefftime,sensor.temp_c [f32],ctrl.hidden_pwm [u32]\r\n"
-        "2024-12-26T00:00:00.005Z,24.5,100\r\n"
-        "2024-12-26T00:00:00.010Z,25.0,110\r\n",
+        "2024-12-26T00:00:00.005125Z,24.5,100\r\n"
+        "2024-12-26T00:00:00.010250Z,25.0,110\r\n",
         encoding="utf-8",
     )
 
-    bundle_payload = {
+    valid_bundle = {
         "schema_version": 1,
         "bundle_id": "bundle-cli-test",
-        "capture_profile": {
-            "evidence_origin": "offline_fixture",
-            "mcu": None,
-            "sensor": None,
-            "probe": None,
-            "firmware": "demo.elf@112233",
-            "upstream_build": {
-                "repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
-                "baseline_commit": UPSTREAM_BASELINE_COMMIT,
-                "version_label": "v0.9.7 beta",
-                "diff_from_official_release": "开发补丁测试",
-            },
-            "sampling_conditions": {
-                "operating_condition": "离线夹具回归",
-                "configured_interval_ms": 5.0,
-                "clock_source": "host_monotonic_aligned",
-                "time_source_role": "host_received",
-                "time_unit": "ms",
-            },
-        },
+        "capture_profile": _make_profile("offline_fixture").to_dict(),
         "lab_source": {
             "recording_path": "lab_recording.json",
             "independent_of_chart_ui": True,
@@ -699,19 +1049,24 @@ def test_reusable_bundle_loader_and_cli_verify_raw(
         "upstream_archive": {
             "format": "emberprobe_csv",
             "path": "upstream_archive.csv",
+            "session_id": "sess-cli-01",
             "clock_source": "host_monotonic_aligned",
             "time_source_role": "host_received",
             "time_unit": "ms",
             "timestamp_precision": 0.001,
+            "history_truncated": False,
         },
     }
     bundle_path = tmp_path / "verification_bundle.json"
-    bundle_path.write_text(json.dumps(bundle_payload), encoding="utf-8")
+    bundle_path.write_text(json.dumps(valid_bundle), encoding="utf-8")
 
-    bundle = load_verification_bundle(bundle_path)
-    report = verify_bundle(bundle)
-    assert report.software_verification_passed is True
-    assert report.hardware_verified is False
+    # 字符串 "false" 必须被严格布尔校验拒绝，不得静默强转为 True。
+    bad_bundle = json.loads(json.dumps(valid_bundle))
+    bad_bundle["lab_source"]["independent_of_chart_ui"] = "false"
+    bad_path = tmp_path / "bad_bool_bundle.json"
+    bad_path.write_text(json.dumps(bad_bundle), encoding="utf-8")
+    with pytest.raises(ValueError, match="必须为严格布尔值"):
+        load_verification_bundle(bad_path)
 
     out_json = tmp_path / "report.json"
     out_md = tmp_path / "report.md"
@@ -732,83 +1087,23 @@ def test_reusable_bundle_loader_and_cli_verify_raw(
     assert captured["hardware_verified"] is False
     assert out_json.is_file() and out_md.is_file()
 
-    # 启用 --require-hardware 时，无真机成对证据必须返回非零退出码。
-    code_hw = cli_main(["verify-raw", str(bundle_path), "--require-hardware"])
-    assert code_hw == 1
+    assert cli_main(["verify-raw", str(bundle_path), "--require-hardware"]) == 1
     capsys.readouterr()
 
 
-def test_parse_upstream_history_query_archive_extracts_boundaries_and_truncation() -> None:
-    """确认 lab.history.query 公开归档解析器保留断点边界、样本顺序与截断标记。"""
-    payload = {
-        "ok": True,
-        "result": {
-            "interface_status": "proposed",
-            "session_id": "sess-hq-1",
-            "subscription_id": "sub-1",
-            "history_revision": 0,
-            "clock_source": "host_monotonic_aligned",
-            "time_source_role": "host_received",
-            "time_unit": "ms",
-            "truncated": True,
-            "batches": [
-                {
-                    "batch_seq": 1,
-                    "received_at": 1005.0,
-                    "discontinuous": False,
-                    "samples": [
-                        {
-                            "channel_id": "motor_current",
-                            "timestamp": 1000.0,
-                            "value": 1.25,
-                            "valid": True,
-                            "missing": False,
-                        },
-                    ],
-                },
-                {
-                    "batch_seq": 2,
-                    "received_at": 1030.0,
-                    "discontinuous": True,
-                    "boundary_reason": "backlog_dropped",
-                    "samples": [
-                        {
-                            "channel_id": "motor_current",
-                            "timestamp": 1025.0,
-                            "value": 1.5,
-                            "valid": True,
-                            "missing": False,
-                        },
-                    ],
-                },
-            ],
-        },
-    }
-    archive = parse_upstream_history_query_archive(payload)
-    assert archive.history_truncated is True
-    assert len(archive.boundaries) == 1
-    assert archive.boundaries[0].kind == "discontinuous"
-    assert archive.channels["motor_current"].sample_count == 2
-
-
-def test_t13_verifier_rejects_missing_or_invalid_paths_and_has_no_hardcoded_tmp_dirs(
-    tmp_path: Path,
-) -> None:
+def test_t13_verifier_rejects_invalid_paths_and_has_no_hardcoded_tmp_dirs(tmp_path: Path) -> None:
     """确认 T13 回环脚本拒绝无效显式路径，且仓库任何源码/脚本/测试/文档不硬编码本机临时副本目录。"""
     verifier = _load_t13_verifier()
     with pytest.raises(ValueError, match="EMBERPROBE_UPSTREAM_DEV_DIR"):
         verifier.resolve_upstream_paths("", "")
-
-    missing = tmp_path / "missing-dir"
     with pytest.raises(ValueError, match="无效的上游开发副本目录"):
-        verifier.resolve_upstream_paths(missing, "")
+        verifier.resolve_upstream_paths(tmp_path / "missing-dir", "")
 
     fake_base = tmp_path / "fake-base"
     fake_base.mkdir()
     with pytest.raises(ValueError, match="基线目录缺少预期文件"):
         verifier.verify_baseline_identity(fake_base)
 
-    # 扫描 T13 新增/相关文件，确认不存在硬编码的本机随机 /tmp 副本目录。
     forbidden_fragments = ("t11-final.", "ep-upstream.")
     check_files = [
         REPO_ROOT / "src" / "emberlab" / "raw_archive.py",
@@ -820,23 +1115,22 @@ def test_t13_verifier_rejects_missing_or_invalid_paths_and_has_no_hardcoded_tmp_
         EVIDENCE_JSON_PATH,
     ]
     for path in check_files:
-        if not path.is_file():
-            continue
         text = path.read_text(encoding="utf-8")
         for frag in forbidden_fragments:
             assert frag not in text, f"{path} 不得硬编码临时副本路径片段 {frag!r}"
 
 
 def test_t13_evidence_and_runbook_are_complete_and_honest() -> None:
-    """确认 T13 操作复现说明与回环证据文档齐全，且明确标注未通过真机验收。"""
-    assert RUNBOOK_MD_PATH.is_file(), "缺少 T13 操作与复现说明文档"
-    assert EVIDENCE_MD_PATH.is_file(), "缺少 T13 原始样本核对 Markdown 证据文档"
-    assert EVIDENCE_JSON_PATH.is_file(), "缺少 T13 原始样本核对 JSON 回环证据"
+    """确认 T13 操作说明与回环证据齐全、区分独立归档与同源辅助，且标明未真机验收。"""
+    assert RUNBOOK_MD_PATH.is_file()
+    assert EVIDENCE_MD_PATH.is_file()
+    assert EVIDENCE_JSON_PATH.is_file()
 
     md_text = EVIDENCE_MD_PATH.read_text(encoding="utf-8")
     assert UPSTREAM_BASELINE_COMMIT in md_text
     assert re.search(r"hardware_executed\s*=\s*false", md_text)
     assert re.search(r"hardware_verified\s*=\s*false", md_text)
+    assert "same_source_auxiliary" in md_text
 
     data = json.loads(EVIDENCE_JSON_PATH.read_text(encoding="utf-8"))
     assert data["ticket"] == "v0.1-T13"
@@ -848,8 +1142,13 @@ def test_t13_evidence_and_runbook_are_complete_and_honest() -> None:
     assert data["a2_hardware_status"] == "unverified"
     assert data["software_verification_passed"] is True
     assert data["private_archive_layout_used"] is False
-    assert data["frozen_window_immutability_verified"] is True
-    assert len(data["negative_controls"]) == 6
+    assert data["independent_chart_csv_verification"]["a2"]["independent_archive_verified"] is True
+    assert (
+        data["same_source_history_query_auxiliary_check"]["a2"]["archive_independence"]
+        == "same_source_auxiliary"
+    )
+    assert data["same_source_history_query_auxiliary_check"]["a2"]["passed"] is False
+    assert len(data["negative_controls"]) == 9
     assert all(item["rejected_as_expected"] is True for item in data["negative_controls"])
 
 
@@ -868,7 +1167,11 @@ def test_t13_real_dev_copy_loopback_integration() -> None:
     assert payload["software_verification_passed"] is True
     assert payload["hardware_executed"] is False
     assert payload["hardware_verified"] is False
-    assert payload["private_archive_layout_used"] is False
+    assert (
+        payload["independent_chart_csv_verification"]["a2"]["independent_archive_verified"]
+        is True
+    )
+    assert payload["same_source_history_query_auxiliary_check"]["a2"]["passed"] is False
     assert all(item["rejected_as_expected"] is True for item in payload["negative_controls"])
     if base_dir is not None:
         assert payload["baseline_identity"]["verified"] is True

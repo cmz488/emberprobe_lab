@@ -298,7 +298,7 @@ def _emit_loopback_sequence(harness: T13LoopbackHarness) -> None:
             ],
         }
     )
-    # 注入显式采样断点后再继续采样。
+    # 注入显式采样断点后再继续采样，验证跨断点保留与 CSV 缺少断点元数据的识别。
     harness.control({"action": "sample_gap", "reason": "backlog_dropped"})
     harness.control(
         {
@@ -432,81 +432,132 @@ def _clone_window_with_mutation(
     return DataStream(RecordingSource(ds)).freeze_window()
 
 
-def _run_negative_controls(
-    frozen_window: Window,
+def _clone_csv_archive_with(
     csv_archive: UpstreamRawArchive,
+    *,
+    history_truncated: bool | None = None,
+    session_id: str | None = None,
+    shift_first_speed_ms: float = 0.0,
+) -> UpstreamRawArchive:
+    """基于真实回环 CSV 归档构造受控反例归档副本。"""
+    channels = dict(csv_archive.channels)
+    if shift_first_speed_ms != 0.0:
+        speed_series = csv_archive.channels["motor_speed [f32]"]
+        shifted = list(speed_series.samples)
+        shifted[0] = ArchiveSample(
+            timestamp=shifted[0].timestamp + shift_first_speed_ms,
+            value=shifted[0].value,
+            valid=True,
+            missing=False,
+            row_index=shifted[0].row_index,
+        )
+        channels["motor_speed [f32]"] = ArchiveChannelSeries(
+            archive_column=speed_series.archive_column,
+            variable=speed_series.variable,
+            value_type=speed_series.value_type,
+            samples=tuple(shifted),
+            empty_cell_timestamps=speed_series.empty_cell_timestamps,
+        )
+    return UpstreamRawArchive(
+        source_kind=csv_archive.source_kind,
+        source_ref=csv_archive.source_ref,
+        clock_source=csv_archive.clock_source,
+        time_source_role=csv_archive.time_source_role,
+        time_unit=csv_archive.time_unit,
+        timestamp_precision=csv_archive.timestamp_precision,
+        observed_timestamp_precision=csv_archive.observed_timestamp_precision,
+        channels=channels,
+        history_truncated=(
+            csv_archive.history_truncated if history_truncated is None else history_truncated
+        ),
+        session_id=csv_archive.session_id if session_id is None else session_id,
+        history_revision=csv_archive.history_revision,
+        boundaries=csv_archive.boundaries,
+        total_rows=csv_archive.total_rows,
+        independence_kind=csv_archive.independence_kind,
+        supports_boundaries=csv_archive.supports_boundaries,
+        content_sha256=csv_archive.content_sha256,
+    )
+
+
+def _run_negative_controls(
+    clean_window: Window,
+    clean_csv_archive: UpstreamRawArchive,
+    gap_window: Window,
+    gap_csv_archive: UpstreamRawArchive,
     profile: HardwareCaptureProfile,
     visibility: Mapping[str, bool],
     layout_before: ChartLayoutSnapshot,
     layout_after: ChartLayoutSnapshot,
 ) -> list[dict[str, Any]]:
-    """基于真实回环数据执行 6 组独立故障对照，确认各类违例均被精准拒收。"""
-    common_cfg = RawComparisonConfig(
+    """基于真实回环数据执行 9 组独立故障对照，确认各类违例均被精准拒收且不标 valid。"""
+    clean_cfg = RawComparisonConfig(
         common_channels=("motor_speed", "hidden_curve_var"),
         start_time=1735171200005.0,
-        end_time=1735171200051.0,
+        end_time=1735171200016.0,
     )
     controls: list[dict[str, Any]] = []
 
     # 1. 静默丢弃单条常规样本 -> 必须因 unexplained_drop 失败。
-    win_drop = _clone_window_with_mutation(frozen_window, drop_index=1)
     rep_drop = verify_raw_acceptance(
-        window=win_drop,
-        archive=csv_archive,
+        window=_clone_window_with_mutation(clean_window, drop_index=1),
+        archive=clean_csv_archive,
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=layout_after,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_drop.software_verification_passed is False
     assert rep_drop.a2.total_unexplained_drops == 1
+    assert "valid" not in rep_drop.a2.quality_flags
     controls.append({"case": "unexplained_single_drop", "rejected_as_expected": True})
 
     # 2. 折叠同时间戳第二条样本 -> 必须因 same_timestamp_preserved=False 与丢样失败。
-    win_same_ts = _clone_window_with_mutation(frozen_window, drop_index=3)
     rep_same_ts = verify_raw_acceptance(
-        window=win_same_ts,
-        archive=csv_archive,
+        window=_clone_window_with_mutation(clean_window, drop_index=3),
+        archive=clean_csv_archive,
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=layout_after,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_same_ts.software_verification_passed is False
     assert rep_same_ts.a2.all_same_timestamp_preserved is False
     assert rep_same_ts.a2.total_unexplained_drops == 1
+    assert "valid" not in rep_same_ts.a2.quality_flags
     controls.append({"case": "collapsed_same_timestamp_duplicate", "rejected_as_expected": True})
 
     # 3. 篡改样本值 -> 必须因 value_mismatch 失败。
-    win_val = _clone_window_with_mutation(frozen_window, perturb_index=0)
     rep_val = verify_raw_acceptance(
-        window=win_val,
-        archive=csv_archive,
+        window=_clone_window_with_mutation(clean_window, perturb_index=0),
+        archive=clean_csv_archive,
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=layout_after,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_val.software_verification_passed is False
     assert rep_val.a2.total_value_mismatches == 1
+    assert "valid" not in rep_val.a2.quality_flags
     controls.append({"case": "value_perturbation", "rejected_as_expected": True})
 
-    # 4. 重复计数额外样本 -> 必须因 unexplained_extra 失败。
-    win_extra = _clone_window_with_mutation(frozen_window, duplicate_index=0)
+    # 4. 重复计数额外样本 -> 必须因 unexplained_extra 失败且不含 valid。
     rep_extra = verify_raw_acceptance(
-        window=win_extra,
-        archive=csv_archive,
+        window=_clone_window_with_mutation(clean_window, duplicate_index=0),
+        archive=clean_csv_archive,
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=layout_after,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_extra.software_verification_passed is False
     assert rep_extra.a2.total_unexplained_extras == 1
+    assert "invalid" in rep_extra.a2.quality_flags
+    assert "valid" not in rep_extra.a2.quality_flags
     controls.append({"case": "extra_duplicate_sample", "rejected_as_expected": True})
 
     # 5. 图表布局被改动 -> 必须因 layout_unchanged=False 使 A1 失败。
@@ -518,63 +569,80 @@ def _run_negative_controls(
         curve_visibility=layout_after.curve_visibility,
     )
     rep_layout = verify_raw_acceptance(
-        window=frozen_window,
-        archive=csv_archive,
+        window=clean_window,
+        archive=clean_csv_archive,
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=mutated_layout,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_layout.a1.passed is False
     assert rep_layout.a1.layout_diff.unchanged is False
     controls.append({"case": "chart_layout_mutated", "rejected_as_expected": True})
 
-    # 6. 归档时间戳偏移超精度容差 -> 必须因 time_precision_passed=False 或丢样失败。
-    speed_series = csv_archive.channels["motor_speed [f32]"]
-    shifted_samples = list(speed_series.samples)
-    shifted_samples[0] = ArchiveSample(
-        timestamp=shifted_samples[0].timestamp + 0.05,
-        value=shifted_samples[0].value,
-        valid=True,
-        missing=False,
-        row_index=shifted_samples[0].row_index,
-    )
-    shifted_archive = UpstreamRawArchive(
-        source_kind=csv_archive.source_kind,
-        source_ref=csv_archive.source_ref,
-        clock_source=csv_archive.clock_source,
-        time_source_role=csv_archive.time_source_role,
-        time_unit=csv_archive.time_unit,
-        timestamp_precision=csv_archive.timestamp_precision,
-        observed_timestamp_precision=csv_archive.observed_timestamp_precision,
-        channels={
-            **dict(csv_archive.channels),
-            "motor_speed [f32]": ArchiveChannelSeries(
-                archive_column=speed_series.archive_column,
-                variable=speed_series.variable,
-                value_type=speed_series.value_type,
-                samples=tuple(shifted_samples),
-                empty_cell_timestamps=speed_series.empty_cell_timestamps,
-            ),
-        },
-        history_truncated=csv_archive.history_truncated,
-        session_id=csv_archive.session_id,
-        history_revision=csv_archive.history_revision,
-        boundaries=csv_archive.boundaries,
-        total_rows=csv_archive.total_rows,
-    )
+    # 6. 归档时间戳偏移超精度容差 -> 必须失败。
     rep_time = verify_raw_acceptance(
-        window=frozen_window,
-        archive=shifted_archive,
+        window=clean_window,
+        archive=_clone_csv_archive_with(clean_csv_archive, shift_first_speed_ms=0.05),
         capture_profile=profile,
         channel_visibility=visibility,
         layout_before=layout_before,
         layout_after=layout_after,
-        config=common_cfg,
+        config=clean_cfg,
     )
     assert rep_time.software_verification_passed is False
+    assert "valid" not in rep_time.a2.quality_flags
     controls.append({"case": "timestamp_precision_violation", "rejected_as_expected": True})
+
+    # 7. 截断归档 history_truncated=True -> 必须使 A2 失败。
+    rep_trunc = verify_raw_acceptance(
+        window=clean_window,
+        archive=_clone_csv_archive_with(clean_csv_archive, history_truncated=True),
+        capture_profile=profile,
+        channel_visibility=visibility,
+        layout_before=layout_before,
+        layout_after=layout_after,
+        config=clean_cfg,
+    )
+    assert rep_trunc.a2.passed is False
+    assert "insufficient" in rep_trunc.a2.quality_flags
+    controls.append({"case": "history_truncated_rejected", "rejected_as_expected": True})
+
+    # 8. 会话标识不匹配 -> 必须使 A2 失败。
+    rep_sess = verify_raw_acceptance(
+        window=clean_window,
+        archive=_clone_csv_archive_with(clean_csv_archive, session_id="sess-mismatch"),
+        capture_profile=profile,
+        channel_visibility=visibility,
+        layout_before=layout_before,
+        layout_after=layout_after,
+        config=clean_cfg,
+    )
+    assert rep_sess.a2.passed is False
+    assert rep_sess.a2.session_id_match is False
+    assert "invalid" in rep_sess.a2.quality_flags
+    controls.append({"case": "session_id_mismatch_rejected", "rejected_as_expected": True})
+
+    # 9. Lab 侧含断点而 CSV 不携带断点元数据 -> 必须报边界证据不足不通过独立 A2。
+    rep_csv_gap = verify_raw_acceptance(
+        window=gap_window,
+        archive=gap_csv_archive,
+        capture_profile=profile,
+        channel_visibility=visibility,
+        layout_before=layout_before,
+        layout_after=layout_after,
+        config=RawComparisonConfig(
+            common_channels=("motor_speed", "hidden_curve_var"),
+            start_time=1735171200005.0,
+            end_time=1735171200051.0,
+        ),
+    )
+    assert rep_csv_gap.a2.passed is False
+    assert rep_csv_gap.a2.all_boundaries_preserved is False
+    assert "discontinuous" in rep_csv_gap.a2.quality_flags
+    assert "insufficient" in rep_csv_gap.a2.quality_flags
+    controls.append({"case": "csv_lacks_boundary_metadata_rejected", "rejected_as_expected": True})
 
     return controls
 
@@ -586,7 +654,7 @@ def _execute_live_loopback_session(
     descriptor: BridgeDescriptor,
     baseline_commit: str,
 ) -> dict[str, Any]:
-    """在已建立的本地回环上执行 A1/A2 实时订阅、冻结、独立归档核对与负例对照。"""
+    """在已建立的本地回环上执行 A1/A2 独立 CSV 核对、同源辅助对照与 9 组负例对照。"""
     layout_before = _capture_layout_snapshot(http_client, descriptor, harness)
     cap = check_realtime_capability(rpc_client)
     assert cap.realtime_supported is True
@@ -608,8 +676,13 @@ def _execute_live_loopback_session(
         assert replay_step.outcome.ok is True
         assert replay_step.retransmitted_batch_count >= 1
 
-        frozen = run.freeze_window(start_time=1735171200005.0, end_time=1735171200051.0)
-        pre_extra_counts = {cid: frozen.series[cid].sample_count for cid in frozen.series}
+        # 连续无断点区间（[5.0, 16.0] ms）：用于与独立 CSV 归档逐点核验。
+        clean_window = run.freeze_window(start_time=1735171200005.0, end_time=1735171200016.0)
+        # 含显式采样断点的完整区间（[5.0, 51.0] ms）：验证断点保留与同源辅助对照。
+        gap_window = run.freeze_window(start_time=1735171200005.0, end_time=1735171200051.0)
+        pre_extra_counts = {
+            cid: clean_window.series[cid].sample_count for cid in clean_window.series
+        }
 
         harness.control(
             {
@@ -624,18 +697,31 @@ def _execute_live_loopback_session(
             }
         )
         run.pull_available(max_pulls=4, timeout_ms=0)
-        post_extra_counts = {cid: frozen.series[cid].sample_count for cid in frozen.series}
+        post_extra_counts = {
+            cid: clean_window.series[cid].sample_count for cid in clean_window.series
+        }
         assert pre_extra_counts == post_extra_counts
 
         harness.control({"action": "flush_archive"})
-        csv_env = _call_public_bridge(
+        clean_csv_env = _call_public_bridge(
+            http_client,
+            descriptor,
+            "variables.exportCsv",
+            {"panelId": 1, "from": 1735171200005.0, "to": 1735171200016.0},
+        )
+        assert clean_csv_env.get("ok") is True, f"exportCsv 失败：{clean_csv_env}"
+        clean_csv_result = clean_csv_env["result"]
+        assert clean_csv_result["historyTruncated"] is False
+
+        gap_csv_env = _call_public_bridge(
             http_client,
             descriptor,
             "variables.exportCsv",
             {"panelId": 1, "from": 1735171200005.0, "to": 1735171200051.0},
         )
-        assert csv_env.get("ok") is True, f"exportCsv 失败：{csv_env}"
-        csv_result = csv_env["result"]
+        assert gap_csv_env.get("ok") is True
+        gap_csv_result = gap_csv_env["result"]
+        assert gap_csv_result["historyTruncated"] is False
 
         hq_env = _call_public_bridge(
             http_client,
@@ -648,24 +734,36 @@ def _execute_live_loopback_session(
             },
         )
         assert hq_env.get("ok") is True, f"lab.history.query 失败：{hq_env}"
+        assert hq_env["result"]["truncated"] is False
 
         visibility = {
             desc.channel.channel_id: desc.chart_visible for desc in source.channel_descriptors
         }
         profile = _build_loopback_profile(harness.ready_info, baseline_commit)
-        csv_archive = parse_upstream_csv_archive(
-            str(csv_result["csv"]),
-            source_ref="upstream://variables.exportCsv(panelId=1)",
+
+        clean_csv_archive = parse_upstream_csv_archive(
+            str(clean_csv_result["csv"]),
+            source_ref="upstream://variables.exportCsv(panelId=1,clean)",
             clock_source="host_monotonic_aligned",
             time_source_role="host_received",
             time_unit="ms",
             timestamp_precision=0.001,
-            history_truncated=bool(csv_result.get("historyTruncated", False)),
+            history_truncated=bool(clean_csv_result["historyTruncated"]),
+            session_id=source.session_id,
+        )
+        gap_csv_archive = parse_upstream_csv_archive(
+            str(gap_csv_result["csv"]),
+            source_ref="upstream://variables.exportCsv(panelId=1,gap)",
+            clock_source="host_monotonic_aligned",
+            time_source_role="host_received",
+            time_unit="ms",
+            timestamp_precision=0.001,
+            history_truncated=bool(gap_csv_result["historyTruncated"]),
             session_id=source.session_id,
         )
         csv_report = verify_raw_acceptance(
-            window=frozen,
-            archive=csv_archive,
+            window=clean_window,
+            archive=clean_csv_archive,
             capture_profile=profile,
             channel_visibility=visibility,
             layout_before=layout_before,
@@ -675,17 +773,18 @@ def _execute_live_loopback_session(
             config=RawComparisonConfig(
                 common_channels=("motor_speed", "hidden_curve_var"),
                 start_time=1735171200005.0,
-                end_time=1735171200051.0,
+                end_time=1735171200016.0,
             ),
         )
 
+        # lab.history.query 与 lab.pull 同源，仅作覆盖非图表隐藏通道与断点的辅助对照。
         hq_archive = parse_upstream_history_query_archive(
             hq_env,
             source_ref="upstream://lab.history.query",
-            timestamp_precision=1e-6,
+            timestamp_precision=0.001,
         )
-        hq_report = verify_raw_acceptance(
-            window=frozen,
+        hq_auxiliary_report = verify_raw_acceptance(
+            window=gap_window,
             archive=hq_archive,
             capture_profile=profile,
             channel_visibility=visibility,
@@ -705,8 +804,10 @@ def _execute_live_loopback_session(
             ),
         )
         negative_controls = _run_negative_controls(
-            frozen,
-            csv_archive,
+            clean_window,
+            clean_csv_archive,
+            gap_window,
+            gap_csv_archive,
             profile,
             visibility,
             layout_before,
@@ -714,7 +815,7 @@ def _execute_live_loopback_session(
         )
         return {
             "csv_report": csv_report,
-            "hq_report": hq_report,
+            "hq_auxiliary_report": hq_auxiliary_report,
             "negative_controls": negative_controls,
             "retransmit_count": run.stream.retransmit_count,
         }
@@ -727,7 +828,7 @@ def run_t13_loopback_verification(
     dev_dir: Path,
     base_dir: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """执行完整的 T13 上游开发副本无硬件回环与独立对照验证，返回 (json_dict, markdown)。"""
+    """执行完整的 T13 上游开发副本无硬件回环验证，返回 (json_dict, markdown)。"""
     manifest = json.loads(BASELINE_MANIFEST_PATH.read_text(encoding="utf-8"))
     baseline_commit = str(manifest["upstream_baseline_commit"])
     baseline_check = verify_baseline_identity(base_dir) if base_dir is not None else None
@@ -754,11 +855,18 @@ def run_t13_loopback_verification(
         )
 
     csv_report = outcome["csv_report"]
-    hq_report = outcome["hq_report"]
+    hq_aux = outcome["hq_auxiliary_report"]
     assert csv_report.software_verification_passed is True
+    assert csv_report.a2.independent_archive_verified is True
+    assert csv_report.a2.quality_flags == ("valid",)
     assert csv_report.hardware_verified is False
-    assert hq_report.software_verification_passed is True
-    assert hq_report.hardware_verified is False
+
+    assert hq_aux.a2.archive_independence == "same_source_auxiliary"
+    assert hq_aux.a2.independent_archive_verified is False
+    assert hq_aux.a2.point_comparison_passed is True
+    assert hq_aux.a2.all_boundaries_preserved is True
+    assert hq_aux.a2.passed is False
+    assert hq_aux.hardware_verified is False
 
     evidence_payload: dict[str, Any] = {
         "ticket": "v0.1-T13",
@@ -769,7 +877,12 @@ def run_t13_loopback_verification(
         "a1_hardware_status": csv_report.a1.hardware_status,
         "a2_hardware_status": csv_report.a2.hardware_status,
         "software_verification_passed": (
-            csv_report.software_verification_passed and hq_report.software_verification_passed
+            csv_report.software_verification_passed and hq_aux.a2.point_comparison_passed
+        ),
+        "independent_archive_scope": (
+            "variables.exportCsv 独立 CSV 归档仅覆盖图表监视通道（显示通道 motor_speed + "
+            "隐藏曲线 hidden_curve_var）；非图表隐藏通道 motor_current 与 fault_flag 仅有"
+            "同源 lab.history.query 辅助对照，尚未具备上游独立归档覆盖。"
         ),
         "real_credentials_used": False,
         "permissions_modified": False,
@@ -777,8 +890,8 @@ def run_t13_loopback_verification(
         "frozen_window_immutability_verified": True,
         "retransmit_idempotent_dedup_count": outcome["retransmit_count"],
         "baseline_identity": baseline_check,
-        "chart_csv_archive_verification": csv_report.to_dict(),
-        "history_query_all_channels_verification": hq_report.to_dict(),
+        "independent_chart_csv_verification": csv_report.to_dict(),
+        "same_source_history_query_auxiliary_check": hq_aux.to_dict(),
         "negative_controls": outcome["negative_controls"],
         "pending_real_hardware_items": list(csv_report.pending_real_hardware_items),
     }

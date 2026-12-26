@@ -1,14 +1,16 @@
 """上游公开原始归档解析器（不依赖上游私有二进制归档布局）。
 
 支持三种公开归档入口：
-1. EmberProbe 公开导出的 CSV（variables.exportCsv / Live Watch 导出 CSV）；
-2. Bridge 契约公开接口 lab.history.query 返回的 JSON 历史批次；
-3. EmberProbe Lab 标准 RecordedDataset JSON 录制文件。
+1. EmberProbe 公开导出的 CSV（variables.exportCsv / Live Watch 导出 CSV），属于独立上游归档；
+2. Bridge 契约公开接口 lab.history.query 返回的 JSON 历史批次，与 lab.pull 同源，仅作辅助对照；
+3. EmberProbe Lab 标准 RecordedDataset JSON 录制文件（默认辅助对照，
+   须独立来源证明且非自比方可独立核验）。
 """
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -22,6 +24,7 @@ from typing import Literal
 
 from emberlab.bridge_contract import CLOCK_SOURCE_ALLOWED_UNITS, CLOCK_SOURCE_ROLES
 from emberlab.data import (
+    Batch,
     RecordedDataset,
     SampleValue,
     SessionBoundary,
@@ -33,11 +36,17 @@ ArchiveSourceKind = Literal[
     "upstream_lab_history_query",
     "recorded_json",
 ]
+ArchiveIndependence = Literal[
+    "independent_upstream_export",
+    "same_source_auxiliary",
+    "self_comparison_rejected",
+]
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _HEADER_TYPED_RE = re.compile(r"^(?P<var>.+?)\s+\[(?P<vtype>[A-Za-z0-9_]+)\]$")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
 _ISO_FRACTION_RE = re.compile(r"\.(?P<frac>\d+)(?:Z|[+-]\d{2}:\d{2})$")
+_MAX_ISO_FRAC_DIGITS = 6
 
 
 def _validate_non_empty_str(value: object, label: str) -> str:
@@ -55,6 +64,19 @@ def _validate_finite_float(value: object, label: str) -> float:
     if not math.isfinite(numeric):
         raise ValueError(f"{label} 必须为有限数值：{value!r}")
     return numeric
+
+
+def _validate_archive_sample_value(value: object) -> SampleValue | None:
+    """校验归档样本原始值必须为 None、bool、int 或有限 float，拒绝字符串或非法对象。"""
+    if value is None:
+        return None
+    if isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"归档样本浮点值必须有限：{value!r}")
+        return value
+    raise ValueError(f"归档样本值必须为 bool、int、有限 float 或 None，实际为：{value!r}")
 
 
 def _validate_clock_contract(
@@ -80,6 +102,24 @@ def _validate_clock_contract(
     return cs, role, unit
 
 
+def _sha256_bytes(data: bytes) -> str:
+    """计算字节序列的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _defensible_float_precision(timestamps: Sequence[float], time_unit: str) -> float:
+    """基于样本时间戳量级推导可辩护的 IEEE-754 float64 时间精度下限，避免过度乐观声明。"""
+    max_abs = max((abs(ts) for ts in timestamps), default=0.0)
+    ulp_bound = math.ulp(max_abs) * 2.0 if max_abs > 0.0 else 0.0
+    if time_unit == "ms":
+        return max(0.001, ulp_bound) if max_abs >= 1e9 else max(1e-6, ulp_bound)
+    if time_unit == "s":
+        return max(1e-6, ulp_bound)
+    if time_unit == "us":
+        return max(1.0, ulp_bound) if max_abs >= 1e12 else max(1e-3, ulp_bound)
+    return max(1e-6, ulp_bound)
+
+
 @dataclass(frozen=True)
 class ArchiveSample:
     """独立原始归档中的单条通道样本记录，保留原始顺序与可追溯行号。"""
@@ -94,13 +134,15 @@ class ArchiveSample:
     def __post_init__(self) -> None:
         """校验时间戳、原始值类型与有效性组合。"""
         ts = _validate_finite_float(self.timestamp, "归档样本时间戳")
+        checked_val = _validate_archive_sample_value(self.value)
+        if not isinstance(self.valid, bool) or not isinstance(self.missing, bool):
+            raise ValueError("归档样本 valid 与 missing 必须为布尔值")
         if self.missing and self.valid:
             raise ValueError("归档缺失样本不能同时标记为 valid=True")
-        if self.valid and self.value is None:
+        if self.valid and checked_val is None:
             raise ValueError("归档有效样本必须携带非空值")
-        if isinstance(self.value, float) and not math.isfinite(self.value):
-            raise ValueError(f"归档样本浮点值必须有限：{self.value!r}")
         object.__setattr__(self, "timestamp", ts)
+        object.__setattr__(self, "value", checked_val)
 
 
 @dataclass(frozen=True)
@@ -153,9 +195,13 @@ class UpstreamRawArchive:
     history_revision: int | None = None
     boundaries: tuple[SessionBoundary, ...] = ()
     total_rows: int = 0
+    independence_kind: ArchiveIndependence = "same_source_auxiliary"
+    supports_boundaries: bool = False
+    content_sha256: str | None = None
+    independent_source_proof: str | None = None
 
     def __post_init__(self) -> None:
-        """校验时钟契约并冻结通道映射与边界元组。"""
+        """校验时钟契约、独立性约束并冻结通道映射与边界元组。"""
         cs, role, unit = _validate_clock_contract(
             self.clock_source,
             self.time_source_role,
@@ -164,6 +210,16 @@ class UpstreamRawArchive:
         object.__setattr__(self, "clock_source", cs)
         object.__setattr__(self, "time_source_role", role)
         object.__setattr__(self, "time_unit", unit)
+        if not isinstance(self.history_truncated, bool):
+            raise ValueError("history_truncated 必须为布尔值")
+        if not isinstance(self.supports_boundaries, bool):
+            raise ValueError("supports_boundaries 必须为布尔值")
+        if self.source_kind == "upstream_lab_history_query":
+            if self.independence_kind == "independent_upstream_export":
+                raise ValueError(
+                    "lab.history.query 与 lab.pull 同源（共享订阅缓冲），"
+                    "禁止标记为 independent_upstream_export"
+                )
         if self.timestamp_precision is not None:
             prec = _validate_finite_float(self.timestamp_precision, "timestamp_precision")
             if prec < 0.0:
@@ -179,23 +235,20 @@ class UpstreamRawArchive:
         variable: str,
         explicit_column: str | None = None,
     ) -> ArchiveChannelSeries | None:
-        """按显式映射或稳定变量名解析唯一归档列，遇多列歧义 fail-closed 报错。"""
+        """按显式映射或稳定变量名解析唯一归档列，任何别名/类型冲突均 fail-closed 报错。"""
         if explicit_column is not None:
             return self.channels.get(explicit_column)
-        if channel_id in self.channels:
-            return self.channels[channel_id]
-        if variable in self.channels:
-            return self.channels[variable]
 
-        matched = [
+        candidates = [
             series
             for series in self.channels.values()
-            if series.variable == variable or series.variable == channel_id
+            if series.archive_column in (variable, channel_id)
+            or series.variable in (variable, channel_id)
         ]
-        if len(matched) == 1:
-            return matched[0]
-        if len(matched) > 1:
-            cols = ", ".join(item.archive_column for item in matched)
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            cols = ", ".join(item.archive_column for item in candidates)
             raise ValueError(
                 f"通道 {channel_id}（variable={variable}）匹配到多个归档列（{cols}），"
                 "请在 channel_map 中显式指定对应列名"
@@ -220,7 +273,15 @@ def _parse_iso_timestamp_to_unit(
     text: str,
     time_unit: str,
 ) -> tuple[float, float]:
-    """解析 ISO-8601 UTC 时间戳并换算到目标时间单位，同时返回观测分辨率。"""
+    """按精确小数位解析 ISO-8601 UTC 时间戳并计算对应时间单位与观测分辨率，拒绝 >6 位小数。"""
+    frac_match = _ISO_FRACTION_RE.search(text)
+    frac_len = len(frac_match.group("frac")) if frac_match else 0
+    if frac_len > _MAX_ISO_FRAC_DIGITS:
+        raise ValueError(
+            f"ISO 时间戳小数位为 {frac_len} 位（超过微秒 6 位上限），"
+            f"禁止静默截断亚微秒精度：{text!r}"
+        )
+
     normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
@@ -229,16 +290,13 @@ def _parse_iso_timestamp_to_unit(
     delta = dt_utc - _EPOCH_UTC
     total_us = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
-    frac_match = _ISO_FRACTION_RE.search(text)
-    frac_len = len(frac_match.group("frac")) if frac_match else 0
-    observed_res_ms = 0.001 if frac_len > 3 else (1.0 if frac_len > 0 else 1000.0)
-
+    observed_res_ms = float(10.0 ** (3 - frac_len))
     if time_unit == "ms":
         return total_us / 1000.0, observed_res_ms
     if time_unit == "s":
-        return total_us / 1_000_000.0, observed_res_ms / 1000.0
+        return total_us / 1_000_000.0, observed_res_ms * 1e-3
     if time_unit == "us":
-        return float(total_us), observed_res_ms * 1000.0
+        return float(total_us), observed_res_ms * 1e3
     raise ValueError(f"ISO 时间戳不支持换算到未知时间单位：{time_unit}")
 
 
@@ -255,7 +313,7 @@ def _parse_csv_timestamp(
         try:
             return _parse_iso_timestamp_to_unit(text, time_unit)
         except ValueError as exc:
-            raise ValueError(f"CSV 第 {row_num} 行 ISO 时间戳非法：{text!r}") from exc
+            raise ValueError(f"CSV 第 {row_num} 行 ISO 时间戳非法：{exc}") from exc
     try:
         numeric = float(text)
     except ValueError as exc:
@@ -300,107 +358,6 @@ def _parse_csv_cell_value(
     return float_val, True, False
 
 
-def _default_csv_precision(time_unit: str, saw_iso: bool) -> float | None:
-    """按 EmberProbe sampleTime.js 公开微秒格式约定推导默认时间戳精度。"""
-    if not saw_iso:
-        return None
-    if time_unit == "ms":
-        return 0.001
-    if time_unit == "s":
-        return 1e-6
-    if time_unit == "us":
-        return 1.0
-    return None
-
-
-def parse_upstream_csv_archive(
-    csv_text: str,
-    *,
-    source_ref: str = "upstream://exportCsv",
-    clock_source: str = "host_monotonic_aligned",
-    time_source_role: str | None = None,
-    time_unit: str = "ms",
-    timestamp_precision: float | None = None,
-    history_truncated: bool = False,
-    session_id: str | None = None,
-    history_revision: int | None = None,
-    boundaries: Sequence[SessionBoundary] = (),
-) -> UpstreamRawArchive:
-    """解析 EmberProbe 公开导出的 CSV 原始归档，保留同时间戳多行与空单元格语义。"""
-    resolved_role = time_source_role or CLOCK_SOURCE_ROLES.get(clock_source, "host_received")
-    cs, role, unit = _validate_clock_contract(clock_source, resolved_role, time_unit)
-
-    cleaned_text = csv_text.lstrip("\ufeff")
-    reader = csv.reader(io.StringIO(cleaned_text))
-    header = next(reader, None)
-    if not header or len(header) < 2:
-        raise ValueError("CSV 原始归档必须至少包含 time 列与一个通道列")
-
-    first_col = header[0].strip().lstrip("\ufeff")
-    if first_col.lower() != "time":
-        raise ValueError(f"CSV 原始归档首列必须为 time，实际为：{first_col!r}")
-
-    col_specs: list[tuple[str, str, str | None]] = []
-    seen_cols: set[str] = set()
-    for raw_col in header[1:]:
-        col_name, var_name, vtype = _parse_header_column(raw_col)
-        if col_name in seen_cols:
-            raise ValueError(f"CSV 原始归档存在重复列名：{col_name!r}")
-        seen_cols.add(col_name)
-        col_specs.append((col_name, var_name, vtype))
-
-    samples_by_col: list[list[ArchiveSample]] = [[] for _ in col_specs]
-    empty_by_col: list[list[float]] = [[] for _ in col_specs]
-    saw_iso = False
-    observed_res: float | None = None
-    total_rows = 0
-
-    for row_num, row in enumerate(reader, start=2):
-        if not row or all(not cell.strip() for cell in row):
-            continue
-        if len(row) != len(header):
-            raise ValueError(
-                f"CSV 第 {row_num} 行列数（{len(row)}）与表头（{len(header)}）不一致"
-            )
-        ts, row_res = _parse_csv_timestamp(row[0], unit, row_num)
-        if row_res is not None:
-            saw_iso = True
-            observed_res = row_res if observed_res is None else min(observed_res, row_res)
-        total_rows += 1
-        _ingest_csv_row_cells(row[1:], col_specs, ts, row_num, samples_by_col, empty_by_col)
-
-    declared_prec = (
-        timestamp_precision
-        if timestamp_precision is not None
-        else _default_csv_precision(unit, saw_iso)
-    )
-    channels = {
-        col_name: ArchiveChannelSeries(
-            archive_column=col_name,
-            variable=var_name,
-            value_type=vtype,
-            samples=tuple(samples_by_col[idx]),
-            empty_cell_timestamps=tuple(empty_by_col[idx]),
-        )
-        for idx, (col_name, var_name, vtype) in enumerate(col_specs)
-    }
-    return UpstreamRawArchive(
-        source_kind="upstream_export_csv",
-        source_ref=source_ref,
-        clock_source=cs,
-        time_source_role=role,
-        time_unit=unit,
-        timestamp_precision=declared_prec,
-        observed_timestamp_precision=observed_res,
-        channels=channels,
-        history_truncated=bool(history_truncated),
-        session_id=session_id,
-        history_revision=history_revision,
-        boundaries=tuple(boundaries),
-        total_rows=total_rows,
-    )
-
-
 def _ingest_csv_row_cells(
     cells: Sequence[str],
     col_specs: Sequence[tuple[str, str, str | None]],
@@ -428,6 +385,108 @@ def _ingest_csv_row_cells(
         )
 
 
+def parse_upstream_csv_archive(
+    csv_text: str,
+    *,
+    source_ref: str = "upstream://exportCsv",
+    clock_source: str = "host_monotonic_aligned",
+    time_source_role: str | None = None,
+    time_unit: str = "ms",
+    timestamp_precision: float | None = None,
+    history_truncated: bool = False,
+    session_id: str | None = None,
+    history_revision: int | None = None,
+    boundaries: Sequence[SessionBoundary] = (),
+    content_sha256: str | None = None,
+) -> UpstreamRawArchive:
+    """解析 EmberProbe 公开导出的独立 CSV 原始归档。
+
+    兼容跳过纯空白行，但非空行列数与表头不符一律报错；ISO 时间戳按精确小数位计算最粗观测分辨率，
+    默认时间精度不优于实测最粗分辨率。
+    """
+    if not isinstance(history_truncated, bool):
+        raise ValueError("history_truncated 必须为布尔值")
+    resolved_role = time_source_role or CLOCK_SOURCE_ROLES.get(clock_source, "host_received")
+    cs, role, unit = _validate_clock_contract(clock_source, resolved_role, time_unit)
+
+    cleaned_text = csv_text.lstrip("\ufeff")
+    reader = csv.reader(io.StringIO(cleaned_text))
+    header = next(reader, None)
+    if not header or len(header) < 2:
+        raise ValueError("CSV 原始归档必须至少包含 time 列与一个通道列")
+
+    first_col = header[0].strip().lstrip("\ufeff")
+    if first_col.lower() != "time":
+        raise ValueError(f"CSV 原始归档首列必须为 time，实际为：{first_col!r}")
+
+    col_specs: list[tuple[str, str, str | None]] = []
+    seen_cols: set[str] = set()
+    for raw_col in header[1:]:
+        col_name, var_name, vtype = _parse_header_column(raw_col)
+        if col_name in seen_cols:
+            raise ValueError(f"CSV 原始归档存在重复列名：{col_name!r}")
+        seen_cols.add(col_name)
+        col_specs.append((col_name, var_name, vtype))
+
+    samples_by_col: list[list[ArchiveSample]] = [[] for _ in col_specs]
+    empty_by_col: list[list[float]] = [[] for _ in col_specs]
+    all_timestamps: list[float] = []
+    coarsest_iso_res: float | None = None
+    total_rows = 0
+
+    for row_num, row in enumerate(reader, start=2):
+        if not row or all(not cell.strip() for cell in row):
+            continue
+        if len(row) != len(header):
+            raise ValueError(
+                f"CSV 第 {row_num} 行列数（{len(row)}）与表头（{len(header)}）不一致"
+            )
+        ts, row_res = _parse_csv_timestamp(row[0], unit, row_num)
+        all_timestamps.append(ts)
+        if row_res is not None:
+            coarsest_iso_res = (
+                row_res if coarsest_iso_res is None else max(coarsest_iso_res, row_res)
+            )
+        total_rows += 1
+        _ingest_csv_row_cells(row[1:], col_specs, ts, row_num, samples_by_col, empty_by_col)
+
+    default_prec = (
+        coarsest_iso_res
+        if coarsest_iso_res is not None
+        else _defensible_float_precision(all_timestamps, unit)
+    )
+    declared_prec = timestamp_precision if timestamp_precision is not None else default_prec
+    channels = {
+        col_name: ArchiveChannelSeries(
+            archive_column=col_name,
+            variable=var_name,
+            value_type=vtype,
+            samples=tuple(samples_by_col[idx]),
+            empty_cell_timestamps=tuple(empty_by_col[idx]),
+        )
+        for idx, (col_name, var_name, vtype) in enumerate(col_specs)
+    }
+    digest = content_sha256 or _sha256_bytes(csv_text.encode("utf-8"))
+    return UpstreamRawArchive(
+        source_kind="upstream_export_csv",
+        source_ref=source_ref,
+        clock_source=cs,
+        time_source_role=role,
+        time_unit=unit,
+        timestamp_precision=declared_prec,
+        observed_timestamp_precision=coarsest_iso_res,
+        channels=channels,
+        history_truncated=history_truncated,
+        session_id=session_id,
+        history_revision=history_revision,
+        boundaries=tuple(boundaries),
+        total_rows=total_rows,
+        independence_kind="independent_upstream_export",
+        supports_boundaries=False,
+        content_sha256=digest,
+    )
+
+
 def load_upstream_csv_archive(
     path: Path | str,
     *,
@@ -443,7 +502,8 @@ def load_upstream_csv_archive(
     """从磁盘 UTF-8 文件读取并解析公开 CSV 原始归档。"""
     file_path = Path(path).expanduser().resolve()
     try:
-        raw_text = file_path.read_text(encoding="utf-8")
+        raw_bytes = file_path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"无法读取 CSV 原始归档（{file_path}）：{exc}") from exc
     return parse_upstream_csv_archive(
@@ -457,6 +517,7 @@ def load_upstream_csv_archive(
         session_id=session_id,
         history_revision=history_revision,
         boundaries=boundaries,
+        content_sha256=_sha256_bytes(raw_bytes),
     )
 
 
@@ -476,9 +537,10 @@ def _append_history_batch_samples(
     batch: Mapping[str, object],
     batch_idx: int,
     per_channel: dict[str, list[ArchiveSample]],
+    all_timestamps: list[float],
     boundaries: list[SessionBoundary],
 ) -> int:
-    """解析 lab.history.query 单批样本与断点边界并返回该批样本数。"""
+    """解析 lab.history.query 单批样本与断点边界并严格校验样本值类型。"""
     raw_samples = batch.get("samples")
     if not isinstance(raw_samples, list):
         raise ValueError(f"lab.history.query.batches[{batch_idx}] 缺少 samples 数组")
@@ -489,16 +551,18 @@ def _append_history_batch_samples(
             raise ValueError(f"batches[{batch_idx}].samples[{s_idx}] 必须为对象")
         cid = _validate_non_empty_str(item.get("channel_id"), "channel_id")
         ts = _validate_finite_float(item.get("timestamp"), "timestamp")
+        all_timestamps.append(ts)
         if first_ts is None:
             first_ts = ts
         valid = item.get("valid", True)
         missing = item.get("missing", False)
         if not isinstance(valid, bool) or not isinstance(missing, bool):
             raise ValueError(f"batches[{batch_idx}].samples[{s_idx}] valid/missing 必须为布尔值")
+        val = _validate_archive_sample_value(item.get("value"))
         per_channel.setdefault(cid, []).append(
             ArchiveSample(
                 timestamp=ts,
-                value=item.get("value"),  # type: ignore[arg-type]
+                value=val,
                 valid=valid,
                 missing=missing,
                 row_index=batch_idx + 1,
@@ -531,31 +595,45 @@ def parse_upstream_history_query_archive(
     *,
     source_ref: str = "upstream://lab.history.query",
     timestamp_precision: float | None = None,
+    content_sha256: str | None = None,
 ) -> UpstreamRawArchive:
-    """解析 Bridge 公开接口 lab.history.query 返回的独立原始历史批次。"""
+    """解析 Bridge 公开接口 lab.history.query 响应（与 lab.pull 同源，仅作辅助对照）。"""
     result = _extract_history_query_result(payload)
     clock_source = _validate_non_empty_str(result.get("clock_source"), "clock_source")
     role = _validate_non_empty_str(result.get("time_source_role"), "time_source_role")
     time_unit = _validate_non_empty_str(result.get("time_unit"), "time_unit")
     cs, resolved_role, unit = _validate_clock_contract(clock_source, role, time_unit)
 
+    raw_truncated = result.get("truncated", False)
+    if not isinstance(raw_truncated, bool):
+        raise ValueError(f"lab.history.query 的 truncated 必须为布尔值：{raw_truncated!r}")
+
     raw_batches = result.get("batches")
     if not isinstance(raw_batches, list):
         raise ValueError("lab.history.query 缺少 batches 数组")
 
     per_channel: dict[str, list[ArchiveSample]] = {}
+    all_timestamps: list[float] = []
     boundaries: list[SessionBoundary] = []
     total_rows = 0
     for idx, batch in enumerate(raw_batches):
         if not isinstance(batch, Mapping):
             raise ValueError(f"lab.history.query.batches[{idx}] 必须为对象")
-        total_rows += _append_history_batch_samples(batch, idx, per_channel, boundaries)
+        total_rows += _append_history_batch_samples(
+            batch,
+            idx,
+            per_channel,
+            all_timestamps,
+            boundaries,
+        )
 
     raw_rev = result.get("history_revision")
     rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
     raw_sess = result.get("session_id")
     sess_id = raw_sess.strip() if isinstance(raw_sess, str) and raw_sess.strip() else None
 
+    default_prec = _defensible_float_precision(all_timestamps, unit)
+    declared_prec = timestamp_precision if timestamp_precision is not None else default_prec
     channels = {
         cid: ArchiveChannelSeries(
             archive_column=cid,
@@ -565,20 +643,28 @@ def parse_upstream_history_query_archive(
         )
         for cid, items in per_channel.items()
     }
+    digest = content_sha256 or _sha256_bytes(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
     return UpstreamRawArchive(
         source_kind="upstream_lab_history_query",
         source_ref=source_ref,
         clock_source=cs,
         time_source_role=resolved_role,
         time_unit=unit,
-        timestamp_precision=timestamp_precision,
-        observed_timestamp_precision=None,
+        timestamp_precision=declared_prec,
+        observed_timestamp_precision=default_prec,
         channels=channels,
-        history_truncated=bool(result.get("truncated", False)),
+        history_truncated=raw_truncated,
         session_id=sess_id,
         history_revision=rev,
         boundaries=tuple(boundaries),
         total_rows=total_rows,
+        independence_kind="same_source_auxiliary",
+        supports_boundaries=True,
+        content_sha256=digest,
     )
 
 
@@ -587,10 +673,11 @@ def load_upstream_history_query_archive(
     *,
     timestamp_precision: float | None = None,
 ) -> UpstreamRawArchive:
-    """从磁盘 JSON 文件加载 lab.history.query 公开历史归档。"""
+    """从磁盘 JSON 文件加载 lab.history.query 辅助历史归档。"""
     file_path = Path(path).expanduser().resolve()
     try:
-        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        raw_bytes = file_path.read_bytes()
+        payload = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"无法读取 lab.history.query 归档（{file_path}）：{exc}") from exc
     if not isinstance(payload, dict):
@@ -599,21 +686,21 @@ def load_upstream_history_query_archive(
         payload,
         source_ref=str(file_path),
         timestamp_precision=timestamp_precision,
+        content_sha256=_sha256_bytes(raw_bytes),
     )
 
 
 def _append_dataset_batch_samples(
-    batch: object,
+    batch: Batch,
     batch_idx: int,
     per_channel: dict[str, list[ArchiveSample]],
+    all_timestamps: list[float],
     boundaries: list[SessionBoundary],
 ) -> int:
     """将 RecordedDataset 单个批次的样本与断点写入归档容器，返回样本条数。"""
-    from emberlab.data import Batch
-
-    assert isinstance(batch, Batch)
     first_ts: float | None = batch.samples[0].timestamp if batch.samples else None
     for sample in batch.samples:
+        all_timestamps.append(sample.timestamp)
         per_channel[sample.channel_id].append(
             ArchiveSample(
                 timestamp=sample.timestamp,
@@ -642,8 +729,12 @@ def archive_from_recorded_dataset(
     time_source_role: str | None = None,
     timestamp_precision: float | None = None,
     history_truncated: bool = False,
+    independent_source_proof: str | None = None,
+    content_sha256: str | None = None,
 ) -> UpstreamRawArchive:
-    """将标准 RecordedDataset 转换为公开原始归档视图用于独立逐点核对。"""
+    """将标准 RecordedDataset 转换为公开归档视图（默认辅助对照，须独立来源证明方可独立核验）。"""
+    if not isinstance(history_truncated, bool):
+        raise ValueError("history_truncated 必须为布尔值")
     role = time_source_role or CLOCK_SOURCE_ROLES.get(
         dataset.session.clock_source,
         "device_sampling",
@@ -654,6 +745,7 @@ def archive_from_recorded_dataset(
         dataset.session.time_unit,
     )
     per_channel: dict[str, list[ArchiveSample]] = {cid: [] for cid in dataset.channels}
+    all_timestamps: list[float] = []
     boundaries: list[SessionBoundary] = list(dataset.session.boundaries)
     seen_seqs: set[tuple[str | None, int]] = set()
     total_rows = 0
@@ -663,8 +755,16 @@ def archive_from_recorded_dataset(
         if dedup_key in seen_seqs:
             continue
         seen_seqs.add(dedup_key)
-        total_rows += _append_dataset_batch_samples(batch, b_idx, per_channel, boundaries)
+        total_rows += _append_dataset_batch_samples(
+            batch,
+            b_idx,
+            per_channel,
+            all_timestamps,
+            boundaries,
+        )
 
+    default_prec = _defensible_float_precision(all_timestamps, unit)
+    declared_prec = timestamp_precision if timestamp_precision is not None else default_prec
     channels = {
         cid: ArchiveChannelSeries(
             archive_column=cid,
@@ -674,20 +774,32 @@ def archive_from_recorded_dataset(
         )
         for cid, ch in dataset.channels.items()
     }
+    proof = (
+        independent_source_proof.strip()
+        if isinstance(independent_source_proof, str) and independent_source_proof.strip()
+        else None
+    )
+    independence: ArchiveIndependence = (
+        "independent_upstream_export" if proof is not None else "same_source_auxiliary"
+    )
     return UpstreamRawArchive(
         source_kind="recorded_json",
         source_ref=dataset.source_ref,
         clock_source=cs,
         time_source_role=resolved_role,
         time_unit=unit,
-        timestamp_precision=timestamp_precision,
-        observed_timestamp_precision=None,
+        timestamp_precision=declared_prec,
+        observed_timestamp_precision=default_prec,
         channels=channels,
-        history_truncated=bool(history_truncated),
+        history_truncated=history_truncated,
         session_id=dataset.session.session_id,
         history_revision=None,
         boundaries=tuple(boundaries),
         total_rows=total_rows,
+        independence_kind=independence,
+        supports_boundaries=True,
+        content_sha256=content_sha256,
+        independent_source_proof=proof,
     )
 
 
@@ -697,12 +809,20 @@ def load_upstream_recorded_archive(
     time_source_role: str | None = None,
     timestamp_precision: float | None = None,
     history_truncated: bool = False,
+    independent_source_proof: str | None = None,
 ) -> UpstreamRawArchive:
-    """从磁盘加载标准 RecordedDataset JSON 作为独立原始归档。"""
-    dataset = load_recording(path)
+    """从磁盘加载标准 RecordedDataset JSON 作为归档（保留文件 SHA-256 供自比检测）。"""
+    file_path = Path(path).expanduser().resolve()
+    try:
+        raw_bytes = file_path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"无法读取 RecordedDataset 归档（{file_path}）：{exc}") from exc
+    dataset = load_recording(file_path)
     return archive_from_recorded_dataset(
         dataset,
         time_source_role=time_source_role,
         timestamp_precision=timestamp_precision,
         history_truncated=history_truncated,
+        independent_source_proof=independent_source_proof,
+        content_sha256=_sha256_bytes(raw_bytes),
     )

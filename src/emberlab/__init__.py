@@ -227,6 +227,7 @@ from emberlab.pid_tuning import (
 from emberlab.project import InitResult, init_project
 from emberlab.raw_archive import (
     ArchiveChannelSeries,
+    ArchiveIndependence,
     ArchiveSample,
     ArchiveSourceKind,
     UpstreamRawArchive,
@@ -293,6 +294,7 @@ __all__ = [
     "AnchorRole",
     "AntiWindupMethod",
     "ArchiveChannelSeries",
+    "ArchiveIndependence",
     "ArchiveSample",
     "ArchiveSourceKind",
     "AuthorizationEvidence",

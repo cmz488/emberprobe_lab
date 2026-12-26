@@ -7,6 +7,7 @@
   "a1_hardware_status": "unverified",
   "a2_hardware_status": "unverified",
   "software_verification_passed": true,
+  "independent_archive_scope": "variables.exportCsv 独立 CSV 归档仅覆盖图表监视通道（显示通道 motor_speed + 隐藏曲线 hidden_curve_var）；非图表隐藏通道 motor_current 与 fault_flag 仅有同源 lab.history.query 辅助对照，尚未具备上游独立归档覆盖。",
   "real_credentials_used": false,
   "permissions_modified": false,
   "private_archive_layout_used": false,
@@ -18,10 +19,10 @@
     "verified_files_count": 14,
     "baseline_lacks_lab_routes": true
   },
-  "chart_csv_archive_verification": {
+  "independent_chart_csv_verification": {
     "ticket": "v0.1-T13",
     "issue": "#14",
-    "created_at": "2026-12-26T01:16:59.612574+00:00",
+    "created_at": "2026-12-26T01:39:06.634270+00:00",
     "evidence_origin": "local_dev_copy_loopback",
     "hardware_executed": false,
     "hardware_verified": false,
@@ -60,6 +61,7 @@
         "unchanged": true,
         "differences": []
       },
+      "visibility_matches_layout": true,
       "visible_channels": [
         "motor_speed"
       ],
@@ -75,89 +77,97 @@
           "channel_id": "motor_speed",
           "variable": "motor_speed",
           "chart_visible": true,
-          "sample_count": 6,
-          "valid_count": 6,
-          "distinct_timestamps": 5,
+          "sample_count": 4,
+          "valid_count": 4,
+          "distinct_timestamps": 3,
           "first_timestamp": 1735171200005.1255,
-          "last_timestamp": 1735171200050.75,
-          "effective_rate_hz": 109.59021393636489,
+          "last_timestamp": 1735171200015.25,
+          "effective_rate_hz": 296.3105859657584,
           "min_dt": 4.875,
-          "median_dt": 5.249755859375,
-          "max_dt": 30.25,
+          "median_dt": 5.062255859375,
+          "max_dt": 5.24951171875,
           "updated_continuously": true
         },
         "hidden_curve_var": {
           "channel_id": "hidden_curve_var",
           "variable": "hidden_curve_var",
           "chart_visible": false,
-          "sample_count": 6,
-          "valid_count": 6,
-          "distinct_timestamps": 5,
+          "sample_count": 4,
+          "valid_count": 4,
+          "distinct_timestamps": 3,
           "first_timestamp": 1735171200005.1255,
-          "last_timestamp": 1735171200050.75,
-          "effective_rate_hz": 109.59021393636489,
+          "last_timestamp": 1735171200015.25,
+          "effective_rate_hz": 296.3105859657584,
           "min_dt": 4.875,
-          "median_dt": 5.249755859375,
-          "max_dt": 30.25,
+          "median_dt": 5.062255859375,
+          "max_dt": 5.24951171875,
           "updated_continuously": true
         },
         "motor_current": {
           "channel_id": "motor_current",
           "variable": "motor_current",
           "chart_visible": false,
-          "sample_count": 6,
-          "valid_count": 6,
-          "distinct_timestamps": 5,
+          "sample_count": 4,
+          "valid_count": 4,
+          "distinct_timestamps": 3,
           "first_timestamp": 1735171200005.1255,
-          "last_timestamp": 1735171200050.75,
-          "effective_rate_hz": 109.59021393636489,
+          "last_timestamp": 1735171200015.25,
+          "effective_rate_hz": 296.3105859657584,
           "min_dt": 4.875,
-          "median_dt": 5.249755859375,
-          "max_dt": 30.25,
+          "median_dt": 5.062255859375,
+          "max_dt": 5.24951171875,
           "updated_continuously": true
         },
         "fault_flag": {
           "channel_id": "fault_flag",
           "variable": "fault_flag",
           "chart_visible": false,
-          "sample_count": 6,
-          "valid_count": 6,
-          "distinct_timestamps": 5,
+          "sample_count": 4,
+          "valid_count": 4,
+          "distinct_timestamps": 3,
           "first_timestamp": 1735171200005.1255,
-          "last_timestamp": 1735171200050.75,
-          "effective_rate_hz": 109.59021393636489,
+          "last_timestamp": 1735171200015.25,
+          "effective_rate_hz": 296.3105859657584,
           "min_dt": 4.875,
-          "median_dt": 5.249755859375,
-          "max_dt": 30.25,
+          "median_dt": 5.062255859375,
+          "max_dt": 5.24951171875,
           "updated_continuously": true
         }
       },
       "missing_metadata_fields": [
         "mcu",
         "sensor",
+        "probe",
         "firmware"
       ],
       "issues": []
     },
     "a2": {
       "passed": true,
+      "point_comparison_passed": true,
       "hardware_status": "unverified",
-      "frozen_snapshot_id": "win-d00948107348",
+      "archive_independence": "independent_upstream_export",
+      "independent_archive_verified": true,
+      "session_id_match": true,
+      "lab_session_id": "sess-live-1",
+      "archive_session_id": "sess-live-1",
+      "frozen_snapshot_id": "win-4208e55238f1",
       "common_time_range": [
         1735171200005.0,
-        1735171200051.0
+        1735171200016.0
       ],
       "time_source_match": true,
       "lab_clock_source": "host_monotonic_aligned",
       "lab_time_source_role": "host_received",
       "lab_time_unit": "ms",
       "archive_source_kind": "upstream_export_csv",
-      "archive_source_ref": "upstream://variables.exportCsv(panelId=1)",
+      "archive_source_ref": "upstream://variables.exportCsv(panelId=1,clean)",
       "archive_clock_source": "host_monotonic_aligned",
       "archive_time_source_role": "host_received",
       "archive_time_unit": "ms",
       "declared_time_precision": 0.001,
       "observed_time_precision": 0.001,
+      "precision_declaration_consistent": true,
       "effective_time_tol": 0.001,
       "history_truncated": false,
       "total_unexplained_drops": 0,
@@ -165,6 +175,7 @@
       "total_unexplained_extras": 0,
       "total_value_mismatches": 0,
       "total_validity_mismatches": 0,
+      "any_one_sided_edge_excluded": false,
       "all_same_timestamp_preserved": true,
       "all_time_precision_passed": true,
       "all_boundaries_preserved": true,
@@ -176,13 +187,18 @@
           "chart_visible": true,
           "value_type": "f32",
           "passed": true,
-          "lab_count": 6,
-          "archive_count": 6,
-          "matched_count": 6,
-          "lab_valid_count": 6,
+          "lab_count": 4,
+          "archive_count": 4,
+          "matched_count": 4,
+          "lab_valid_count": 4,
           "lab_missing_count": 0,
-          "archive_valid_count": 6,
+          "archive_valid_count": 4,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -198,24 +214,16 @@
           "value_mismatch_count": 0,
           "validity_mismatch_count": 0,
           "boundary_check": {
-            "lab_discontinuous_boundaries": [
-              {
-                "kind": "discontinuous",
-                "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
-                "reason": "backlog_dropped",
-                "batch_seq": 4
-              }
-            ],
+            "lab_discontinuous_boundaries": [],
             "archive_discontinuous_boundaries": [],
             "unmarked_gap_intervals": [],
             "preserved": true,
-            "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
-            ]
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
+            "notes": []
           },
           "quality_flags": [
-            "discontinuous"
+            "valid"
           ],
           "discrepancies": [],
           "notes": []
@@ -227,13 +235,18 @@
           "chart_visible": false,
           "value_type": "u32",
           "passed": true,
-          "lab_count": 6,
-          "archive_count": 6,
-          "matched_count": 6,
-          "lab_valid_count": 6,
+          "lab_count": 4,
+          "archive_count": 4,
+          "matched_count": 4,
+          "lab_valid_count": 4,
           "lab_missing_count": 0,
-          "archive_valid_count": 6,
+          "archive_valid_count": 4,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -249,31 +262,23 @@
           "value_mismatch_count": 0,
           "validity_mismatch_count": 0,
           "boundary_check": {
-            "lab_discontinuous_boundaries": [
-              {
-                "kind": "discontinuous",
-                "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
-                "reason": "backlog_dropped",
-                "batch_seq": 4
-              }
-            ],
+            "lab_discontinuous_boundaries": [],
             "archive_discontinuous_boundaries": [],
             "unmarked_gap_intervals": [],
             "preserved": true,
-            "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
-            ]
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
+            "notes": []
           },
           "quality_flags": [
-            "discontinuous"
+            "valid"
           ],
           "discrepancies": [],
           "notes": []
         }
       },
       "quality_flags": [
-        "discontinuous"
+        "valid"
       ],
       "issues": []
     },
@@ -283,15 +288,15 @@
       "尚未在真实硬件连续采样会话下完成 A2（冻结共同区间与上游原始归档逐点一致、零未解释丢样）实机签收。"
     ]
   },
-  "history_query_all_channels_verification": {
+  "same_source_history_query_auxiliary_check": {
     "ticket": "v0.1-T13",
     "issue": "#14",
-    "created_at": "2026-12-26T01:16:59.613300+00:00",
+    "created_at": "2026-12-26T01:39:06.634710+00:00",
     "evidence_origin": "local_dev_copy_loopback",
     "hardware_executed": false,
     "hardware_verified": false,
-    "software_verification_passed": true,
-    "overall_status": "software_verified_hardware_unverified",
+    "software_verification_passed": false,
+    "overall_status": "failed",
     "capture_profile": {
       "evidence_origin": "local_dev_copy_loopback",
       "mcu": null,
@@ -325,6 +330,7 @@
         "unchanged": true,
         "differences": []
       },
+      "visibility_matches_layout": true,
       "visible_channels": [
         "motor_speed"
       ],
@@ -400,14 +406,21 @@
       "missing_metadata_fields": [
         "mcu",
         "sensor",
+        "probe",
         "firmware"
       ],
       "issues": []
     },
     "a2": {
-      "passed": true,
+      "passed": false,
+      "point_comparison_passed": true,
       "hardware_status": "unverified",
-      "frozen_snapshot_id": "win-d00948107348",
+      "archive_independence": "same_source_auxiliary",
+      "independent_archive_verified": false,
+      "session_id_match": true,
+      "lab_session_id": "sess-live-1",
+      "archive_session_id": "sess-live-1",
+      "frozen_snapshot_id": "win-79629f1f03ed",
       "common_time_range": [
         1735171200005.0,
         1735171200051.0
@@ -421,15 +434,17 @@
       "archive_clock_source": "host_monotonic_aligned",
       "archive_time_source_role": "host_received",
       "archive_time_unit": "ms",
-      "declared_time_precision": 1e-06,
-      "observed_time_precision": null,
-      "effective_time_tol": 1e-06,
+      "declared_time_precision": 0.001,
+      "observed_time_precision": 0.001,
+      "precision_declaration_consistent": true,
+      "effective_time_tol": 0.001,
       "history_truncated": false,
       "total_unexplained_drops": 0,
       "total_explained_drops": 0,
       "total_unexplained_extras": 0,
       "total_value_mismatches": 0,
       "total_validity_mismatches": 0,
+      "any_one_sided_edge_excluded": false,
       "all_same_timestamp_preserved": true,
       "all_time_precision_passed": true,
       "all_boundaries_preserved": true,
@@ -448,6 +463,11 @@
           "lab_missing_count": 0,
           "archive_valid_count": 6,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -467,7 +487,7 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
@@ -476,15 +496,17 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
             ],
             "unmarked_gap_intervals": [],
             "preserved": true,
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
             "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
+              "双方共 1 条断点边界在 kind/时间/reason 上逐条一致。"
             ]
           },
           "quality_flags": [
@@ -507,6 +529,11 @@
           "lab_missing_count": 0,
           "archive_valid_count": 6,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -526,7 +553,7 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
@@ -535,15 +562,17 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
             ],
             "unmarked_gap_intervals": [],
             "preserved": true,
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
             "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
+              "双方共 1 条断点边界在 kind/时间/reason 上逐条一致。"
             ]
           },
           "quality_flags": [
@@ -566,6 +595,11 @@
           "lab_missing_count": 0,
           "archive_valid_count": 6,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -585,7 +619,7 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
@@ -594,15 +628,17 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
             ],
             "unmarked_gap_intervals": [],
             "preserved": true,
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
             "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
+              "双方共 1 条断点边界在 kind/时间/reason 上逐条一致。"
             ]
           },
           "quality_flags": [
@@ -625,6 +661,11 @@
           "lab_missing_count": 0,
           "archive_valid_count": 6,
           "archive_missing_count": 0,
+          "lab_excluded_before_count": 0,
+          "lab_excluded_after_count": 0,
+          "archive_excluded_before_count": 0,
+          "archive_excluded_after_count": 0,
+          "one_sided_edge_excluded": false,
           "same_timestamp_groups_lab": 1,
           "same_timestamp_groups_archive": 1,
           "same_timestamp_samples_lab": 2,
@@ -644,7 +685,7 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
@@ -653,15 +694,17 @@
               {
                 "kind": "discontinuous",
                 "timestamp": 1735171200045.5,
-                "received_at": 1798247819596.0,
+                "received_at": 1798249146621.0,
                 "reason": "backlog_dropped",
                 "batch_seq": 4
               }
             ],
             "unmarked_gap_intervals": [],
             "preserved": true,
+            "archive_lacks_boundary_metadata": false,
+            "boundary_mismatch_count": 0,
             "notes": [
-              "Lab 冻结窗口完整保留 1 条断点/边界记录，未做静默拼接。"
+              "双方共 1 条断点边界在 kind/时间/reason 上逐条一致。"
             ]
           },
           "quality_flags": [
@@ -672,9 +715,12 @@
         }
       },
       "quality_flags": [
-        "discontinuous"
+        "discontinuous",
+        "insufficient"
       ],
-      "issues": []
+      "issues": [
+        "lab.history.query 与 lab.pull 共享订阅缓冲，仅作同源辅助对照，不得作为独立原始归档通过 A2。"
+      ]
     },
     "pending_real_hardware_items": [
       "尚未取得真实 MCU 与普通传感器（如温度/编码器/电流等）的成对实机采样与上游独立归档导出。",
@@ -705,6 +751,18 @@
     },
     {
       "case": "timestamp_precision_violation",
+      "rejected_as_expected": true
+    },
+    {
+      "case": "history_truncated_rejected",
+      "rejected_as_expected": true
+    },
+    {
+      "case": "session_id_mismatch_rejected",
+      "rejected_as_expected": true
+    },
+    {
+      "case": "csv_lacks_boundary_metadata_rejected",
       "rejected_as_expected": true
     }
   ],

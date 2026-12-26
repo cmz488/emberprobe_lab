@@ -1,13 +1,15 @@
 """A1/A2 真机原始样本核对、冻结共同区间逐点对照与实测资料包入口（v0.1 T13）。
 
 仅执行只读分析与核对，不调用任何硬件设备、不配置采样、不修改图表布局或写入 MCU。
-缺少真实 MCU 与普通传感器成对证据时明确标记 hardware_verified = False 与未验证项，
-绝不以无硬件回环或离线夹具冒充真机验收通过。
+缺少真实 MCU 与普通传感器成对证据、或缺少上游独立原始归档时，明确标记
+hardware_verified = False，绝不以无硬件回环、同源缓存或离线夹具冒充真机验收通过。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,13 +31,14 @@ from emberlab.data import (
 )
 from emberlab.raw_archive import (
     ArchiveChannelSeries,
+    ArchiveIndependence,
     ArchiveSourceKind,
     UpstreamRawArchive,
     load_upstream_csv_archive,
     load_upstream_history_query_archive,
     load_upstream_recorded_archive,
 )
-from emberlab.window import ChannelSeries, DataStream, Window, merge_quality_flags
+from emberlab.window import ChannelSeries, DataStream, Window
 
 VERIFICATION_BUNDLE_SCHEMA_VERSION = 1
 
@@ -55,6 +58,7 @@ DiscrepancyKind = Literal[
     "explained_boundary_drop",
     "unexplained_extra",
     "archive_truncated_extra",
+    "unexplained_edge_exclusion",
     "value_mismatch",
     "time_precision_exceeded",
     "validity_mismatch",
@@ -63,6 +67,13 @@ DiscrepancyKind = Literal[
 ]
 
 _TIME_UNIT_TO_SECONDS = {"s": 1.0, "ms": 1e-3, "us": 1e-6}
+_CANONICAL_ERROR_FLAGS: tuple[QualityFlag, ...] = (
+    "missing",
+    "discontinuous",
+    "stale",
+    "insufficient",
+    "invalid",
+)
 _PLACEHOLDER_MARKERS = frozenset(
     {
         "unknown",
@@ -113,6 +124,30 @@ def _clean_optional_str(value: object) -> str | None:
     return cleaned if cleaned else None
 
 
+def _require_strict_bool(value: object, label: str) -> bool:
+    """严格校验布尔类型，拒绝字符串 'false' 或整数静默强转。"""
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} 必须为严格布尔值（true/false），实际为：{value!r}")
+    return value
+
+
+def _require_strict_int(value: object, label: str) -> int:
+    """严格校验非布尔整数。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} 必须为整数，实际为：{value!r}")
+    return value
+
+
+def _require_strict_float(value: object, label: str) -> float:
+    """严格校验非布尔有限数值并返回 float。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} 必须为有限数值，实际为：{value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} 必须为有限数值，实际为：{value!r}")
+    return numeric
+
+
 def _is_placeholder_text(value: str | None) -> bool:
     """检测元数据文本是否为空或明显占位/合成标识。"""
     if value is None:
@@ -124,6 +159,19 @@ def _is_placeholder_text(value: str | None) -> bool:
     if lower in _PLACEHOLDER_MARKERS:
         return True
     return any(tag in lower for tag in ("synthetic", "fixture", "placeholder", "dummy"))
+
+
+def _finalize_quality_flags(
+    flags: Sequence[QualityFlag],
+    *,
+    allow_valid: bool,
+) -> tuple[QualityFlag, ...]:
+    """按契约顺序去重质量标记：失败场景绝不含 valid 且永不返回空元组。"""
+    seen = {flag for flag in flags if flag != "valid"}
+    ordered = tuple(flag for flag in _CANONICAL_ERROR_FLAGS if flag in seen)
+    if ordered:
+        return ordered
+    return ("valid",) if allow_valid else ("invalid",)
 
 
 @dataclass(frozen=True)
@@ -178,7 +226,7 @@ class SamplingConditionRecord:
 
 @dataclass(frozen=True)
 class HardwareCaptureProfile:
-    """A1 所需的 MCU、普通传感器、固件、上游构建与采样条件档案。"""
+    """A1 所需的 MCU、普通传感器、探针、固件、上游构建与采样条件完整档案。"""
 
     evidence_origin: EvidenceOrigin
     mcu: str | None
@@ -189,19 +237,39 @@ class HardwareCaptureProfile:
     sampling_conditions: SamplingConditionRecord
 
     def missing_real_hardware_fields(self) -> tuple[str, ...]:
-        """核验真机验收必备元数据缺项或占位值，返回缺失字段列表。"""
-        checks = (
+        """按实测资料包规范核验全部 14 项真机必填元数据与占位值，返回缺失字段列表。"""
+        text_checks = (
             ("mcu", self.mcu),
             ("sensor", self.sensor),
+            ("probe", self.probe),
             ("firmware", self.firmware),
+            ("upstream_build.repo", self.upstream_build.repo),
             ("upstream_build.baseline_commit", self.upstream_build.baseline_commit),
             ("upstream_build.version_label", self.upstream_build.version_label),
+            ("upstream_build.patch_or_commit", self.upstream_build.patch_or_commit),
+            (
+                "upstream_build.diff_from_official_release",
+                self.upstream_build.diff_from_official_release,
+            ),
             (
                 "sampling_conditions.operating_condition",
                 self.sampling_conditions.operating_condition,
             ),
+            ("sampling_conditions.host_os", self.sampling_conditions.host_os),
+            ("sampling_conditions.vscode_version", self.sampling_conditions.vscode_version),
+            ("sampling_conditions.emberlab_version", self.sampling_conditions.emberlab_version),
         )
-        return tuple(name for name, val in checks if _is_placeholder_text(val))
+        missing = [name for name, val in text_checks if _is_placeholder_text(val)]
+        interval = self.sampling_conditions.configured_interval_ms
+        interval_ok = (
+            isinstance(interval, (int, float))
+            and not isinstance(interval, bool)
+            and math.isfinite(float(interval))
+            and float(interval) > 0.0
+        )
+        if not interval_ok:
+            missing.append("sampling_conditions.configured_interval_ms")
+        return tuple(missing)
 
     def to_dict(self) -> dict[str, object]:
         """导出可 JSON 序列化的采集环境与工况档案。"""
@@ -227,15 +295,18 @@ class ChartLayoutSnapshot:
     curve_visibility: Mapping[str, bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """冻结面板、监视列表与曲线显隐映射。"""
-        object.__setattr__(self, "panel_ids", tuple(int(pid) for pid in self.panel_ids))
+        """严格校验并冻结面板、监视列表与曲线显隐映射。"""
+        pids = tuple(_require_strict_int(pid, "panel_ids[]") for pid in self.panel_ids)
+        if self.focused_panel_id is not None:
+            _require_strict_int(self.focused_panel_id, "focused_panel_id")
+        checked_vis = {
+            str(k): _require_strict_bool(v, f"curve_visibility[{k!r}]")
+            for k, v in self.curve_visibility.items()
+        }
+        object.__setattr__(self, "panel_ids", pids)
         object.__setattr__(self, "chart_watch_names", tuple(self.chart_watch_names))
         object.__setattr__(self, "sidebar_watch_names", tuple(self.sidebar_watch_names))
-        object.__setattr__(
-            self,
-            "curve_visibility",
-            MappingProxyType({str(k): bool(v) for k, v in self.curve_visibility.items()}),
-        )
+        object.__setattr__(self, "curve_visibility", MappingProxyType(checked_vis))
 
     def to_dict(self) -> dict[str, object]:
         """导出可 JSON 序列化的图表布局快照。"""
@@ -295,11 +366,16 @@ class RawComparisonConfig:
             "channel_map",
             MappingProxyType({str(k): str(v) for k, v in self.channel_map.items()}),
         )
+        _require_strict_float(self.value_abs_tol, "value_abs_tol")
+        _require_strict_float(self.value_rel_tol, "value_rel_tol")
         if self.value_abs_tol < 0 or self.value_rel_tol < 0:
             raise ValueError("value_abs_tol 与 value_rel_tol 不能为负数")
-        if self.time_tol is not None and self.time_tol < 0:
-            raise ValueError("time_tol 不能为负数")
-        if self.min_updates_per_channel < 1:
+        if self.time_tol is not None:
+            tol = _require_strict_float(self.time_tol, "time_tol")
+            if tol < 0:
+                raise ValueError("time_tol 不能为负数")
+        min_upd = _require_strict_int(self.min_updates_per_channel, "min_updates_per_channel")
+        if min_upd < 1:
             raise ValueError("min_updates_per_channel 必须 >= 1")
         if self.start_time is not None and self.end_time is not None:
             if self.start_time > self.end_time:
@@ -345,12 +421,13 @@ class ChannelContinuityMetrics:
 
 @dataclass(frozen=True)
 class A1VerificationResult:
-    """A1 实机接入核验结果（显示/隐藏通道持续更新、布局不变与环境档案）。"""
+    """A1 实机接入核验结果（显示/隐藏通道持续更新、布局一致性交叉核验与环境档案）。"""
 
     passed: bool
     hardware_status: HardwareAcceptanceStatus
     independent_of_chart_ui: bool
     layout_diff: LayoutDiffResult
+    visibility_matches_layout: bool
     visible_channels: tuple[str, ...]
     hidden_channels: tuple[str, ...]
     visible_channels_updated: bool
@@ -370,6 +447,7 @@ class A1VerificationResult:
             "hardware_status": self.hardware_status,
             "independent_of_chart_ui": self.independent_of_chart_ui,
             "layout_diff": self.layout_diff.to_dict(),
+            "visibility_matches_layout": self.visibility_matches_layout,
             "visible_channels": list(self.visible_channels),
             "hidden_channels": list(self.hidden_channels),
             "visible_channels_updated": self.visible_channels_updated,
@@ -413,12 +491,14 @@ class SampleDiscrepancy:
 
 @dataclass(frozen=True)
 class ChannelBoundaryCheck:
-    """单通道断点边界与大间隔未标记缺口核验摘要。"""
+    """单通道断点逐条对照、归档断点支持度与未标记大间隔核验摘要。"""
 
     lab_discontinuous_boundaries: tuple[SessionBoundary, ...]
     archive_discontinuous_boundaries: tuple[SessionBoundary, ...]
     unmarked_gap_intervals: tuple[tuple[float, float], ...]
     preserved: bool
+    archive_lacks_boundary_metadata: bool = False
+    boundary_mismatch_count: int = 0
     notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -432,13 +512,15 @@ class ChannelBoundaryCheck:
             ],
             "unmarked_gap_intervals": [list(pair) for pair in self.unmarked_gap_intervals],
             "preserved": self.preserved,
+            "archive_lacks_boundary_metadata": self.archive_lacks_boundary_metadata,
+            "boundary_mismatch_count": self.boundary_mismatch_count,
             "notes": list(self.notes),
         }
 
 
 @dataclass(frozen=True)
 class ChannelComparisonResult:
-    """单通道冻结窗口与上游独立原始归档逐点对照结果。"""
+    """单通道冻结窗口与上游公开原始归档逐点对照结果。"""
 
     channel_id: str
     variable: str
@@ -453,6 +535,11 @@ class ChannelComparisonResult:
     lab_missing_count: int
     archive_valid_count: int
     archive_missing_count: int
+    lab_excluded_before_count: int
+    lab_excluded_after_count: int
+    archive_excluded_before_count: int
+    archive_excluded_after_count: int
+    one_sided_edge_excluded: bool
     same_timestamp_groups_lab: int
     same_timestamp_groups_archive: int
     same_timestamp_samples_lab: int
@@ -488,6 +575,11 @@ class ChannelComparisonResult:
             "lab_missing_count": self.lab_missing_count,
             "archive_valid_count": self.archive_valid_count,
             "archive_missing_count": self.archive_missing_count,
+            "lab_excluded_before_count": self.lab_excluded_before_count,
+            "lab_excluded_after_count": self.lab_excluded_after_count,
+            "archive_excluded_before_count": self.archive_excluded_before_count,
+            "archive_excluded_after_count": self.archive_excluded_after_count,
+            "one_sided_edge_excluded": self.one_sided_edge_excluded,
             "same_timestamp_groups_lab": self.same_timestamp_groups_lab,
             "same_timestamp_groups_archive": self.same_timestamp_groups_archive,
             "same_timestamp_samples_lab": self.same_timestamp_samples_lab,
@@ -511,10 +603,16 @@ class ChannelComparisonResult:
 
 @dataclass(frozen=True)
 class A2VerificationResult:
-    """A2 原始数据逐点核对结果（共同冻结区间、时间精度、同时间戳与未解释丢样门禁）。"""
+    """A2 原始数据逐点核对结果（独立归档门禁、会话一致、截断拒收、边界与质量标记）。"""
 
     passed: bool
+    point_comparison_passed: bool
     hardware_status: HardwareAcceptanceStatus
+    archive_independence: ArchiveIndependence
+    independent_archive_verified: bool
+    session_id_match: bool
+    lab_session_id: str
+    archive_session_id: str | None
     frozen_snapshot_id: str
     common_time_range: tuple[float, float] | None
     time_source_match: bool
@@ -528,6 +626,7 @@ class A2VerificationResult:
     archive_time_unit: str
     declared_time_precision: float | None
     observed_time_precision: float | None
+    precision_declaration_consistent: bool
     effective_time_tol: float
     history_truncated: bool
     total_unexplained_drops: int
@@ -535,6 +634,7 @@ class A2VerificationResult:
     total_unexplained_extras: int
     total_value_mismatches: int
     total_validity_mismatches: int
+    any_one_sided_edge_excluded: bool
     all_same_timestamp_preserved: bool
     all_time_precision_passed: bool
     all_boundaries_preserved: bool
@@ -550,7 +650,13 @@ class A2VerificationResult:
         """导出可 JSON 序列化的 A2 核对报告。"""
         return {
             "passed": self.passed,
+            "point_comparison_passed": self.point_comparison_passed,
             "hardware_status": self.hardware_status,
+            "archive_independence": self.archive_independence,
+            "independent_archive_verified": self.independent_archive_verified,
+            "session_id_match": self.session_id_match,
+            "lab_session_id": self.lab_session_id,
+            "archive_session_id": self.archive_session_id,
             "frozen_snapshot_id": self.frozen_snapshot_id,
             "common_time_range": (
                 list(self.common_time_range) if self.common_time_range is not None else None
@@ -566,6 +672,7 @@ class A2VerificationResult:
             "archive_time_unit": self.archive_time_unit,
             "declared_time_precision": self.declared_time_precision,
             "observed_time_precision": self.observed_time_precision,
+            "precision_declaration_consistent": self.precision_declaration_consistent,
             "effective_time_tol": self.effective_time_tol,
             "history_truncated": self.history_truncated,
             "total_unexplained_drops": self.total_unexplained_drops,
@@ -573,6 +680,7 @@ class A2VerificationResult:
             "total_unexplained_extras": self.total_unexplained_extras,
             "total_value_mismatches": self.total_value_mismatches,
             "total_validity_mismatches": self.total_validity_mismatches,
+            "any_one_sided_edge_excluded": self.any_one_sided_edge_excluded,
             "all_same_timestamp_preserved": self.all_same_timestamp_preserved,
             "all_time_precision_passed": self.all_time_precision_passed,
             "all_boundaries_preserved": self.all_boundaries_preserved,
@@ -619,12 +727,14 @@ class RawAcceptanceReport:
 
 @dataclass(frozen=True)
 class RawVerificationBundle:
-    """可复用的实测资料包，供离线复核真实硬件导出或无硬件回环产物。"""
+    """可复用的实测资料包，保留 Lab 记录路径与内容摘要以供自比与独立性核验。"""
 
     bundle_id: str
     bundle_path: Path
     capture_profile: HardwareCaptureProfile
     lab_stream: DataStream
+    lab_recording_path: Path
+    lab_content_sha256: str
     channel_visibility: Mapping[str, bool]
     independent_of_chart_ui: bool
     lab_time_source_role: str
@@ -662,6 +772,61 @@ def check_chart_layout_invariance(
             f"{dict(before.curve_visibility)} -> {dict(after.curve_visibility)}"
         )
     return LayoutDiffResult(unchanged=not diffs, differences=tuple(diffs))
+
+
+def _derive_expected_layout_visibility(
+    channel_id: str,
+    variable: str,
+    layout: ChartLayoutSnapshot,
+) -> tuple[bool | None, str | None]:
+    """按图表布局快照推导通道实际可见性，并在 channel_id 与 variable 别名碰撞时报错。"""
+    watch_set = set(layout.chart_watch_names)
+    matches = [name for name in dict.fromkeys((variable, channel_id)) if name in watch_set]
+    if len(matches) > 1:
+        return (
+            None,
+            f"通道 {channel_id} 与变量 {variable} 在图表监视列表中存在别名碰撞（{matches}）。",
+        )
+    if not matches:
+        return False, None
+    matched_name = matches[0]
+    hidden_in_chart = bool(layout.curve_visibility.get(matched_name, False))
+    return (not hidden_in_chart), None
+
+
+def _cross_check_a1_visibility(
+    window: Window,
+    channel_visibility: Mapping[str, bool],
+    layout: ChartLayoutSnapshot,
+) -> tuple[bool, list[str]]:
+    """交叉校验 channel_visibility 声明、窗口通道集合与图表布局快照的一致性。"""
+    issues: list[str] = []
+    unknown_keys = [cid for cid in channel_visibility if cid not in window.series]
+    if unknown_keys:
+        issues.append(f"channel_visibility 包含窗口不存在的通道：{', '.join(unknown_keys)}。")
+
+    for cid, series in window.series.items():
+        if cid not in channel_visibility:
+            issues.append(f"窗口通道 {cid} 缺少显式 channel_visibility 声明。")
+            continue
+        declared = channel_visibility[cid]
+        if not isinstance(declared, bool):
+            issues.append(f"通道 {cid} 的 channel_visibility 必须为布尔值。")
+            continue
+        expected, collision_err = _derive_expected_layout_visibility(
+            cid,
+            series.channel.variable,
+            layout,
+        )
+        if collision_err is not None:
+            issues.append(collision_err)
+            continue
+        if declared is not expected:
+            issues.append(
+                f"通道 {cid}（variable={series.channel.variable}）声明的可见性为 {declared}，"
+                f"与图表布局快照推导的 {expected} 不一致。"
+            )
+    return (not issues), issues
 
 
 def _compute_channel_continuity(
@@ -721,13 +886,20 @@ def verify_a1_continuity(
     independent_of_chart_ui: bool = True,
     min_updates_per_channel: int = 2,
 ) -> A1VerificationResult:
-    """核验 A1：显示与隐藏通道同时持续更新、图表布局不变、环境档案齐全。"""
+    """核验 A1：显示与隐藏通道同时持续更新、布局不变且与可见性声明一致、环境档案齐全。"""
     layout_diff = check_chart_layout_invariance(layout_before, layout_after)
+    vis_matches_layout, vis_issues = _cross_check_a1_visibility(
+        window,
+        channel_visibility,
+        layout_before,
+    )
+
     issues: list[str] = []
     if not independent_of_chart_ui:
         issues.append("订阅未声明 independent_of_chart_ui=true，不满足独立消费者契约。")
     if not layout_diff.unchanged:
         issues.extend(f"图表布局被修改：{diff}" for diff in layout_diff.differences)
+    issues.extend(vis_issues)
 
     visible_ids: list[str] = []
     hidden_ids: list[str] = []
@@ -764,7 +936,13 @@ def verify_a1_continuity(
         metrics_map[cid].updated_continuously for cid in hidden_ids
     )
     missing_fields = capture_profile.missing_real_hardware_fields()
-    software_passed = independent_of_chart_ui and layout_diff.unchanged and visible_ok and hidden_ok
+    software_passed = (
+        independent_of_chart_ui
+        and layout_diff.unchanged
+        and vis_matches_layout
+        and visible_ok
+        and hidden_ok
+    )
 
     if capture_profile.evidence_origin != "real_hardware_paired":
         hw_status: HardwareAcceptanceStatus = "unverified"
@@ -780,6 +958,7 @@ def verify_a1_continuity(
         hardware_status=hw_status,
         independent_of_chart_ui=independent_of_chart_ui,
         layout_diff=layout_diff,
+        visibility_matches_layout=vis_matches_layout,
         visible_channels=tuple(visible_ids),
         hidden_channels=tuple(hidden_ids),
         visible_channels_updated=visible_ok,
@@ -823,15 +1002,8 @@ def _extract_lab_points(series: ChannelSeries) -> list[_NormalizedPoint]:
     ]
 
 
-def _slice_archive_points(
-    archive_series: ArchiveChannelSeries,
-    start_time: float,
-    end_time: float,
-    boundary_tol: float,
-) -> list[_NormalizedPoint]:
-    """在闭区间 [start_time, end_time]（兼容端点的精度舍入容差）截取归档样本。"""
-    low = start_time - boundary_tol
-    high = end_time + boundary_tol
+def _extract_archive_points(archive_series: ArchiveChannelSeries) -> list[_NormalizedPoint]:
+    """将归档单通道序列转换为统一采样点列表。"""
     return [
         _NormalizedPoint(
             timestamp=item.timestamp,
@@ -841,13 +1013,33 @@ def _slice_archive_points(
             row_index=item.row_index,
         )
         for item in archive_series.samples
-        if low <= item.timestamp <= high
     ]
 
 
-def _count_exact_same_timestamps(
+def _partition_points_by_range(
     points: Sequence[_NormalizedPoint],
-) -> tuple[int, int]:
+    start_time: float,
+    end_time: float,
+    boundary_tol: float,
+) -> tuple[list[_NormalizedPoint], list[_NormalizedPoint], list[_NormalizedPoint]]:
+    """对称切分样本为 [区间前, 区间内, 区间后] 三段，便于透明核验单边首尾差异。"""
+    low = start_time - boundary_tol
+    high = end_time + boundary_tol
+    before: list[_NormalizedPoint] = []
+    inside: list[_NormalizedPoint] = []
+    after: list[_NormalizedPoint] = []
+    for pt in points:
+        if pt.timestamp < low:
+            before.append(pt)
+            continue
+        if pt.timestamp > high:
+            after.append(pt)
+            continue
+        inside.append(pt)
+    return before, inside, after
+
+
+def _count_exact_same_timestamps(points: Sequence[_NormalizedPoint]) -> tuple[int, int]:
     """按精确相等时间戳统计同时间戳重复组数与样本总数，不受 time_tol 宽度误合并。"""
     groups = 0
     samples = 0
@@ -995,6 +1187,7 @@ class _AlignmentAccumulator:
     unexplained_drops: int = 0
     explained_drops: int = 0
     unexplained_extras: int = 0
+    truncated_extras: int = 0
     value_mismatches: int = 0
     validity_mismatches: int = 0
     same_ts_mismatch: bool = False
@@ -1084,7 +1277,7 @@ def _record_lab_extra(
     time_tol: float,
     same_ts_context: bool = False,
 ) -> None:
-    """记录 Lab 多出样本；若为显式 missing 且 CSV 同刻为空单元格，则视作缺失一致。"""
+    """记录 Lab 多出样本；截断后缺口不得按已解释通过，仍记为未核验失败差异。"""
     is_csv_missing_match = (
         lab_pt.missing
         and not lab_pt.valid
@@ -1103,6 +1296,8 @@ def _record_lab_extra(
         and lab_pt.timestamp > archive_max_ts + time_tol
     )
     if is_post_truncation:
+        acc.truncated_extras += 1
+        acc.unexplained_extras += 1
         acc.discrepancies.append(
             SampleDiscrepancy(
                 kind="archive_truncated_extra",
@@ -1112,8 +1307,8 @@ def _record_lab_extra(
                 archive_value=None,
                 time_diff=None,
                 value_diff=None,
-                explained=True,
-                explanation="上游原始归档已触达容量上限并截断，该样本晚于归档末时间点。",
+                explained=False,
+                explanation="上游原始归档已触达容量上限并截断，该样本缺乏独立归档覆盖，无法通过核对。",
             )
         )
         return
@@ -1303,6 +1498,49 @@ def _detect_unmarked_gaps(
     return tuple(unmarked)
 
 
+def _boundaries_match(
+    left: SessionBoundary,
+    right: SessionBoundary,
+    time_tol: float,
+) -> bool:
+    """按 kind、时间戳容差与双方非空 reason 核对两条断点边界是否一致。"""
+    if left.kind != right.kind:
+        return False
+    if (left.timestamp is None) != (right.timestamp is None):
+        return False
+    if left.timestamp is not None and right.timestamp is not None:
+        if abs(left.timestamp - right.timestamp) > time_tol:
+            return False
+    if left.reason and right.reason and left.reason != right.reason:
+        return False
+    return True
+
+
+def _count_unmatched_boundaries(
+    lab_disc: Sequence[SessionBoundary],
+    arch_disc: Sequence[SessionBoundary],
+    time_tol: float,
+) -> int:
+    """对双方断点执行一对一匹配，返回任一侧未匹配的断点总数。"""
+    matched_arch: set[int] = set()
+    unmatched_lab = 0
+    for lb in lab_disc:
+        hit = next(
+            (
+                idx
+                for idx, ab in enumerate(arch_disc)
+                if idx not in matched_arch and _boundaries_match(lb, ab, time_tol)
+            ),
+            None,
+        )
+        if hit is None:
+            unmatched_lab += 1
+        else:
+            matched_arch.add(hit)
+    unmatched_arch = len(arch_disc) - len(matched_arch)
+    return unmatched_lab + unmatched_arch
+
+
 def _check_channel_boundaries(
     lab_points: Sequence[_NormalizedPoint],
     window: Window,
@@ -1313,8 +1551,16 @@ def _check_channel_boundaries(
     gap_multiplier: float,
     time_tol: float,
 ) -> ChannelBoundaryCheck:
-    """核验窗口内断点边界是否完整保留，并检查是否存在未标记大缺口。"""
-    lab_disc = tuple(b for b in window.boundaries if b.kind in _EXPLAINABLE_BOUNDARY_KINDS)
+    """逐条核对断点 kind/时间/reason、归档断点支持度与未标记大间隔。"""
+    lab_disc = tuple(
+        b
+        for b in window.boundaries
+        if b.kind in _EXPLAINABLE_BOUNDARY_KINDS
+        and (
+            b.timestamp is None
+            or (common_start - time_tol <= b.timestamp <= common_end + time_tol)
+        )
+    )
     arch_disc = tuple(
         b
         for b in archive.boundaries
@@ -1332,23 +1578,35 @@ def _check_channel_boundaries(
         time_tol,
     )
     notes: list[str] = []
-    preserved = True
+    archive_lacks_meta = False
+    mismatch_count = 0
 
-    if arch_disc and not lab_disc:
-        preserved = False
-        notes.append("上游原始归档记录了采样断点，但 Lab 冻结窗口缺少对应断点边界标记。")
     if unmarked:
         notes.append(
-            f"检测到 {len(unmarked)} 处超过期望间隔 {gap_multiplier}x 且未标记断点的采样间隔异常。"
+            f"检测到 {len(unmarked)} 处超过期望间隔 {gap_multiplier}x 且未标记断点的异常大间隔。"
         )
-    if lab_disc:
-        notes.append(f"Lab 冻结窗口完整保留 {len(lab_disc)} 条断点/边界记录，未做静默拼接。")
+    if lab_disc and not archive.supports_boundaries and not arch_disc:
+        archive_lacks_meta = True
+        notes.append(
+            "上游归档格式不携带断点元数据，无法独立核验 Lab 侧记录的断点边界（边界证据不足）。"
+        )
+    if not archive_lacks_meta and (lab_disc or arch_disc):
+        mismatch_count = _count_unmatched_boundaries(lab_disc, arch_disc, time_tol)
+        note_msg = (
+            f"双方断点边界在 kind/时间/reason 上存在 {mismatch_count} 处不匹配或缺失。"
+            if mismatch_count > 0
+            else f"双方共 {len(lab_disc)} 条断点边界在 kind/时间/reason 上逐条一致。"
+        )
+        notes.append(note_msg)
 
+    preserved = (not unmarked) and (not archive_lacks_meta) and (mismatch_count == 0)
     return ChannelBoundaryCheck(
         lab_discontinuous_boundaries=lab_disc,
         archive_discontinuous_boundaries=arch_disc,
         unmarked_gap_intervals=unmarked,
         preserved=preserved,
+        archive_lacks_boundary_metadata=archive_lacks_meta,
+        boundary_mismatch_count=mismatch_count,
         notes=tuple(notes),
     )
 
@@ -1498,6 +1756,153 @@ def _align_points(
         j += 1
 
 
+def _record_edge_exclusions(
+    acc: _AlignmentAccumulator,
+    channel_id: str,
+    lab_before: Sequence[_NormalizedPoint],
+    lab_after: Sequence[_NormalizedPoint],
+    arch_before: Sequence[_NormalizedPoint],
+    arch_after: Sequence[_NormalizedPoint],
+) -> tuple[bool, bool, bool]:
+    """核验共同区间首尾排除样本是否对称；返回 (one_sided, arch_edge_missing, lab_edge_extra)。"""
+    head_arch_only = bool(arch_before) and not lab_before
+    head_lab_only = bool(lab_before) and not arch_before
+    tail_arch_only = bool(arch_after) and not lab_after
+    tail_lab_only = bool(lab_after) and not arch_after
+
+    if head_arch_only:
+        acc.discrepancies.append(
+            SampleDiscrepancy(
+                kind="unexplained_edge_exclusion",
+                channel_id=channel_id,
+                timestamp=arch_before[0].timestamp,
+                lab_value=None,
+                archive_value=arch_before[0].value,
+                time_diff=None,
+                value_diff=None,
+                explained=False,
+                explanation=(
+                    f"共同区间起点前存在单边归档样本（{len(arch_before)} 条），"
+                    "Lab 侧无对应首部样本，疑似首部丢样被裁剪掩盖。"
+                ),
+                archive_row_index=arch_before[0].row_index,
+            )
+        )
+    if head_lab_only:
+        acc.discrepancies.append(
+            SampleDiscrepancy(
+                kind="unexplained_edge_exclusion",
+                channel_id=channel_id,
+                timestamp=lab_before[0].timestamp,
+                lab_value=lab_before[0].value,
+                archive_value=None,
+                time_diff=None,
+                value_diff=None,
+                explained=False,
+                explanation=(
+                    f"共同区间起点前存在单边 Lab 样本（{len(lab_before)} 条），"
+                    "上游归档无对应首部样本。"
+                ),
+            )
+        )
+    if tail_arch_only:
+        acc.discrepancies.append(
+            SampleDiscrepancy(
+                kind="unexplained_edge_exclusion",
+                channel_id=channel_id,
+                timestamp=arch_after[-1].timestamp,
+                lab_value=None,
+                archive_value=arch_after[-1].value,
+                time_diff=None,
+                value_diff=None,
+                explained=False,
+                explanation=(
+                    f"共同区间终点后存在单边归档样本（{len(arch_after)} 条），"
+                    "Lab 侧无对应尾部样本，疑似尾部丢样被裁剪掩盖。"
+                ),
+                archive_row_index=arch_after[-1].row_index,
+            )
+        )
+    if tail_lab_only:
+        acc.discrepancies.append(
+            SampleDiscrepancy(
+                kind="unexplained_edge_exclusion",
+                channel_id=channel_id,
+                timestamp=lab_after[-1].timestamp,
+                lab_value=lab_after[-1].value,
+                archive_value=None,
+                time_diff=None,
+                value_diff=None,
+                explained=False,
+                explanation=(
+                    f"共同区间终点后存在单边 Lab 样本（{len(lab_after)} 条），"
+                    "上游归档无对应尾部样本。"
+                ),
+            )
+        )
+
+    arch_edge = head_arch_only or tail_arch_only
+    lab_edge = head_lab_only or tail_lab_only
+    return (arch_edge or lab_edge), arch_edge, lab_edge
+
+
+def _collect_channel_quality_flags(
+    *,
+    acc: _AlignmentAccumulator,
+    boundary_check: ChannelBoundaryCheck,
+    window: Window,
+    series: ChannelSeries,
+    archive: UpstreamRawArchive,
+    has_data: bool,
+    same_ts_ok: bool,
+    time_prec_ok: bool,
+    has_non_monotonic: bool,
+    arch_edge_only: bool,
+    lab_edge_only: bool,
+    passed: bool,
+) -> tuple[QualityFlag, ...]:
+    """将全部通道级异常原因映射为无矛盾契约质量标记。"""
+    flags: list[QualityFlag] = []
+    has_disc = bool(
+        boundary_check.lab_discontinuous_boundaries
+        or boundary_check.archive_discontinuous_boundaries
+        or boundary_check.unmarked_gap_intervals
+    )
+    if has_disc:
+        flags.append("discontinuous")
+    has_missing = (
+        acc.unexplained_drops > 0
+        or acc.explained_drops > 0
+        or series.missing_count > 0
+        or arch_edge_only
+    )
+    if has_missing:
+        flags.append("missing")
+    has_insufficient = (
+        not has_data
+        or archive.history_truncated
+        or boundary_check.archive_lacks_boundary_metadata
+    )
+    if has_insufficient:
+        flags.append("insufficient")
+    has_invalid = (
+        acc.unexplained_extras > 0
+        or acc.value_mismatches > 0
+        or acc.validity_mismatches > 0
+        or not time_prec_ok
+        or has_non_monotonic
+        or not same_ts_ok
+        or lab_edge_only
+        or boundary_check.boundary_mismatch_count > 0
+        or bool(boundary_check.unmarked_gap_intervals)
+    )
+    if has_invalid:
+        flags.append("invalid")
+    if "stale" in window.quality_flags:
+        flags.append("stale")
+    return _finalize_quality_flags(flags, allow_valid=passed)
+
+
 def _compare_single_channel(
     series: ChannelSeries,
     *,
@@ -1510,9 +1915,15 @@ def _compare_single_channel(
     config: RawComparisonConfig,
     time_tol: float,
 ) -> ChannelComparisonResult:
-    """对单个共同通道执行逐点数量、值、时间精度、同时间戳与断点核对。"""
+    """对单个共同通道执行对称区间切分与逐点数量、值、时间精度、同时间戳与断点核对。"""
     cid = series.channel.channel_id
-    lab_points = _extract_lab_points(series)
+    all_lab_points = _extract_lab_points(series)
+    lab_before, lab_points, lab_after = _partition_points_by_range(
+        all_lab_points,
+        common_start,
+        common_end,
+        time_tol,
+    )
     boundary_check = _check_channel_boundaries(
         lab_points,
         window,
@@ -1534,10 +1945,15 @@ def _compare_single_channel(
             lab_count=len(lab_points),
             archive_count=0,
             matched_count=0,
-            lab_valid_count=series.valid_count,
-            lab_missing_count=series.missing_count,
+            lab_valid_count=sum(1 for pt in lab_points if pt.valid and not pt.missing),
+            lab_missing_count=sum(1 for pt in lab_points if pt.missing),
             archive_valid_count=0,
             archive_missing_count=0,
+            lab_excluded_before_count=len(lab_before),
+            lab_excluded_after_count=len(lab_after),
+            archive_excluded_before_count=0,
+            archive_excluded_after_count=0,
+            one_sided_edge_excluded=bool(lab_before or lab_after),
             same_timestamp_groups_lab=0,
             same_timestamp_groups_archive=0,
             same_timestamp_samples_lab=0,
@@ -1558,8 +1974,22 @@ def _compare_single_channel(
             notes=("上游独立原始归档中未找到该通道列，无法完成逐点核对。",),
         )
 
-    arch_points = _slice_archive_points(archive_series, common_start, common_end, time_tol)
+    all_arch_points = _extract_archive_points(archive_series)
+    arch_before, arch_points, arch_after = _partition_points_by_range(
+        all_arch_points,
+        common_start,
+        common_end,
+        time_tol,
+    )
     acc = _AlignmentAccumulator()
+    one_sided_edge, arch_edge_only, lab_edge_only = _record_edge_exclusions(
+        acc,
+        cid,
+        lab_before,
+        lab_after,
+        arch_before,
+        arch_after,
+    )
     acc.discrepancies.extend(_find_non_monotonic(lab_points, cid, "lab"))
     acc.discrepancies.extend(_find_non_monotonic(arch_points, cid, "archive"))
 
@@ -1583,6 +2013,8 @@ def _compare_single_channel(
         brackets=brackets,
     )
 
+    lab_valid = sum(1 for pt in lab_points if pt.valid and not pt.missing)
+    lab_missing = sum(1 for pt in lab_points if pt.missing)
     arch_valid = sum(1 for pt in arch_points if pt.valid and not pt.missing)
     arch_missing = sum(1 for pt in arch_points if pt.missing)
     same_ts_ok = (
@@ -1596,32 +2028,10 @@ def _compare_single_channel(
     has_non_monotonic = any(d.kind == "non_monotonic_timestamp" for d in acc.discrepancies)
     has_data = len(lab_points) > 0 and len(arch_points) > 0
 
-    flags: list[QualityFlag] = []
-    has_disc = bool(
-        boundary_check.lab_discontinuous_boundaries
-        or boundary_check.archive_discontinuous_boundaries
-    )
-    if has_disc:
-        flags.append("discontinuous")
-    if acc.unexplained_drops > 0 or acc.explained_drops > 0 or series.missing_count > 0:
-        flags.append("missing")
-    has_invalid = (
-        acc.value_mismatches > 0
-        or acc.validity_mismatches > 0
-        or not time_prec_ok
-        or has_non_monotonic
-    )
-    if has_invalid:
-        flags.append("invalid")
-    if not has_data:
-        flags.append("insufficient")
-    if not flags:
-        flags.append("valid")
-    if "stale" in window.quality_flags:
-        flags.append("stale")
-
     passed = (
         has_data
+        and not archive.history_truncated
+        and not one_sided_edge
         and acc.unexplained_drops == 0
         and acc.unexplained_extras == 0
         and acc.value_mismatches == 0
@@ -1630,6 +2040,20 @@ def _compare_single_channel(
         and time_prec_ok
         and not has_non_monotonic
         and boundary_check.preserved
+    )
+    quality_flags = _collect_channel_quality_flags(
+        acc=acc,
+        boundary_check=boundary_check,
+        window=window,
+        series=series,
+        archive=archive,
+        has_data=has_data,
+        same_ts_ok=same_ts_ok,
+        time_prec_ok=time_prec_ok,
+        has_non_monotonic=has_non_monotonic,
+        arch_edge_only=arch_edge_only,
+        lab_edge_only=lab_edge_only,
+        passed=passed,
     )
     return ChannelComparisonResult(
         channel_id=cid,
@@ -1641,10 +2065,15 @@ def _compare_single_channel(
         lab_count=len(lab_points),
         archive_count=len(arch_points),
         matched_count=acc.matched_count,
-        lab_valid_count=series.valid_count,
-        lab_missing_count=series.missing_count,
+        lab_valid_count=lab_valid,
+        lab_missing_count=lab_missing,
         archive_valid_count=arch_valid,
         archive_missing_count=arch_missing,
+        lab_excluded_before_count=len(lab_before),
+        lab_excluded_after_count=len(lab_after),
+        archive_excluded_before_count=len(arch_before),
+        archive_excluded_after_count=len(arch_after),
+        one_sided_edge_excluded=one_sided_edge,
         same_timestamp_groups_lab=dup_grp_lab,
         same_timestamp_groups_archive=dup_grp_arch,
         same_timestamp_samples_lab=dup_smp_lab,
@@ -1660,7 +2089,7 @@ def _compare_single_channel(
         value_mismatch_count=acc.value_mismatches,
         validity_mismatch_count=acc.validity_mismatches,
         boundary_check=boundary_check,
-        quality_flags=merge_quality_flags(flags, ()),
+        quality_flags=quality_flags,
         discrepancies=tuple(acc.discrepancies),
         notes=tuple(acc.notes),
     )
@@ -1669,13 +2098,81 @@ def _compare_single_channel(
 def _resolve_effective_time_tol(
     archive: UpstreamRawArchive,
     config: RawComparisonConfig,
-) -> float:
-    """推导时间对齐容差：优先采用显式配置，否则按公开归档声明的时间精度确定。"""
+) -> tuple[float, bool, str | None]:
+    """推导有效时间容差，确保默认容差不优于实测精度并报告精度声明不一致。"""
+    declared = archive.timestamp_precision
+    observed = archive.observed_timestamp_precision
+    consistent = True
+    warning: str | None = None
+
+    if declared is not None and observed is not None and declared < observed:
+        consistent = False
+        warning = (
+            f"声明时间精度（{declared} {archive.time_unit}）比归档实测最粗分辨率"
+            f"（{observed} {archive.time_unit}）更乐观。"
+        )
     if config.time_tol is not None:
-        return float(config.time_tol)
-    if archive.timestamp_precision is not None:
-        return float(archive.timestamp_precision)
-    return 1e-6
+        if observed is not None and config.time_tol < observed:
+            consistent = False
+            warning = (
+                f"显式时间容差（{config.time_tol} {archive.time_unit}）比归档实测最粗分辨率"
+                f"（{observed} {archive.time_unit}）更乐观。"
+            )
+        return float(config.time_tol), consistent, warning
+
+    candidates = [val for val in (declared, observed) if val is not None]
+    if candidates:
+        return float(max(candidates)), consistent, warning
+    return 1e-3 if archive.time_unit == "ms" else 1e-6, consistent, warning
+
+
+def _evaluate_archive_independence(
+    window: Window,
+    archive: UpstreamRawArchive,
+    *,
+    lab_recording_path: Path | None,
+    lab_content_sha256: str | None,
+) -> tuple[ArchiveIndependence, bool, str | None]:
+    """判定上游归档是否独立，拦截同路径、同内容自比与同源辅助缓存。"""
+    same_path = False
+    if lab_recording_path is not None:
+        try:
+            arch_path = Path(archive.source_ref).expanduser().resolve()
+            same_path = arch_path == lab_recording_path.resolve()
+        except OSError:
+            same_path = False
+    if not same_path and archive.source_ref == window.source_ref:
+        same_path = True
+
+    same_hash = (
+        lab_content_sha256 is not None
+        and archive.content_sha256 is not None
+        and archive.content_sha256 == lab_content_sha256
+    )
+    if same_path or same_hash:
+        return (
+            "self_comparison_rejected",
+            False,
+            "检测到归档与 Lab 记录同路径或同内容自比，已拒收为非独立归档。",
+        )
+
+    if archive.source_kind == "upstream_lab_history_query":
+        return (
+            "same_source_auxiliary",
+            False,
+            "lab.history.query 与 lab.pull 共享订阅缓冲，仅作同源辅助对照，"
+            "不得作为独立原始归档通过 A2。",
+        )
+    if archive.source_kind == "recorded_json":
+        proof_ok = not _is_placeholder_text(archive.independent_source_proof)
+        if archive.independence_kind != "independent_upstream_export" or not proof_ok:
+            return (
+                "same_source_auxiliary",
+                False,
+                "recorded_json 缺少有效 independent_source_proof，仅作辅助对照，"
+                "不得作为独立归档通过 A2。",
+            )
+    return ("independent_upstream_export", True, None)
 
 
 def _auto_select_common_channels(
@@ -1768,6 +2265,33 @@ def _resolve_common_time_range(
     return (start, end)
 
 
+def _aggregate_a2_quality_flags(
+    *,
+    channel_results: Mapping[str, ChannelComparisonResult],
+    time_source_match: bool,
+    session_id_match: bool,
+    archive_independence: ArchiveIndependence,
+    history_truncated: bool,
+    software_passed: bool,
+) -> tuple[QualityFlag, ...]:
+    """汇总 A2 级别质量标记，确保失败或辅助归档绝不标 valid 且永不为空。"""
+    flags: list[QualityFlag] = [
+        flag for res in channel_results.values() for flag in res.quality_flags
+    ]
+    if not time_source_match or not session_id_match:
+        flags.append("invalid")
+    if archive_independence == "self_comparison_rejected":
+        flags.append("invalid")
+    if archive_independence == "same_source_auxiliary" or history_truncated:
+        flags.append("insufficient")
+    if not channel_results:
+        flags.append("insufficient")
+    return _finalize_quality_flags(
+        flags,
+        allow_valid=software_passed and archive_independence == "independent_upstream_export",
+    )
+
+
 def verify_a2_raw_points(
     window: Window,
     archive: UpstreamRawArchive,
@@ -1776,10 +2300,12 @@ def verify_a2_raw_points(
     channel_visibility: Mapping[str, bool],
     lab_time_source_role: str | None = None,
     config: RawComparisonConfig | None = None,
+    lab_recording_path: Path | None = None,
+    lab_content_sha256: str | None = None,
 ) -> A2VerificationResult:
-    """核验 A2：冻结共同区间与上游独立原始归档逐通道核对数量、值、时间精度与边界。"""
+    """核验 A2：独立归档判定、会话一致、截断拒收、对称区间与逐通道原始点核对。"""
     cfg = config or RawComparisonConfig()
-    time_tol = _resolve_effective_time_tol(archive, cfg)
+    time_tol, prec_consistent, prec_warning = _resolve_effective_time_tol(archive, cfg)
     lab_role = lab_time_source_role or CLOCK_SOURCE_ROLES.get(
         window.session.clock_source,
         capture_profile.sampling_conditions.time_source_role,
@@ -1789,6 +2315,15 @@ def verify_a2_raw_points(
         and lab_role == archive.time_source_role
         and window.session.time_unit == archive.time_unit
     )
+    session_id_match = (
+        archive.session_id is not None and archive.session_id == window.session.session_id
+    )
+    independence, independent_ok, indep_issue = _evaluate_archive_independence(
+        window,
+        archive,
+        lab_recording_path=lab_recording_path,
+        lab_content_sha256=lab_content_sha256,
+    )
 
     issues: list[str] = []
     if not time_source_match:
@@ -1797,8 +2332,17 @@ def verify_a2_raw_points(
             f"Lab=({window.session.clock_source}, {lab_role}, {window.session.time_unit}) vs "
             f"Archive=({archive.clock_source}, {archive.time_source_role}, {archive.time_unit})。"
         )
+    if not session_id_match:
+        issues.append(
+            f"观测会话标识不匹配或缺失：Lab={window.session.session_id!r} vs "
+            f"Archive={archive.session_id!r}。"
+        )
+    if indep_issue is not None:
+        issues.append(indep_issue)
+    if prec_warning is not None:
+        issues.append(prec_warning)
     if archive.history_truncated:
-        issues.append("上游原始归档已发生容量截断（history_truncated=true），无法覆盖完整会话。")
+        issues.append("上游原始归档已发生容量截断（history_truncated=true），A2 核对不通过。")
 
     selected_channels, resolved_archives = _resolve_common_channels(window, archive, cfg)
     common_range = _resolve_common_time_range(
@@ -1809,13 +2353,19 @@ def verify_a2_raw_points(
         time_tol,
     )
     if common_range is None:
-        issues.append("Lab 冻结窗口与上游独立原始归档不存在有效共同时间区间。")
+        issues.append("Lab 冻结窗口与上游公开归档不存在有效共同时间区间。")
         hw_status: HardwareAcceptanceStatus = (
             "unverified" if capture_profile.evidence_origin != "real_hardware_paired" else "failed"
         )
         return A2VerificationResult(
             passed=False,
+            point_comparison_passed=False,
             hardware_status=hw_status,
+            archive_independence=independence,
+            independent_archive_verified=independent_ok,
+            session_id_match=session_id_match,
+            lab_session_id=window.session.session_id,
+            archive_session_id=archive.session_id,
             frozen_snapshot_id=window.snapshot_id,
             common_time_range=None,
             time_source_match=time_source_match,
@@ -1829,6 +2379,7 @@ def verify_a2_raw_points(
             archive_time_unit=archive.time_unit,
             declared_time_precision=archive.timestamp_precision,
             observed_time_precision=archive.observed_timestamp_precision,
+            precision_declaration_consistent=prec_consistent,
             effective_time_tol=time_tol,
             history_truncated=archive.history_truncated,
             total_unexplained_drops=0,
@@ -1836,6 +2387,7 @@ def verify_a2_raw_points(
             total_unexplained_extras=0,
             total_value_mismatches=0,
             total_validity_mismatches=0,
+            any_one_sided_edge_excluded=False,
             all_same_timestamp_preserved=False,
             all_time_precision_passed=False,
             all_boundaries_preserved=False,
@@ -1860,9 +2412,11 @@ def verify_a2_raw_points(
         channel_results[cid] = res
         if not res.passed:
             issues.append(
-                f"通道 {cid} 核对未通过：unexplained_drops={res.unexplained_drop_count}，"
+                f"通道 {cid} 核对未通过：drops={res.unexplained_drop_count}，"
                 f"extras={res.unexplained_extra_count}，value_mismatches={res.value_mismatch_count}，"
-                f"same_ts_ok={res.same_timestamp_preserved}，time_prec_ok={res.time_precision_passed}。"
+                f"edge_excl={res.one_sided_edge_excluded}，"
+                f"same_ts_ok={res.same_timestamp_preserved}，"
+                f"boundary_ok={res.boundary_check.preserved}。"
             )
 
     total_unexplained_drops = sum(r.unexplained_drop_count for r in channel_results.values())
@@ -1870,6 +2424,7 @@ def verify_a2_raw_points(
     total_unexplained_extras = sum(r.unexplained_extra_count for r in channel_results.values())
     total_value_mismatches = sum(r.value_mismatch_count for r in channel_results.values())
     total_validity_mismatches = sum(r.validity_mismatch_count for r in channel_results.values())
+    any_edge_excluded = any(r.one_sided_edge_excluded for r in channel_results.values())
     all_same_ts = bool(channel_results) and all(
         r.same_timestamp_preserved for r in channel_results.values()
     )
@@ -1879,17 +2434,25 @@ def verify_a2_raw_points(
     all_boundaries = bool(channel_results) and all(
         r.boundary_check.preserved for r in channel_results.values()
     )
-    all_flags = tuple(
-        dict.fromkeys(flag for res in channel_results.values() for flag in res.quality_flags)
-    )
-    merged_flags = merge_quality_flags((), all_flags) if all_flags else ("insufficient",)
 
-    software_passed = (
+    point_comparison_passed = (
         time_source_match
+        and session_id_match
+        and not archive.history_truncated
         and bool(channel_results)
         and all(r.passed for r in channel_results.values())
         and total_unexplained_drops == 0
     )
+    software_passed = point_comparison_passed and independent_ok
+    merged_flags = _aggregate_a2_quality_flags(
+        channel_results=channel_results,
+        time_source_match=time_source_match,
+        session_id_match=session_id_match,
+        archive_independence=independence,
+        history_truncated=archive.history_truncated,
+        software_passed=software_passed,
+    )
+
     if capture_profile.evidence_origin != "real_hardware_paired":
         hw_status = "unverified"
     else:
@@ -1897,7 +2460,13 @@ def verify_a2_raw_points(
 
     return A2VerificationResult(
         passed=software_passed,
+        point_comparison_passed=point_comparison_passed,
         hardware_status=hw_status,
+        archive_independence=independence,
+        independent_archive_verified=independent_ok,
+        session_id_match=session_id_match,
+        lab_session_id=window.session.session_id,
+        archive_session_id=archive.session_id,
         frozen_snapshot_id=window.snapshot_id,
         common_time_range=common_range,
         time_source_match=time_source_match,
@@ -1911,6 +2480,7 @@ def verify_a2_raw_points(
         archive_time_unit=archive.time_unit,
         declared_time_precision=archive.timestamp_precision,
         observed_time_precision=archive.observed_timestamp_precision,
+        precision_declaration_consistent=prec_consistent,
         effective_time_tol=time_tol,
         history_truncated=archive.history_truncated,
         total_unexplained_drops=total_unexplained_drops,
@@ -1918,6 +2488,7 @@ def verify_a2_raw_points(
         total_unexplained_extras=total_unexplained_extras,
         total_value_mismatches=total_value_mismatches,
         total_validity_mismatches=total_validity_mismatches,
+        any_one_sided_edge_excluded=any_edge_excluded,
         all_same_timestamp_preserved=all_same_ts,
         all_time_precision_passed=all_time_prec,
         all_boundaries_preserved=all_boundaries,
@@ -1938,8 +2509,10 @@ def verify_raw_acceptance(
     independent_of_chart_ui: bool = True,
     lab_time_source_role: str | None = None,
     config: RawComparisonConfig | None = None,
+    lab_recording_path: Path | None = None,
+    lab_content_sha256: str | None = None,
 ) -> RawAcceptanceReport:
-    """执行完整 A1/A2 原始样本核对并生成带明确真机门禁的综合报告。"""
+    """执行完整 A1/A2 原始样本核对并生成带明确真机与独立性门禁的综合报告。"""
     cfg = config or RawComparisonConfig()
     a1 = verify_a1_continuity(
         window,
@@ -1957,6 +2530,8 @@ def verify_raw_acceptance(
         channel_visibility=channel_visibility,
         lab_time_source_role=lab_time_source_role,
         config=cfg,
+        lab_recording_path=lab_recording_path,
+        lab_content_sha256=lab_content_sha256,
     )
 
     is_real_hw = capture_profile.evidence_origin == "real_hardware_paired"
@@ -1965,6 +2540,7 @@ def verify_raw_acceptance(
         is_real_hw
         and a1.hardware_status == "passed"
         and a2.hardware_status == "passed"
+        and a2.independent_archive_verified
     )
 
     if hardware_verified:
@@ -1994,7 +2570,7 @@ def verify_raw_acceptance(
 
 
 def verify_bundle(bundle: RawVerificationBundle) -> RawAcceptanceReport:
-    """从可复用实测资料包冻结共同时间区间并执行完整 A1/A2 核对。"""
+    """从可复用实测资料包冻结共同时间区间并执行完整 A1/A2 核对（含自比检测）。"""
     cfg = bundle.comparison_config
     window = bundle.lab_stream.freeze_window(
         start_time=cfg.start_time,
@@ -2010,6 +2586,8 @@ def verify_bundle(bundle: RawVerificationBundle) -> RawAcceptanceReport:
         independent_of_chart_ui=bundle.independent_of_chart_ui,
         lab_time_source_role=bundle.lab_time_source_role,
         config=cfg,
+        lab_recording_path=bundle.lab_recording_path,
+        lab_content_sha256=bundle.lab_content_sha256,
     )
 
 
@@ -2022,7 +2600,7 @@ def _resolve_bundle_path(base_dir: Path, raw_path: object, label: str) -> Path:
 
 
 def _parse_layout_snapshot(raw: object, label: str) -> ChartLayoutSnapshot:
-    """解析资料包中的图表布局快照对象。"""
+    """严格解析资料包中的图表布局快照对象，拒绝隐式类型强转。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"资料包 {label} 必须为对象")
     panel_ids = raw.get("panel_ids", [])
@@ -2034,14 +2612,19 @@ def _parse_layout_snapshot(raw: object, label: str) -> ChartLayoutSnapshot:
     if not isinstance(sidebar_names, list) or not isinstance(curve_vis, Mapping):
         raise ValueError(f"{label} 的 sidebar_watch_names 须为数组、curve_visibility 须为对象")
     focused = raw.get("focused_panel_id")
-    if focused is not None and (isinstance(focused, bool) or not isinstance(focused, int)):
-        raise ValueError(f"{label}.focused_panel_id 必须为整数或 null")
+    if focused is not None:
+        _require_strict_int(focused, f"{label}.focused_panel_id")
+    checked_pids = tuple(_require_strict_int(pid, f"{label}.panel_ids[]") for pid in panel_ids)
+    checked_vis = {
+        str(k): _require_strict_bool(v, f"{label}.curve_visibility[{k!r}]")
+        for k, v in curve_vis.items()
+    }
     return ChartLayoutSnapshot(
-        panel_ids=tuple(int(pid) for pid in panel_ids),
+        panel_ids=checked_pids,
         focused_panel_id=focused,
         chart_watch_names=tuple(str(name) for name in watch_names),
         sidebar_watch_names=tuple(str(name) for name in sidebar_names),
-        curve_visibility={str(k): bool(v) for k, v in curve_vis.items()},
+        curve_visibility=checked_vis,
     )
 
 
@@ -2067,9 +2650,9 @@ def _parse_capture_profile(raw: object) -> HardwareCaptureProfile:
     )
     raw_interval = cond_raw.get("configured_interval_ms")
     interval_ms = (
-        float(raw_interval)
-        if isinstance(raw_interval, (int, float)) and not isinstance(raw_interval, bool)
-        else None
+        None
+        if raw_interval is None
+        else _require_strict_float(raw_interval, "sampling_conditions.configured_interval_ms")
     )
     clock_source = str(cond_raw.get("clock_source") or "host_monotonic_aligned")
     time_role = str(
@@ -2099,17 +2682,20 @@ def _parse_capture_profile(raw: object) -> HardwareCaptureProfile:
 
 
 def _load_bundle_archive(base_dir: Path, raw_archive: object) -> UpstreamRawArchive:
-    """按资料包声明的公开格式加载上游独立原始归档。"""
+    """按资料包声明的公开格式加载上游原始归档，并严格校验布尔与数值字段。"""
     if not isinstance(raw_archive, Mapping):
         raise ValueError("资料包缺少 upstream_archive 对象")
     fmt = raw_archive.get("format")
     archive_path = _resolve_bundle_path(base_dir, raw_archive.get("path"), "upstream_archive.path")
     raw_prec = raw_archive.get("timestamp_precision")
     precision = (
-        float(raw_prec)
-        if isinstance(raw_prec, (int, float)) and not isinstance(raw_prec, bool)
-        else None
+        None
+        if raw_prec is None
+        else _require_strict_float(raw_prec, "upstream_archive.timestamp_precision")
     )
+    raw_trunc = raw_archive.get("history_truncated", False)
+    truncated = _require_strict_bool(raw_trunc, "upstream_archive.history_truncated")
+
     if fmt == "emberprobe_csv":
         return load_upstream_csv_archive(
             archive_path,
@@ -2117,7 +2703,7 @@ def _load_bundle_archive(base_dir: Path, raw_archive: object) -> UpstreamRawArch
             time_source_role=_clean_optional_str(raw_archive.get("time_source_role")),
             time_unit=str(raw_archive.get("time_unit") or "ms"),
             timestamp_precision=precision,
-            history_truncated=bool(raw_archive.get("history_truncated", False)),
+            history_truncated=truncated,
             session_id=_clean_optional_str(raw_archive.get("session_id")),
         )
     if fmt == "lab_history_query":
@@ -2127,7 +2713,10 @@ def _load_bundle_archive(base_dir: Path, raw_archive: object) -> UpstreamRawArch
             archive_path,
             time_source_role=_clean_optional_str(raw_archive.get("time_source_role")),
             timestamp_precision=precision,
-            history_truncated=bool(raw_archive.get("history_truncated", False)),
+            history_truncated=truncated,
+            independent_source_proof=_clean_optional_str(
+                raw_archive.get("independent_source_proof")
+            ),
         )
     raise ValueError(
         f"不支持的 upstream_archive.format：{fmt!r}"
@@ -2136,7 +2725,7 @@ def _load_bundle_archive(base_dir: Path, raw_archive: object) -> UpstreamRawArch
 
 
 def _parse_comparison_config(raw: object) -> RawComparisonConfig:
-    """解析资料包中的对比区间与容差配置。"""
+    """严格解析资料包中的对比区间与容差配置。"""
     if raw is None:
         return RawComparisonConfig()
     if not isinstance(raw, Mapping):
@@ -2150,18 +2739,42 @@ def _parse_comparison_config(raw: object) -> RawComparisonConfig:
     return RawComparisonConfig(
         common_channels=tuple(str(c) for c in common) if common is not None else None,
         channel_map={str(k): str(v) for k, v in cmap.items()},
-        start_time=float(raw["start_time"]) if raw.get("start_time") is not None else None,
-        end_time=float(raw["end_time"]) if raw.get("end_time") is not None else None,
-        value_abs_tol=float(raw.get("value_abs_tol", 1e-6)),
-        value_rel_tol=float(raw.get("value_rel_tol", 1e-6)),
-        time_tol=float(raw["time_tol"]) if raw.get("time_tol") is not None else None,
-        min_updates_per_channel=int(raw.get("min_updates_per_channel", 2)),
-        gap_multiplier=float(raw.get("gap_multiplier", 3.0)),
+        start_time=(
+            _require_strict_float(raw["start_time"], "comparison_config.start_time")
+            if raw.get("start_time") is not None
+            else None
+        ),
+        end_time=(
+            _require_strict_float(raw["end_time"], "comparison_config.end_time")
+            if raw.get("end_time") is not None
+            else None
+        ),
+        value_abs_tol=_require_strict_float(
+            raw.get("value_abs_tol", 1e-6),
+            "comparison_config.value_abs_tol",
+        ),
+        value_rel_tol=_require_strict_float(
+            raw.get("value_rel_tol", 1e-6),
+            "comparison_config.value_rel_tol",
+        ),
+        time_tol=(
+            _require_strict_float(raw["time_tol"], "comparison_config.time_tol")
+            if raw.get("time_tol") is not None
+            else None
+        ),
+        min_updates_per_channel=_require_strict_int(
+            raw.get("min_updates_per_channel", 2),
+            "comparison_config.min_updates_per_channel",
+        ),
+        gap_multiplier=_require_strict_float(
+            raw.get("gap_multiplier", 3.0),
+            "comparison_config.gap_multiplier",
+        ),
     )
 
 
 def load_verification_bundle(path: Path | str) -> RawVerificationBundle:
-    """加载可复用的实测资料包清单（verification_bundle.json）并准备只读核对输入。"""
+    """加载可复用的实测资料包清单（verification_bundle.json）并严格校验字段类型。"""
     bundle_path = Path(path).expanduser().resolve()
     try:
         payload = json.loads(bundle_path.read_text(encoding="utf-8"))
@@ -2171,7 +2784,7 @@ def load_verification_bundle(path: Path | str) -> RawVerificationBundle:
         raise ValueError("实测资料包顶层必须为 JSON 对象")
 
     schema_ver = payload.get("schema_version")
-    if schema_ver != VERIFICATION_BUNDLE_SCHEMA_VERSION:
+    if schema_ver != VERIFICATION_BUNDLE_SCHEMA_VERSION or isinstance(schema_ver, bool):
         raise ValueError(
             f"不支持的资料包版本：{schema_ver!r}（仅支持 {VERIFICATION_BUNDLE_SCHEMA_VERSION}）"
         )
@@ -2190,14 +2803,21 @@ def load_verification_bundle(path: Path | str) -> RawVerificationBundle:
         lab_raw.get("recording_path"),
         "lab_source.recording_path",
     )
+    lab_sha = hashlib.sha256(rec_path.read_bytes()).hexdigest()
     dataset = load_recording(rec_path)
     stream = DataStream(RecordingSource(dataset))
 
     raw_vis = lab_raw.get("channel_visibility")
     if not isinstance(raw_vis, Mapping) or not raw_vis:
         raise ValueError("lab_source 必须提供非空 channel_visibility 映射")
-    channel_visibility = {str(k): bool(v) for k, v in raw_vis.items()}
-    independent_ui = bool(lab_raw.get("independent_of_chart_ui", False))
+    channel_visibility = {
+        str(k): _require_strict_bool(v, f"lab_source.channel_visibility[{k!r}]")
+        for k, v in raw_vis.items()
+    }
+    independent_ui = _require_strict_bool(
+        lab_raw.get("independent_of_chart_ui", False),
+        "lab_source.independent_of_chart_ui",
+    )
     lab_role = str(
         lab_raw.get("time_source_role")
         or CLOCK_SOURCE_ROLES.get(dataset.session.clock_source, "host_received")
@@ -2217,6 +2837,8 @@ def load_verification_bundle(path: Path | str) -> RawVerificationBundle:
         bundle_path=bundle_path,
         capture_profile=profile,
         lab_stream=stream,
+        lab_recording_path=rec_path,
+        lab_content_sha256=lab_sha,
         channel_visibility=channel_visibility,
         independent_of_chart_ui=independent_ui,
         lab_time_source_role=lab_role,
@@ -2258,6 +2880,8 @@ def render_raw_verification_markdown(report: RawAcceptanceReport) -> str:
         f"- **硬件执行 / 真机验收**：`hardware_executed = {hw_exec_str}`、"
         f"`hardware_verified = {hw_ver_str}`",
         f"- **A1 / A2 硬件验收状态**：`A1={a1.hardware_status}`、`A2={a2.hardware_status}`",
+        f"- **归档独立性**：`{a2.archive_independence}`"
+        f"（`independent_archive_verified = {str(a2.independent_archive_verified).lower()}`）",
         f"- **生成时间（UTC）**：`{report.created_at}`",
         "",
         "## 1. 硬件、固件、上游构建与采样条件",
@@ -2281,6 +2905,7 @@ def render_raw_verification_markdown(report: RawAcceptanceReport) -> str:
         "",
         f"- **独立于图表 UI**：`{str(a1.independent_of_chart_ui).lower()}`",
         f"- **图表布局保持不变**：`{str(a1.layout_diff.unchanged).lower()}`",
+        f"- **可见性与布局一致**：`{str(a1.visibility_matches_layout).lower()}`",
         f"- **已显示通道持续更新**：`{a1_vis_ok}`（{vis_list_str}）",
         f"- **隐藏通道持续更新**：`{a1_hid_ok}`（{hid_list_str}）",
         "",
@@ -2306,10 +2931,14 @@ def render_raw_verification_markdown(report: RawAcceptanceReport) -> str:
             "## 3. A2 冻结共同区间逐通道原始点核对与质量报告",
             "",
             f"- **冻结快照 ID**：`{a2.frozen_snapshot_id}`",
+            f"- **会话标识一致**：`{str(a2.session_id_match).lower()}`"
+            f"（Lab=`{a2.lab_session_id}` vs Archive=`{a2.archive_session_id}`）",
             f"- **共同时间区间**：`{a2.common_time_range}`（单位 `{a2.lab_time_unit}`）",
             f"- **归档来源**：`{a2.archive_source_kind}`（`{a2.archive_source_ref}`）",
+            f"- **归档截断标记**：`history_truncated = {str(a2.history_truncated).lower()}`",
             f"- **时间来源一致**：`{str(a2.time_source_match).lower()}`"
-            f"（声明精度 `{a2.declared_time_precision}`，有效容差 `{a2.effective_time_tol}`）",
+            f"（声明精度 `{a2.declared_time_precision}`，实测精度 `{a2.observed_time_precision}`，"
+            f"有效容差 `{a2.effective_time_tol}`）",
             f"- **未解释丢样总数**：`{a2.total_unexplained_drops}`"
             f"（已解释边界丢样：`{a2.total_explained_drops}`）",
             f"- **未解释多出 / 值偏差 / 有效性偏差**：`{a2.total_unexplained_extras}` / "
