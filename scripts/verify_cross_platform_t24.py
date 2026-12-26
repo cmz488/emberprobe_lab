@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import importlib.metadata
 import json
@@ -19,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import emberlab
-from emberlab.kernel_backend import runtime_dir_path, stop_backend
+from emberlab.kernel_backend import (
+    ProjectAuthorizationError,
+    runtime_dir_path,
+    stop_backend,
+)
 from emberlab.release_evidence import (
     RELEASE_EVIDENCE_SCHEMA_VERSION,
     canonical_json_sha256,
@@ -214,8 +217,8 @@ def _try_rmtree_once(path: Path) -> OSError | None:
     return None
 
 
-def _rmtree_with_retry(path: Path, *, timeout_s: float = 6.0) -> None:
-    """兼容 Windows 日志句柄短暂延迟释放的目录树删除。"""
+def _rmtree_with_retry(path: Path, *, timeout_s: float = 15.0) -> None:
+    """兼容 Windows 日志句柄短暂延迟释放的目录树删除，超时后显式报错。"""
     deadline = time.monotonic() + timeout_s
     while path.exists():
         err = _try_rmtree_once(path)
@@ -223,7 +226,7 @@ def _rmtree_with_retry(path: Path, *, timeout_s: float = 6.0) -> None:
             return
         if time.monotonic() >= deadline:
             raise err
-        time.sleep(0.05)
+        time.sleep(0.1)
 
 
 def _resolve_git_commit() -> str:
@@ -320,12 +323,26 @@ def _assert_replay_guard_fields(
 
 
 def _stop_and_wipe_runtime(ws: Path) -> None:
-    """停止工程后端并清空 .runtime 临时缓存。"""
+    """停止工程后端并带重试清空 .runtime 临时缓存，确保释放 backend.log 句柄。"""
     stop_proc = _run_cli("stop", str(ws), "--json", cwd=ws)
-    assert stop_proc.returncode == 0, stop_proc.stderr
+    assert stop_proc.returncode == 0, stop_proc.stdout or stop_proc.stderr
     rt_dir = runtime_dir_path(ws)
     if rt_dir.exists():
-        _rmtree_with_retry(rt_dir)
+        _rmtree_with_retry(rt_dir, timeout_s=15.0)
+
+
+def _ensure_backend_stopped(ws: Path) -> None:
+    """在清理临时目录前显式停止工程后端并等待运行态退出，不静默吞错。"""
+    if not (ws / "emberlab").is_dir():
+        return
+    try:
+        stop_result = stop_backend(ws, timeout_s=15.0)
+    except ProjectAuthorizationError:
+        return
+    assert stop_result.state == "stopped", f"后端未正常停止：{stop_result.state}"
+    rt_dir = runtime_dir_path(ws)
+    if rt_dir.exists():
+        _rmtree_with_retry(rt_dir, timeout_s=15.0)
 
 
 def _run_temperature_replay_case(ws: Path, base: Path) -> dict[str, Any]:
@@ -387,6 +404,7 @@ def _run_temperature_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     assert parent_unchanged, "temperature_stats_replay 父运行目录 SHA-256 发生变化"
     replay_results = json.loads((Path(rep["replay_run_dir"]) / "results.json").read_text("utf-8"))
     custom = replay_results["custom_result"]
+    _stop_and_wipe_runtime(ws)
 
     return {
         "case_id": "temperature_stats_replay",
@@ -496,6 +514,7 @@ def _run_damping_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     rep_json = json.loads(Path(exp_doc["json_path"]).read_text(encoding="utf-8"))
     model = rep_json["estimation"]["model"]
     fit = rep_json["estimation"]["fit_metrics"]
+    _stop_and_wipe_runtime(ws)
 
     return {
         "case_id": "mechanical_damping_report_replay",
@@ -639,6 +658,7 @@ def _run_pid_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     ranking = [row["candidate_id"] for row in table]
     baseline_row = next(row for row in table if row["is_baseline"])
     best_row = next(row for row in table if row["rank"] == 1)
+    _stop_and_wipe_runtime(ws)
 
     return {
         "case_id": "thermal_pid_report_replay",
@@ -686,15 +706,17 @@ def _execute_all_platform_cases(base: Path) -> tuple[dict[str, Any], list[dict[s
         pid_case = _run_pid_report_replay_case(ws, base)
         return (install_checks, [temp_case, damp_case, pid_case])
     finally:
-        with contextlib.suppress(Exception):
-            stop_backend(ws, timeout_s=8.0)
+        _ensure_backend_stopped(ws)
 
 
 def run_cross_platform_verification() -> dict[str, Any]:
     """在隔离临时工程执行本平台安装、启动与三组固定录制离线重放并返回脱敏证据。"""
     exec_env, ci_run_url, ci_job_name = _resolve_ci_metadata()
-    with tempfile.TemporaryDirectory(prefix="emberlab-t24-xplat-") as tmp_dir:
-        install_checks, replays = _execute_all_platform_cases(Path(tmp_dir))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="emberlab-t24-xplat-"))
+    try:
+        install_checks, replays = _execute_all_platform_cases(tmp_dir)
+    finally:
+        _rmtree_with_retry(tmp_dir, timeout_s=15.0)
 
     payload: dict[str, Any] = {
         "schema_version": RELEASE_EVIDENCE_SCHEMA_VERSION,

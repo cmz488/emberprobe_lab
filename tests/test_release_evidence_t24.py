@@ -586,6 +586,41 @@ def test_replay_guard_assertion_helper_fails_closed() -> None:
             verify_cross_platform_t24._assert_replay_guard_fields("bad_case", **kwargs)
 
 
+def test_rmtree_with_retry_recovers_from_transient_lock_and_raises_on_persistent_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模拟 Windows backend.log 短时占用：重试后成功删除；持续占用超时后显式报错。"""
+    target = tmp_path / "locked_dir"
+    (target / ".runtime").mkdir(parents=True)
+    (target / ".runtime" / "backend.log").write_text("log", encoding="utf-8")
+
+    real_once = verify_cross_platform_t24._try_rmtree_once
+    attempts = {"count": 0}
+
+    def _flaky_once(path: Path) -> OSError | None:
+        attempts["count"] += 1
+        if attempts["count"] <= 3:
+            return PermissionError("[WinError 32] file in use: backend.log")
+        return real_once(path)
+
+    monkeypatch.setattr(verify_cross_platform_t24, "_try_rmtree_once", _flaky_once)
+    monkeypatch.setattr(verify_cross_platform_t24.time, "sleep", lambda _s: None)
+    verify_cross_platform_t24._rmtree_with_retry(target, timeout_s=2.0)
+    assert not target.exists()
+    assert attempts["count"] == 4
+
+    stuck = tmp_path / "stuck_dir"
+    stuck.mkdir()
+    monkeypatch.setattr(
+        verify_cross_platform_t24,
+        "_try_rmtree_once",
+        lambda _p: PermissionError("[WinError 32] permanently locked"),
+    )
+    with pytest.raises(PermissionError, match="permanently locked"):
+        verify_cross_platform_t24._rmtree_with_retry(stuck, timeout_s=0.01)
+
+
 def test_parse_rejects_malformed_bundle_fail_closed() -> None:
     """解析器对缺失或非法布尔/SHA/状态字段必须严格抛 ValueError。"""
     bad = copy.deepcopy(_make_honest_bundle())
