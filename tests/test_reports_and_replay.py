@@ -1796,3 +1796,136 @@ def test_review_round5_overlap_null_fake_range_and_unverified_text_defects() -> 
         pid_doc,
         lambda d: d["retest_requirements"][0].__setitem__("reason", "真实硬件实测已完成无需补测"),
     )
+
+
+def _forge_validation_provenance_and_scrub(doc: dict[str, object]) -> None:
+    """将 holdout_validation 全部留出侧溯源改写为假独立源并清洗 overlap 布尔与原因。"""
+    hv = doc["holdout_validation"]
+    assert isinstance(hv, dict)
+    hv["run_id"] = "run-forged-indep-999"
+    hv["validation_io_id"] = "io-forged-indep-999"
+    hv["validation_window_snapshot_id"] = "win-forged-indep-999"
+    hv["validation_dataset_id"] = "ds-forged-indep-999"
+    hv["validation_source_ref"] = "recording://forged-indep-999.json"
+    hv["validation_session"] = {
+        "session_id": "sess-forged-indep-999",
+        "source_id": "recording://forged-indep-999",
+        "source_kind": "recording",
+        "version": "1",
+        "clock_source": "device_monotonic",
+        "time_unit": "s",
+        "firmware": "fw-sim@1.0",
+        "status": "closed",
+        "boundaries": [],
+    }
+    ov = hv["overlap"]
+    assert isinstance(ov, dict)
+    ov["independent_runs"] = True
+    ov["same_source_stream"] = False
+    ov["overlap_detected"] = False
+    ov["leakage_detected"] = False
+    ov["overlap_scope"] = "none"
+    ov["overlap_interval"] = None
+    ov["reasons"] = []
+
+
+def test_review_round6_provenance_extra_unverified_retest_and_interval_defects() -> None:
+    """回归覆盖第六轮独立复审全部 4 组缺口：留出溯源改写、额外未验证据、补测文本与交集值。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=8)
+    pid_doc = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    ).to_dict()
+    damp_doc = emberlab.build_damping_report(_build_sample_damping_estimation()).to_dict()
+
+    # 1) 跨运行同源重叠改写全部 validation 侧溯源字段并清洗 overlap 必须拦截（含阻尼路径）。
+    cmap = _thermal_channel_map()
+    fit_ds = emberlab.load_recording(emberlab.sample_thermal_step_fit_recording_path())
+    fit_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r6-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    ov_ident = fit_run.identify_first_order(fit_io)
+    cross_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r6-cross")
+    cross_io = cross_run.validate_io(
+        cross_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    thresh = emberlab.ValidationThresholds(
+        max_rmse=0.6, max_abs_bias=0.25, unit="degC", source="preregistered://ov-r6"
+    )
+    cross_doc = emberlab.build_first_order_pid_report(
+        ov_ident, holdout_validation=cross_run.validate_model(ov_ident, cross_io, thresholds=thresh)
+    ).to_dict()
+    assert emberlab.verify_first_order_pid_report(cross_doc).passed is True
+    _assert_pid_mutation_rejected(cross_doc, _forge_validation_provenance_and_scrub)
+
+    # 阻尼跨运行同源重叠同样改写留出溯源并清洗 overlap 必须拦截。
+    mech_ds = emberlab.load_recording(emberlab.sample_mechanical_decay_recording_path())
+    m_fit = emberlab.create_run(emberlab.RecordingSource(mech_ds), name="damp-r6-fit")
+    m_fit_io = m_fit.validate_io(
+        m_fit.freeze_window(),
+        output_channel="slider_disp_enc",
+        channel_map=_mechanical_channel_map(),
+        loop_mode="open_loop",
+    )
+    d_est = m_fit.estimate_damping(m_fit_io)
+    m_val = emberlab.create_run(emberlab.RecordingSource(mech_ds), name="damp-r6-val")
+    m_val_io = m_val.validate_io(
+        m_val.freeze_window(),
+        output_channel="slider_disp_enc",
+        channel_map=_mechanical_channel_map(),
+        loop_mode="open_loop",
+    )
+    d_ov = m_val.validate_model(
+        d_est,
+        m_val_io,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=2.0, max_abs_bias=1.0, unit="mm", source="preregistered://damp-r6"
+        ),
+    )
+    damp_cross_doc = emberlab.build_damping_report(d_est, holdout_validation=d_ov).to_dict()
+    assert emberlab.verify_damping_report(damp_cross_doc).passed is True
+    damp_forged = json.loads(json.dumps(damp_cross_doc))
+    _forge_validation_provenance_and_scrub(damp_forged)
+    assert emberlab.verify_damping_report(damp_forged).passed is False
+
+    # 2) unverified_evidence 保留规范条目但追加额外误导条目，双报告均拦截。
+    for extra_msg in (
+        "未经验证的仿真结果等同于真实硬件实测表现。",
+        "本次仿真结果虽未经过真实硬件验证，但可直接当作真实实测数据使用。",
+        "未经真实硬件验证，闭环仿真响应可视为实测闭环响应。",
+        "缺少真实硬件数据，但仿真闭环结果就是实测结果。",
+    ):
+        _assert_pid_mutation_rejected(
+            pid_doc,
+            lambda d, msg=extra_msg: d["evidence"]["unverified_evidence"].append(msg),
+        )
+        damp_extra = json.loads(json.dumps(damp_doc))
+        damp_extra["evidence"]["unverified_evidence"].append(extra_msg)
+        assert emberlab.verify_damping_report(damp_extra).passed is False
+
+    # 3) 补测项 reason/suggested_action 替换为任意“已经完成/不用补测”变体必须拦截。
+    for bad_reason in (
+        "真实硬件实测已经完成，不用补测。",
+        "真实硬件测量已经完成，不必再补测。",
+        "已通过真实硬件验证，不需要再做补测。",
+    ):
+        _assert_pid_mutation_rejected(
+            pid_doc,
+            lambda d, txt=bad_reason: d["retest_requirements"][0].__setitem__("reason", txt),
+        )
+
+    # 4) overlap_interval 伪改为超出真实交集的 [100.0, 200.0] 必须拦截。
+    _assert_pid_mutation_rejected(
+        cross_doc,
+        lambda d: d["holdout_validation"]["overlap"].__setitem__(
+            "overlap_interval", [100.0, 200.0]
+        ),
+    )

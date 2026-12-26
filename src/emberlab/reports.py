@@ -39,7 +39,9 @@ from emberlab.report_models import (
     RetestRequirement,
     SeriesEvidenceLayer,
     append_unique_str,
+    build_damping_retest_requirements,
     build_damping_unverified_evidence,
+    build_first_order_retest_requirements,
     build_first_order_unverified_evidence,
     build_layer_descriptions,
     resolve_evidence_origin,
@@ -174,113 +176,25 @@ def _build_damping_retests_and_unverified(
     hardware_measured: bool,
     replay_ref: ReplayReferenceSummary | None,
 ) -> tuple[tuple[RetestRequirement, ...], tuple[str, ...]]:
-    """汇总独立阻尼报告的补测需求清单与明确未验证证据。"""
-    retests: list[RetestRequirement] = []
-    seen: set[str] = set()
-    unverified: list[str] = []
-
-    if not hardware_measured:
-        append_unique_str(
-            unverified,
-            "缺少真实机械教学台与真实 MCU 传感器的实机自由衰减采样记录"
-            "（模拟或未核验录制不等于实测）。",
-        )
-        _add_retest(
-            retests,
-            seen,
-            code="damping_real_hardware_measurement",
-            priority="required",
-            category="真机实测证据",
-            reason="当前阻尼报告并非基于带真机证明的真实硬件实测记录。",
-            suggested_action=(
-                "在真实机械教学台上通过 EmberProbe 采集自由衰减原始记录并附真机采集证明。"
-            ),
-        )
-
-    if not estimation.identifiable:
-        reasons = ", ".join(estimation.rejection_reasons) or "unidentifiable"
-        _add_retest(
-            retests,
-            seen,
-            code="damping_unidentifiable",
-            priority="required",
-            category="自由衰减可辨识性",
-            reason=f"当前记录不可辨识（{reasons}），无法给出可靠阻尼比与频率估计。",
-            suggested_action=(
-                "确保开环无外部激励、消除断点与单位缺失，补采至少 2–3 个清晰欠阻尼衰减周期。"
-            ),
-        )
-
-    if estimation.physical_damping is None:
-        reasons = (
-            ", ".join(estimation.physical_damping_rejection_reasons)
-            or "missing_physical_constraints"
-        )
-        append_unique_str(
-            unverified,
-            "尚未提供已校准质量/转动惯量与运动坐标约束，"
-            "有量纲物理阻尼系数与刚度未验证且已拒绝推算。",
-        )
-        _add_retest(
-            retests,
-            seen,
-            code="damping_physical_constraints",
-            priority="required",
-            category="物理约束标定",
-            reason=f"缺少已校准物理约束（{reasons}），仅支持无量纲阻尼比与频率。",
-            suggested_action=(
-                "独立称重/标定等效质量或转动惯量及运动坐标标定依据后重新计算有量纲阻尼系数。"
-            ),
-        )
-
+    """汇总独立阻尼报告的规范补测需求清单与明确未验证证据。"""
     sens = estimation.interval_sensitivity
-    if sens is not None and sens.status in ("sensitive", "insufficient"):
-        _add_retest(
-            retests,
-            seen,
-            code="damping_interval_sensitivity",
-            priority="recommended" if sens.status == "sensitive" else "required",
-            category="区间敏感性",
-            reason=sens.summary,
-            suggested_action="按不同初始释放幅值与更长衰减区间分组复测，核查是否存在库仑摩擦或非线性阻尼。",
+    retests = list(
+        build_damping_retest_requirements(
+            hardware_measured=hardware_measured,
+            identifiable=estimation.identifiable,
+            rejection_reasons=estimation.rejection_reasons,
+            has_physical_damping=estimation.physical_damping is not None,
+            physical_rejection_reasons=estimation.physical_damping_rejection_reasons,
+            sensitivity_status=sens.status if sens is not None else None,
+            sensitivity_summary=sens.summary if sens is not None else "",
+            holdout_status=holdout_validation.status if holdout_validation is not None else None,
+            holdout_rejection_reasons=(
+                holdout_validation.rejection_reasons if holdout_validation is not None else ()
+            ),
         )
-
-    if holdout_validation is None:
-        append_unique_str(
-            unverified,
-            "当前阻尼估计尚未经独立自由衰减复现记录留出验证（status='unvalidated'）。",
-        )
-        _add_retest(
-            retests,
-            seen,
-            code="damping_independent_holdout",
-            priority="required",
-            category="独立复现验证",
-            reason="仅有单次拟合记录，拟合误差低不能单独证明阻尼参数可复现。",
-            suggested_action="采集另一次独立自由衰减释放记录并调用 validate_model 核验预测误差。",
-        )
-    elif holdout_validation.status != "validated":
-        reasons = ", ".join(holdout_validation.rejection_reasons) or holdout_validation.status
-        append_unique_str(
-            unverified,
-            f"自由衰减独立留出验证未通过（status='{holdout_validation.status}'）。",
-        )
-        _add_retest(
-            retests,
-            seen,
-            code="damping_holdout_failed",
-            priority="required",
-            category="独立复现验证",
-            reason=f"独立复现验证未通过（{reasons}）。",
-            suggested_action="核查释放工况、传感器零漂与非线性阻尼并重新采集独立验证记录。",
-        )
-
-    if replay_ref is None:
-        append_unique_str(
-            unverified,
-            "当前报告对象尚未关联 T21 持久化运行离线重放记录（可经 emberlab report verify 补齐）。",
-        )
-    else:
+    )
+    seen = {item.code for item in retests}
+    if replay_ref is not None:
         for item in _retest_from_replay_ref(replay_ref):
             _add_retest(
                 retests,
@@ -657,113 +571,35 @@ def _build_pid_retests_and_unverified(
     hardware_measured: bool,
     replay_ref: ReplayReferenceSummary | None,
 ) -> tuple[tuple[RetestRequirement, ...], tuple[str, ...]]:
-    """汇总一阶模型与 PID 对照报告的补测需求与明确未验证证据清单。"""
-    retests: list[RetestRequirement] = []
-    seen: set[str] = set()
-    unverified: list[str] = []
-
-    if not hardware_measured:
-        append_unique_str(
-            unverified,
-            "缺少真实 MCU 与普通传感器对象实测输入输出记录（内置仿真/教学录制不等于实测）。",
+    """汇总一阶模型与 PID 对照报告的规范补测需求与明确未验证证据清单。"""
+    retests = list(
+        build_first_order_retest_requirements(
+            hardware_measured=hardware_measured,
+            identifiable=identification.identifiable,
+            rejection_reasons=identification.rejection_reasons,
+            holdout_status=holdout_validation.status if holdout_validation is not None else None,
+            holdout_ready=(
+                bool(holdout_validation.ready_for_tuning) if holdout_validation else False
+            ),
+            holdout_block_reasons=(
+                holdout_validation.tuning_block_reasons if holdout_validation is not None else ()
+            ),
+            holdout_remediations=(
+                holdout_validation.remediation_suggestions if holdout_validation is not None else ()
+            ),
+            tuning_rec_status=(
+                pid_tuning.recommendation_status if pid_tuning is not None else None
+            ),
+            tuning_no_rec_reason=(
+                pid_tuning.no_recommendation_reason if pid_tuning is not None else None
+            ),
+            tuning_remediations=(
+                pid_tuning.remediation_suggestions if pid_tuning is not None else ()
+            ),
         )
-        _add_retest(
-            retests,
-            seen,
-            code="plant_real_hardware_measurement",
-            priority="required",
-            category="真机实测证据",
-            reason="当前一阶辨识与留出验证输入未附带真机硬件实测证明。",
-            suggested_action="使用真实受控教学对象采集开环阶跃拟合段与独立留出验证段实测记录。",
-        )
-
-    if not identification.identifiable:
-        reasons = ", ".join(identification.rejection_reasons) or "unidentifiable"
-        _add_retest(
-            retests,
-            seen,
-            code="first_order_unidentifiable",
-            priority="required",
-            category="系统辨识",
-            reason=f"一阶对象模型不可辨识（{reasons}），已阻断留出验证与 PID 整定。",
-            suggested_action="补测带明确实际输入激励、已确认单位且无断点的开环阶跃或多阶跃响应。",
-        )
-
-    if holdout_validation is None:
-        append_unique_str(unverified, "模型尚未经独立留出数据验证，禁止进入 PID 参数整定。")
-        _add_retest(
-            retests,
-            seen,
-            code="missing_holdout_validation",
-            priority="required",
-            category="独立留出验证",
-            reason="缺少独立留出验证结果，拟合误差低不能单独作为模型通过依据。",
-            suggested_action="采集另一独立运行的激励响应记录并完成预登记阈值留出验证。",
-        )
-    elif not holdout_validation.ready_for_tuning:
-        reasons = ", ".join(holdout_validation.tuning_block_reasons) or holdout_validation.status
-        suggestion = (
-            "；".join(holdout_validation.remediation_suggestions)
-            or "排查模型失配、区间重叠或数据质量问题后重新采集独立验证集。"
-        )
-        append_unique_str(
-            unverified,
-            f"模型未通过独立留出整定门禁（status='{holdout_validation.status}'，reasons={reasons}）。",
-        )
-        _add_retest(
-            retests,
-            seen,
-            code="holdout_validation_blocked",
-            priority="required",
-            category="独立留出验证",
-            reason=f"留出验证未放行整定（{reasons}）。",
-            suggested_action=suggestion,
-        )
-
-    if pid_tuning is not None:
-        append_unique_str(
-            unverified,
-            "PID 基线与候选响应均为指定一阶模型与场景下的控制仿真预测，"
-            "尚未在真实 MCU 闭环台架验证（hardware_written=False）。",
-        )
-        if pid_tuning.recommendation_status in (
-            "blocked",
-            "no_feasible_candidate",
-            "no_improvement",
-        ):
-            suggestion = (
-                "；".join(pid_tuning.remediation_suggestions)
-                or "检查硬约束、搜索范围与基线定义，或补测更宽工况的实测数据后重新整定。"
-            )
-            prio = (
-                "required"
-                if pid_tuning.recommendation_status != "no_improvement"
-                else "recommended"
-            )
-            _add_retest(
-                retests,
-                seen,
-                code=f"pid_tuning_{pid_tuning.recommendation_status}",
-                priority=prio,
-                category="PID 整定与对照",
-                reason=(
-                    pid_tuning.no_recommendation_reason
-                    or f"整定状态：{pid_tuning.recommendation_status}。"
-                ),
-                suggested_action=suggestion,
-            )
-    elif pid_baseline is not None:
-        append_unique_str(
-            unverified,
-            "仅完成 PID 基线闭环仿真，尚未运行自动候选搜索且未在真实硬件闭环验证。",
-        )
-
-    if replay_ref is None:
-        append_unique_str(
-            unverified,
-            "当前报告对象尚未关联 T21 持久化运行离线重放记录（可经 emberlab report verify 补齐）。",
-        )
-    else:
+    )
+    seen = {item.code for item in retests}
+    if replay_ref is not None:
         for item in _retest_from_replay_ref(replay_ref):
             _add_retest(
                 retests,

@@ -138,6 +138,239 @@ def build_first_order_unverified_evidence(
         )
     return tuple(items)
 
+
+def build_damping_retest_requirements(
+    *,
+    hardware_measured: bool,
+    identifiable: bool,
+    rejection_reasons: Sequence[str],
+    has_physical_damping: bool,
+    physical_rejection_reasons: Sequence[str],
+    sensitivity_status: str | None,
+    sensitivity_summary: str,
+    holdout_status: str | None,
+    holdout_rejection_reasons: Sequence[str],
+) -> tuple[RetestRequirement, ...]:
+    """生成阻尼报告的规范补测需求元组（构建与离线复核共用单一真源）。"""
+    items: list[RetestRequirement] = []
+    if not hardware_measured:
+        items.append(
+            RetestRequirement(
+                code="damping_real_hardware_measurement",
+                priority="required",
+                category="真机实测证据",
+                reason="当前阻尼报告并非基于带真机证明的真实硬件实测记录。",
+                suggested_action=(
+                    "在真实机械教学台上通过 EmberProbe 采集自由衰减原始记录并附真机采集证明。"
+                ),
+            )
+        )
+    if not identifiable:
+        reasons = ", ".join(rejection_reasons) or "unidentifiable"
+        items.append(
+            RetestRequirement(
+                code="damping_unidentifiable",
+                priority="required",
+                category="自由衰减可辨识性",
+                reason=f"当前记录不可辨识（{reasons}），无法给出可靠阻尼比与频率估计。",
+                suggested_action=(
+                    "确保开环无外部激励、消除断点与单位缺失，补采至少 2–3 个清晰欠阻尼衰减周期。"
+                ),
+            )
+        )
+    if not has_physical_damping:
+        reasons = ", ".join(physical_rejection_reasons) or "missing_physical_constraints"
+        items.append(
+            RetestRequirement(
+                code="damping_physical_constraints",
+                priority="required",
+                category="物理约束标定",
+                reason=f"缺少已校准物理约束（{reasons}），仅支持无量纲阻尼比与频率。",
+                suggested_action=(
+                    "独立称重/标定等效质量或转动惯量及运动坐标标定依据后重新计算有量纲阻尼系数。"
+                ),
+            )
+        )
+    if sensitivity_status in ("sensitive", "insufficient"):
+        items.append(
+            RetestRequirement(
+                code="damping_interval_sensitivity",
+                priority="recommended" if sensitivity_status == "sensitive" else "required",
+                category="区间敏感性",
+                reason=sensitivity_summary,
+                suggested_action=(
+                    "按不同初始释放幅值与更长衰减区间分组复测，核查是否存在库仑摩擦或非线性阻尼。"
+                ),
+            )
+        )
+    if holdout_status is None:
+        items.append(
+            RetestRequirement(
+                code="damping_independent_holdout",
+                priority="required",
+                category="独立复现验证",
+                reason="仅有单次拟合记录，拟合误差低不能单独证明阻尼参数可复现。",
+                suggested_action=(
+                    "采集另一次独立自由衰减释放记录并调用 validate_model 核验预测误差。"
+                ),
+            )
+        )
+    elif holdout_status != "validated":
+        reasons = ", ".join(holdout_rejection_reasons) or holdout_status
+        items.append(
+            RetestRequirement(
+                code="damping_holdout_failed",
+                priority="required",
+                category="独立复现验证",
+                reason=f"独立复现验证未通过（{reasons}）。",
+                suggested_action="核查释放工况、传感器零漂与非线性阻尼并重新采集独立验证记录。",
+            )
+        )
+    return tuple(items)
+
+
+def build_first_order_retest_requirements(
+    *,
+    hardware_measured: bool,
+    identifiable: bool,
+    rejection_reasons: Sequence[str],
+    holdout_status: str | None,
+    holdout_ready: bool,
+    holdout_block_reasons: Sequence[str],
+    holdout_remediations: Sequence[str],
+    tuning_rec_status: str | None,
+    tuning_no_rec_reason: str | None,
+    tuning_remediations: Sequence[str],
+) -> tuple[RetestRequirement, ...]:
+    """生成一阶模型 PID 报告的规范补测需求元组（构建与离线复核共用单一真源）。"""
+    items: list[RetestRequirement] = []
+    if not hardware_measured:
+        items.append(
+            RetestRequirement(
+                code="plant_real_hardware_measurement",
+                priority="required",
+                category="真机实测证据",
+                reason="当前一阶辨识与留出验证输入未附带真机硬件实测证明。",
+                suggested_action="使用真实受控教学对象采集开环阶跃拟合段与独立留出验证段实测记录。",
+            )
+        )
+    if not identifiable:
+        reasons = ", ".join(rejection_reasons) or "unidentifiable"
+        items.append(
+            RetestRequirement(
+                code="first_order_unidentifiable",
+                priority="required",
+                category="系统辨识",
+                reason=f"一阶对象模型不可辨识（{reasons}），已阻断留出验证与 PID 整定。",
+                suggested_action="补测带明确实际输入激励、已确认单位且无断点的开环阶跃或多阶跃响应。",
+            )
+        )
+    if holdout_status is None:
+        items.append(
+            RetestRequirement(
+                code="missing_holdout_validation",
+                priority="required",
+                category="独立留出验证",
+                reason="缺少独立留出验证结果，拟合误差低不能单独作为模型通过依据。",
+                suggested_action="采集另一独立运行的激励响应记录并完成预登记阈值留出验证。",
+            )
+        )
+    elif not holdout_ready:
+        reasons = ", ".join(holdout_block_reasons) or holdout_status
+        suggestion = (
+            "；".join(holdout_remediations)
+            or "排查模型失配、区间重叠或数据质量问题后重新采集独立验证集。"
+        )
+        items.append(
+            RetestRequirement(
+                code="holdout_validation_blocked",
+                priority="required",
+                category="独立留出验证",
+                reason=f"留出验证未放行整定（{reasons}）。",
+                suggested_action=suggestion,
+            )
+        )
+    if tuning_rec_status in ("blocked", "no_feasible_candidate", "no_improvement"):
+        suggestion = (
+            "；".join(tuning_remediations)
+            or "检查硬约束、搜索范围与基线定义，或补测更宽工况的实测数据后重新整定。"
+        )
+        prio: RetestPriority = (
+            "required" if tuning_rec_status != "no_improvement" else "recommended"
+        )
+        items.append(
+            RetestRequirement(
+                code=f"pid_tuning_{tuning_rec_status}",
+                priority=prio,
+                category="PID 整定与对照",
+                reason=tuning_no_rec_reason or f"整定状态：{tuning_rec_status}。",
+                suggested_action=suggestion,
+            )
+        )
+    return tuple(items)
+
+
+def build_replay_retest_requirements(
+    *,
+    parent_run_id: str,
+    materials_complete: bool,
+    missing_paths: Sequence[str],
+    materials_intact: bool,
+    tampered_count: int,
+    integrity_manifest_present: bool,
+    within_tolerance: bool | None,
+    verdict: str,
+) -> tuple[RetestRequirement, ...]:
+    """根据 T21 重放摘要状态生成规范补测/修复需求元组（构建与复核共用单一真源）。"""
+    items: list[RetestRequirement] = []
+    if not materials_complete or missing_paths:
+        paths = ", ".join(missing_paths) or "持久材料"
+        items.append(
+            RetestRequirement(
+                code="replay_missing_materials",
+                priority="required",
+                category="离线重放材料",
+                reason=f"父运行 {parent_run_id} 缺少重放材料（{paths}），无法完成完整复现。",
+                suggested_action="补充持久化输入与配置快照或重新采集并固化完整运行记录后再复核。",
+            )
+        )
+    if not materials_intact or tampered_count > 0:
+        items.append(
+            RetestRequirement(
+                code="replay_integrity_failed",
+                priority="required",
+                category="完整性防篡改",
+                reason=f"父运行 {parent_run_id} 完整性校验失败，已阻断重放。",
+                suggested_action="排查磁盘记录篡改来源，使用未篡改原始运行重新执行离线重放。",
+            )
+        )
+    if not integrity_manifest_present:
+        items.append(
+            RetestRequirement(
+                code="replay_missing_integrity_manifest",
+                priority="recommended",
+                category="完整性清单",
+                reason=(
+                    "父运行缺少 integrity.json，旧记录无法验证 results.json 与 "
+                    "metadata.json 防篡改。"
+                ),
+                suggested_action="使用当前版本重新固化运行记录以生成完整 integrity.json 校验链。",
+            )
+        )
+    if within_tolerance is False or verdict in ("tolerance_exceeded", "execution_diverged"):
+        items.append(
+            RetestRequirement(
+                code="replay_divergence",
+                priority="required",
+                category="离线重放一致性",
+                reason=f"重放结论为 {verdict}，指标或输出超出预登记容差。",
+                suggested_action=(
+                    "核对 diff 中的依赖版本、随机种子与输入差异，修复非确定性后重新重放。"
+                ),
+            )
+        )
+    return tuple(items)
+
 _SIM_MARKER_RE = re.compile(
     r"(?:^|[/\\:@._-])(?:sim|simulation|synthetic|fixture|samples|mock|fake|rehearsal|demo)"
     r"(?:$|[/\\:@._-])|^memory://",

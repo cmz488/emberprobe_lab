@@ -344,7 +344,7 @@ def _verify_damping_holdout(
     primary = payload.get("estimation") if isinstance(payload.get("estimation"), Mapping) else None
     if not isinstance(hv.get("metrics"), Mapping):
         ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
-            hv, "damping.holdout", checks, mismatches, primary=primary, tol=tol
+            hv, "damping.holdout", checks, mismatches, primary=primary, payload=payload, tol=tol
         )
         if hv.get("status") == "validated":
             return fail_check(
@@ -425,6 +425,7 @@ def _verify_damping_holdout(
             checks=checks,
             mismatches=mismatches,
             primary=primary,
+            payload=payload,
         )
         and ok
     )
@@ -802,7 +803,7 @@ def _verify_first_order_holdout(
     primary = raw_ident if isinstance(raw_ident, Mapping) else None
     if not isinstance(hv.get("metrics"), Mapping):
         ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
-            hv, "first_order.holdout", checks, mismatches, primary=primary, tol=tol
+            hv, "first_order.holdout", checks, mismatches, primary=primary, payload=payload, tol=tol
         )
         if hv.get("status") == "validated" or hv.get("ready_for_tuning") or ready:
             return fail_check(
@@ -886,6 +887,7 @@ def _verify_first_order_holdout(
             checks=checks,
             mismatches=mismatches,
             primary=primary,
+            payload=payload,
         )
         and ok
     )

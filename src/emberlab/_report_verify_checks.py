@@ -29,9 +29,12 @@ from emberlab.report_models import (
     ReportVerificationCheck,
     RetestRequirement,
     _has_simulation_marker,
+    build_damping_retest_requirements,
     build_damping_unverified_evidence,
+    build_first_order_retest_requirements,
     build_first_order_unverified_evidence,
     build_layer_descriptions,
+    build_replay_retest_requirements,
 )
 
 VALID_EVIDENCE_LAYERS = frozenset(
@@ -551,6 +554,7 @@ def _verify_unverified_evidence_block(
 
     expected_entries = _derive_expected_unverified_entries(payload, origin, hw_measured)
     present_set = set(items)
+    expected_set = set(expected_entries)
     for idx, exp_entry in enumerate(expected_entries):
         if exp_entry not in present_set:
             ok = fail_check(
@@ -560,6 +564,16 @@ def _verify_unverified_evidence_block(
                 "evidence",
                 f"unverified_evidence 缺少规范未验证声明：{exp_entry}",
             )
+    extra_entries = [x for x in items if x not in expected_set]
+    if extra_entries:
+        ok = fail_check(
+            checks,
+            mismatches,
+            "evidence.unverified_extra",
+            "evidence",
+            f"unverified_evidence 包含非规范额外条目（禁止注入自定义误导声明）："
+            f"{extra_entries[0]!r}",
+        )
     return ok
 
 
@@ -840,6 +854,119 @@ def _index_retest_items_strict(
     return by_code
 
 
+def _as_str_tuple(raw: object) -> tuple[str, ...]:
+    """将 JSON 列表安全提取为字符串元组。"""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(str(item) for item in raw)
+
+
+def _derive_replay_retests_from_payload(
+    payload: Mapping[str, Any],
+) -> tuple[RetestRequirement, ...]:
+    """从报告内嵌 replay_reference 字典推导规范重放补测项。"""
+    raw = payload.get("replay_reference")
+    if not isinstance(raw, Mapping):
+        return ()
+    raw_missing = raw.get("missing_items")
+    missing_paths = (
+        [str(i.get("path")) for i in raw_missing if isinstance(i, Mapping)]
+        if isinstance(raw_missing, Sequence) and not isinstance(raw_missing, (str, bytes))
+        else []
+    )
+    raw_tampered = raw.get("tampered_items")
+    tampered_cnt = (
+        len(raw_tampered)
+        if isinstance(raw_tampered, Sequence) and not isinstance(raw_tampered, (str, bytes))
+        else 0
+    )
+    return build_replay_retest_requirements(
+        parent_run_id=str(raw.get("parent_run_id") or ""),
+        materials_complete=bool(raw.get("materials_complete", True)),
+        missing_paths=missing_paths,
+        materials_intact=bool(raw.get("materials_intact", True)),
+        tampered_count=tampered_cnt,
+        integrity_manifest_present=bool(raw.get("integrity_manifest_present", True)),
+        within_tolerance=raw.get("within_tolerance")
+        if isinstance(raw.get("within_tolerance"), bool)
+        else None,
+        verdict=str(raw.get("verdict") or ""),
+    )
+
+
+def _derive_canonical_retests(
+    payload: Mapping[str, Any],
+    *,
+    origin: ReportEvidenceOrigin,
+    hw_measured: bool,
+) -> tuple[RetestRequirement, ...]:
+    """调用 report_models 单一真源完整推导报告规范补测需求元组（含内嵌重放项）。"""
+    eff_hw = hw_measured and origin == "real_hardware_measurement"
+    hv = payload.get("holdout_validation")
+    hv_map = hv if isinstance(hv, Mapping) else None
+    hv_status = str(hv_map.get("status")) if hv_map is not None and hv_map.get("status") else None
+
+    if payload.get("report_kind") == "damping_analysis":
+        est = payload.get("estimation")
+        est_map = est if isinstance(est, Mapping) else {}
+        sens = est_map.get("interval_sensitivity")
+        sens_map = sens if isinstance(sens, Mapping) else None
+        base_items = build_damping_retest_requirements(
+            hardware_measured=eff_hw,
+            identifiable=est_map.get("identifiable") is True,
+            rejection_reasons=_as_str_tuple(est_map.get("rejection_reasons")),
+            has_physical_damping=est_map.get("physical_damping") is not None,
+            physical_rejection_reasons=_as_str_tuple(
+                est_map.get("physical_damping_rejection_reasons")
+            ),
+            sensitivity_status=str(sens_map.get("status")) if sens_map else None,
+            sensitivity_summary=str(sens_map.get("summary") or "") if sens_map else "",
+            holdout_status=hv_status,
+            holdout_rejection_reasons=_as_str_tuple(
+                hv_map.get("rejection_reasons") if hv_map else ()
+            ),
+        )
+    else:
+        ident = payload.get("identification")
+        ident_map = ident if isinstance(ident, Mapping) else {}
+        tuning = payload.get("pid_tuning")
+        t_map = tuning if isinstance(tuning, Mapping) else None
+        base_items = build_first_order_retest_requirements(
+            hardware_measured=eff_hw,
+            identifiable=ident_map.get("identifiable") is True,
+            rejection_reasons=_as_str_tuple(ident_map.get("rejection_reasons")),
+            holdout_status=hv_status,
+            holdout_ready=bool(hv_map.get("ready_for_tuning")) if hv_map else False,
+            holdout_block_reasons=_as_str_tuple(
+                hv_map.get("tuning_block_reasons") if hv_map else ()
+            ),
+            holdout_remediations=_as_str_tuple(
+                hv_map.get("remediation_suggestions") if hv_map else ()
+            ),
+            tuning_rec_status=(
+                str(t_map.get("recommendation_status"))
+                if t_map and t_map.get("recommendation_status")
+                else None
+            ),
+            tuning_no_rec_reason=(
+                str(t_map.get("no_recommendation_reason"))
+                if t_map and t_map.get("no_recommendation_reason")
+                else None
+            ),
+            tuning_remediations=_as_str_tuple(
+                t_map.get("remediation_suggestions") if t_map else ()
+            ),
+        )
+
+    merged: list[RetestRequirement] = list(base_items)
+    seen = {item.code for item in merged}
+    for extra in _derive_replay_retests_from_payload(payload):
+        if extra.code not in seen:
+            seen.add(extra.code)
+            merged.append(extra)
+    return tuple(merged)
+
+
 def verify_required_retests(
     payload: Mapping[str, Any],
     *,
@@ -848,13 +975,8 @@ def verify_required_retests(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> tuple[RetestRequirement, ...]:
-    """独立推导并核验报告 retest_requirements 是否完整保留全部必需补测项及可执行说明。"""
-    eff_hw = hw_measured and origin == "real_hardware_measurement"
-    derived = (
-        _derive_damping_required_retests(payload, eff_hw)
-        if payload.get("report_kind") == "damping_analysis"
-        else _derive_first_order_required_retests(payload, eff_hw)
-    )
+    """调用单源规范生成器逐字段精确核验 retest_requirements，拦截缺项、多余项与文本改写。"""
+    derived = _derive_canonical_retests(payload, origin=origin, hw_measured=hw_measured)
     raw = payload.get("retest_requirements")
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         fail_check(
@@ -864,20 +986,47 @@ def verify_required_retests(
             "evidence",
             "retest_requirements 缺失或非列表。",
         )
-        return tuple(derived)
+        return derived
 
     by_code = _index_retest_items_strict(raw, checks, mismatches)
+    expected_codes = {req.code for req in derived}
+    extra_codes = sorted(set(by_code) - expected_codes)
+    if extra_codes:
+        fail_check(
+            checks,
+            mismatches,
+            "evidence.retest_requirements.extra",
+            "evidence",
+            f"retest_requirements 包含非规范额外补测项：{extra_codes}。",
+        )
+
     for req in derived:
         entry = by_code.get(req.code)
-        if entry is None or entry.get("priority") != "required":
+        if entry is None:
             fail_check(
                 checks,
                 mismatches,
                 f"evidence.retest_requirements.{req.code}",
                 "evidence",
-                f"报告遗漏、清空或降级了必需补测需求：{req.code}（期望 priority='required'）。",
+                f"报告遗漏了规范补测需求：{req.code}（priority={req.priority!r}）。",
             )
-    return tuple(derived)
+            continue
+        actual_tuple = (
+            entry.get("priority"),
+            entry.get("category"),
+            entry.get("reason"),
+            entry.get("suggested_action"),
+        )
+        expected_tuple = (req.priority, req.category, req.reason, req.suggested_action)
+        if actual_tuple != expected_tuple:
+            fail_check(
+                checks,
+                mismatches,
+                f"evidence.retest_requirements.{req.code}.content",
+                "evidence",
+                f"补测项 {req.code} 的优先级或说明文本与规范推导不一致，禁止弱化或改写补测要求。",
+            )
+    return derived
 
 
 def _is_valid_optional_threshold(
@@ -1568,6 +1717,280 @@ def _infer_same_stream_and_overlap(
     return (indep_runs, same_stream, inferred_ov)
 
 
+def _interval_intersection(
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """计算两个闭区间的交集，不相交返回 None。"""
+    if a is None or b is None:
+        return None
+    lo = max(a[0], b[0])
+    hi = min(a[1], b[1])
+    return (lo, hi) if lo <= hi else None
+
+
+def _has_duplicate_measured_series(
+    primary: Mapping[str, Any] | None,
+    hv: Mapping[str, Any],
+) -> bool:
+    """检测拟合与留出的实测时间轴与输出数组是否完全重合（抵御全字段溯源改写）。"""
+    if not isinstance(primary, Mapping):
+        return False
+    p_ts = to_float_array(primary.get("timestamps"))
+    v_ts = to_float_array(hv.get("timestamps"))
+    p_y = to_float_array(primary.get("measured_output"))
+    v_y = to_float_array(hv.get("measured_output"))
+    if p_ts is None or v_ts is None or p_y is None or v_y is None:
+        return False
+    if p_ts.size < 2 or p_ts.shape != v_ts.shape or p_y.shape != v_y.shape:
+        return False
+    return bool(
+        np.allclose(p_ts, v_ts, rtol=1e-9, atol=1e-9)
+        and np.allclose(p_y, v_y, rtol=1e-9, atol=1e-9)
+    )
+
+
+def _find_input_ref_by_role(payload: Mapping[str, Any], role: str) -> Mapping[str, Any] | None:
+    """从 reproducibility.input_refs 中按 role 查找对应输入溯源记录。"""
+    repro = payload.get("reproducibility")
+    refs = repro.get("input_refs") if isinstance(repro, Mapping) else None
+    if not isinstance(refs, Sequence) or isinstance(refs, (str, bytes)):
+        return None
+    for item in refs:
+        if isinstance(item, Mapping) and item.get("role") == role:
+            return item
+    return None
+
+
+def _verify_input_ref_matches_holdout(
+    payload: Mapping[str, Any],
+    hv: Mapping[str, Any],
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对 reproducibility.input_refs 中的留出记录与 holdout_validation 溯源一致。"""
+    role = (
+        "free_decay_holdout"
+        if payload.get("report_kind") == "damping_analysis"
+        else "first_order_holdout"
+    )
+    ref = _find_input_ref_by_role(payload, role)
+    if ref is None:
+        return fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.input_ref_missing",
+            "gate",
+            f"reproducibility.input_refs 缺少 {role} 留出输入溯源记录。",
+        )
+    vs = hv.get("validation_session") if isinstance(hv.get("validation_session"), Mapping) else {}
+    pairs = (
+        ("dataset_id", hv.get("validation_dataset_id")),
+        ("source_ref", hv.get("validation_source_ref")),
+        ("source_id", vs.get("source_id")),
+        ("source_kind", vs.get("source_kind")),
+        ("session_id", vs.get("session_id")),
+        ("firmware", vs.get("firmware")),
+    )
+    ok = True
+    for rkey, hv_val in pairs:
+        if ref.get(rkey) != hv_val:
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.input_ref.{rkey}",
+                "gate",
+                f"input_refs[{role}].{rkey} ({ref.get(rkey)!r}) 与 holdout 留出溯源 "
+                f"({hv_val!r}) 不一致。",
+            )
+    ref_r = _parse_interval(ref.get("time_range"))
+    hv_r = _parse_interval(hv.get("validation_time_range"))
+    if not _intervals_close(ref_r, hv_r, tol):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.input_ref.time_range",
+            "gate",
+            f"input_refs[{role}].time_range ({ref_r}) 与 holdout.validation_time_range "
+            f"({hv_r}) 不一致。",
+        )
+    return ok
+
+
+def _verify_first_order_input_summary_sync(
+    payload: Mapping[str, Any],
+    hv: Mapping[str, Any],
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对一阶 PID 报告 input_summary 的留出溯源字段与 holdout_validation 一致。"""
+    inp = payload.get("input_summary")
+    if not isinstance(inp, Mapping):
+        return fail_check(
+            checks, mismatches, f"{prefix}.overlap.input_summary", "gate", "缺少 input_summary。"
+        )
+    vs = hv.get("validation_session") if isinstance(hv.get("validation_session"), Mapping) else {}
+    ok = True
+    for ikey, hv_val in (
+        ("validation_run_id", hv.get("run_id")),
+        ("validation_dataset_id", hv.get("validation_dataset_id")),
+        ("validation_session_id", vs.get("session_id")),
+    ):
+        if inp.get(ikey) != hv_val:
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.input_summary.{ikey}",
+                "gate",
+                f"input_summary.{ikey} ({inp.get(ikey)!r}) 与 holdout ({hv_val!r}) 不一致。",
+            )
+    if not _intervals_close(
+        _parse_interval(inp.get("validation_time_range")),
+        _parse_interval(hv.get("validation_time_range")),
+        tol,
+    ):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.input_summary.validation_time_range",
+            "gate",
+            "input_summary.validation_time_range 与 holdout.validation_time_range 不一致。",
+        )
+    return ok
+
+
+def _verify_first_order_quality_summary_sync(
+    payload: Mapping[str, Any],
+    ov: Mapping[str, Any],
+    prefix: str,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对一阶 PID 报告 quality_summary 的重叠/泄漏布尔与 overlap 块一致。"""
+    qual = payload.get("quality_summary")
+    if not isinstance(qual, Mapping):
+        return fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.quality_summary",
+            "gate",
+            "缺少 quality_summary。",
+        )
+    ok = True
+    for qkey in ("overlap_detected", "leakage_detected"):
+        if qual.get(qkey) is not (ov.get(qkey) is True):
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.quality_summary.{qkey}",
+                "gate",
+                f"quality_summary.{qkey} ({qual.get(qkey)!r}) 与 overlap.{qkey} "
+                f"({ov.get(qkey)!r}) 不一致。",
+            )
+    return ok
+
+
+def _verify_holdout_summary_and_manifest_sync(
+    payload: Mapping[str, Any] | None,
+    hv: Mapping[str, Any],
+    ov: Mapping[str, Any],
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """交叉核对 holdout 留出溯源与顶层 input_summary、quality_summary 及 reproducibility。"""
+    if not isinstance(payload, Mapping):
+        return True
+    ok = True
+    repro = payload.get("reproducibility")
+    run_ids = repro.get("run_ids") if isinstance(repro, Mapping) else None
+    if not isinstance(run_ids, Mapping) or run_ids.get("validation_run_id") != hv.get("run_id"):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.manifest_val_run_id",
+            "gate",
+            "reproducibility.run_ids.validation_run_id 与 holdout.run_id 不一致。",
+        )
+
+    ok = _verify_input_ref_matches_holdout(payload, hv, prefix, tol, checks, mismatches) and ok
+    if payload.get("report_kind") != "first_order_pid_comparison":
+        return ok
+    ok = _verify_first_order_input_summary_sync(payload, hv, prefix, tol, checks, mismatches) and ok
+    ok = _verify_first_order_quality_summary_sync(payload, ov, prefix, checks, mismatches) and ok
+    return ok
+
+
+def _verify_overlap_interval_numeric(
+    ov: Mapping[str, Any],
+    true_fit: tuple[float, float] | None,
+    true_val: tuple[float, float] | None,
+    ov_fit_span: tuple[float, float] | None,
+    ov_val_span: tuple[float, float] | None,
+    *,
+    inferred_ov: bool,
+    ov_det: bool,
+    scope: str,
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对 overlap.overlap_interval 数值与真实拟合/留出区间交集在容差内一致。"""
+    parsed_iv = _parse_interval(ov.get("overlap_interval"))
+    if not ov_det:
+        if parsed_iv is not None:
+            return fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.interval_unexpected",
+                "gate",
+                f"overlap_detected=False 但 overlap_interval 非空：{parsed_iv}。",
+            )
+        return True
+    if inferred_ov and parsed_iv is None:
+        return fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.interval_missing",
+            "gate",
+            "存在推导重叠区间但 overlap.overlap_interval 为空。",
+        )
+    if parsed_iv is None:
+        return True
+    if scope == "duplicate_samples":
+        if not _span_covers_range(true_val, parsed_iv, tol):
+            return fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.interval_dup_bounds",
+                "gate",
+                f"duplicate_samples 的 overlap_interval ({parsed_iv}) 超出留出真实范围 "
+                f"({true_val})。",
+            )
+        return True
+    aligned_ix = _interval_intersection(true_fit, true_val)
+    span_ix = _interval_intersection(ov_fit_span, ov_val_span)
+    matches_ix = (aligned_ix is not None and _intervals_close(parsed_iv, aligned_ix, tol)) or (
+        span_ix is not None and _intervals_close(parsed_iv, span_ix, tol)
+    )
+    if not matches_ix:
+        return fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.interval_value",
+            "gate",
+            f"overlap.overlap_interval ({parsed_iv}) 与真实区间交集 "
+            f"(aligned={aligned_ix}, span={span_ix}) 不一致。",
+        )
+    return True
+
+
 def verify_holdout_overlap_consistency(
     hv: Mapping[str, Any],
     prefix: str,
@@ -1575,9 +1998,10 @@ def verify_holdout_overlap_consistency(
     mismatches: list[str],
     *,
     primary: Mapping[str, Any] | None = None,
+    payload: Mapping[str, Any] | None = None,
     tol: ReplayToleranceConfig | None = None,
 ) -> tuple[bool, bool]:
-    """独立从实际 timestamps、主拟合块与顶层溯源推导重叠和泄漏，阻断置空/伪区间洗白。"""
+    """独立从实际 timestamps、主拟合块、顶层清单与实测数组推导重叠与泄漏。"""
     eff_tol = tol if tol is not None else ReplayToleranceConfig()
     ov = hv.get("overlap")
     if not isinstance(ov, Mapping):
@@ -1591,10 +2015,21 @@ def verify_holdout_overlap_consistency(
         _verify_hv_matches_primary_fit(hv, primary, true_fit, prefix, eff_tol, checks, mismatches)
         and ok
     )
+    ok = (
+        _verify_holdout_summary_and_manifest_sync(
+            payload, hv, ov, prefix, eff_tol, checks, mismatches
+        )
+        and ok
+    )
 
     indep_runs, inferred_stream, inferred_ov = _infer_same_stream_and_overlap(
         hv, true_fit, true_val, ov_fit_span, ov_val_span
     )
+    dup_series = _has_duplicate_measured_series(primary, hv)
+    if dup_series:
+        inferred_stream = True
+        inferred_ov = True
+
     if isinstance(ov.get("independent_runs"), bool) and ov["independent_runs"] != indep_runs:
         ok = fail_check(
             checks,
@@ -1610,7 +2045,7 @@ def verify_holdout_overlap_consistency(
             mismatches,
             f"{prefix}.overlap.same_source_stream_sync",
             "gate",
-            "顶层溯源字段指示拟合与留出同数据源，但 overlap.same_source_stream=False。",
+            "顶层溯源或重复实测序列指示拟合与留出同源，但 overlap.same_source_stream=False。",
         )
 
     ov_det = ov.get("overlap_detected") is True
@@ -1638,7 +2073,7 @@ def verify_holdout_overlap_consistency(
             mismatches,
             f"{prefix}.overlap.contradicted",
             "gate",
-            "真实时间戳/顶层溯源/原因证据指示区间重叠或同窗复用，但 overlap_detected=False。",
+            "真实时间戳/实测序列/溯源证据指示区间重叠或同窗复用，但 overlap_detected=False。",
         )
     if has_leak_evidence and not leak_det:
         ok = fail_check(
@@ -1646,16 +2081,25 @@ def verify_holdout_overlap_consistency(
             mismatches,
             f"{prefix}.overlap.leakage_contradicted",
             "gate",
-            "真实时间戳/顶层溯源/原因/范围证据指示数据泄漏，但 leakage_detected=False。",
+            "真实时间戳/实测序列/溯源/范围证据指示数据泄漏，但 leakage_detected=False。",
         )
-    if inferred_ov and ov.get("overlap_interval") is None:
-        ok = fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.overlap.interval_missing",
-            "gate",
-            "存在推导重叠区间但 overlap.overlap_interval 为空。",
+    ok = (
+        _verify_overlap_interval_numeric(
+            ov,
+            true_fit,
+            true_val,
+            ov_fit_span,
+            ov_val_span,
+            inferred_ov=inferred_ov,
+            ov_det=ov_det,
+            scope=scope,
+            prefix=prefix,
+            tol=eff_tol,
+            checks=checks,
+            mismatches=mismatches,
         )
+        and ok
+    )
 
     blocked = ov_det or leak_det or has_leak_evidence
     if blocked and (hv.get("status") == "validated" or hv.get("ready_for_tuning")):
@@ -1682,6 +2126,7 @@ def verify_holdout_thresholds_and_gate(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
     primary: Mapping[str, Any] | None = None,
+    payload: Mapping[str, Any] | None = None,
 ) -> bool:
     """全面核验留出验证阈值、threshold_checks、overlap、dynamic_evidence 与门禁自洽性。"""
     thresholds = _validate_thresholds_schema(hv.get("thresholds"), prefix, checks, mismatches)
@@ -1696,7 +2141,7 @@ def verify_holdout_thresholds_and_gate(
     )
 
     ov_ok, overlap_blocked = verify_holdout_overlap_consistency(
-        hv, prefix, checks, mismatches, primary=primary, tol=tol
+        hv, prefix, checks, mismatches, primary=primary, payload=payload, tol=tol
     )
     ok = ok and ov_ok
 
