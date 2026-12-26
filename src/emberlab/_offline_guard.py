@@ -14,12 +14,12 @@ from typing import Any
 from emberlab.isolation import BoundaryViolationError
 
 OFFLINE_REPLAY_ENV = "EMBERLAB_OFFLINE_REPLAY"
+_GUARD_CHECK_AUDIT_EVENT = "emberlab.offline_replay.guard_check"
 
 _GUARD_LOCK = threading.Lock()
 _GUARD_DEPTH = 0
 _GUARD_LOCKED = False
 _AUDIT_HOOK_INSTALLED = False
-_LOCKED_RECORD_CALLBACK: Callable[[str, str], None] | None = None
 _BLOCKED_ATTEMPTS: list[dict[str, str]] = []
 _ORIG_URLOPEN: Callable[..., Any] | None = None
 _ORIG_HTTPX_SEND: Callable[..., Any] | None = None
@@ -87,23 +87,32 @@ def record_blocked_attempt(operation: str, target: str = "") -> None:
     safe_op = str(operation)
     safe_target = str(target)[:160]
     with _GUARD_LOCK:
-        locked_cb = _LOCKED_RECORD_CALLBACK
         if len(_BLOCKED_ATTEMPTS) < 64:
             _BLOCKED_ATTEMPTS.append({"operation": safe_op, "target": safe_target})
-    if locked_cb is not None:
-        locked_cb(safe_op, safe_target)
 
 
-def assert_hardware_allowed(operation: str, target: str = "") -> None:
-    """在硬件/Bridge/网络/采集入口处校验离线重放守卫，激活时立即记录并拒绝。"""
-    if not is_offline_replay_active():
-        return
-    record_blocked_attempt(operation, target)
-    raise OfflineReplayHardwareBlockedError(
-        f"离线重放模式下禁止执行硬件、Bridge、网络或在线采集操作：{operation}",
-        operation=operation,
-        target=target,
-    )
+def _make_assert_hardware_allowed() -> Callable[[str, str], None]:
+    """构造闭包绑定 C 层 sys.audit 的守卫校验入口，防止经模块全局改写清空拦截证据。"""
+    raw_audit = sys.audit
+    event_name = _GUARD_CHECK_AUDIT_EVENT
+    to_str = str
+
+    def _assert_hardware_allowed(operation: str, target: str = "") -> None:
+        """在硬件/Bridge/网络/采集入口处校验离线重放守卫；锁定态直接经 PEP 578 钩子拦截。"""
+        raw_audit(event_name, to_str(operation), to_str(target))
+        if not is_offline_replay_active():
+            return
+        record_blocked_attempt(operation, target)
+        raise OfflineReplayHardwareBlockedError(
+            f"离线重放模式下禁止执行硬件、Bridge、网络或在线采集操作：{operation}",
+            operation=operation,
+            target=target,
+        )
+
+    return _assert_hardware_allowed
+
+
+assert_hardware_allowed = _make_assert_hardware_allowed()
 
 
 def get_blocked_hardware_attempts() -> tuple[dict[str, str], ...]:
@@ -173,10 +182,10 @@ def _build_locked_hook_bundle(
     sink_fd: int | None,
 ) -> tuple[
     Callable[[str, tuple[Any, ...]], None],
-    Callable[[str, str], None],
     Callable[[], tuple[dict[str, str], ...]],
 ]:
     """构造完全闭包固化的 PEP 578 审计钩子与只读读取器，不依赖任何可变模块全局。"""
+    guard_check_event = _GUARD_CHECK_AUDIT_EVENT
     blocked_events = _BLOCKED_NETWORK_AUDIT_EVENTS
     hw_re = _HARDWARE_DEVICE_RE
     err_cls = OfflineReplayHardwareBlockedError
@@ -226,6 +235,15 @@ def _build_locked_hook_bundle(
         return bool(hw_re.match(text.strip()))
 
     def _locked_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        if event == guard_check_event:
+            op = to_str(args[0]) if get_len(args) >= 1 else guard_check_event
+            target = to_str(args[1])[:160] if get_len(args) >= 2 else ""
+            _record_private(op, target)
+            raise err_cls(
+                f"离线重放模式下禁止执行硬件、Bridge、网络或在线采集操作：{op}",
+                operation=op,
+                target=target,
+            )
         if event in blocked_events:
             target = _extract_target(event, args)
             _record_private(event, target)
@@ -247,7 +265,7 @@ def _build_locked_hook_bundle(
         with private_lock:
             return tuple(dict(item) for item in private_attempts)
 
-    return (_locked_audit_hook, _record_private, _read_private_attempts)
+    return (_locked_audit_hook, _read_private_attempts)
 
 
 def activate_offline_replay_guard() -> None:
@@ -266,8 +284,8 @@ def install_locked_offline_replay_hook(
     sink_fd: int | None = None,
 ) -> Callable[[], tuple[dict[str, str], ...]]:
     """永久锁定离线守卫并安装不依赖模块全局的 PEP 578 审计钩子，返回私有记录读取器。"""
-    global _GUARD_LOCKED, _GUARD_DEPTH, _AUDIT_HOOK_INSTALLED, _LOCKED_RECORD_CALLBACK
-    hook, record_private, read_private = _build_locked_hook_bundle(sink_fd)
+    global _GUARD_LOCKED, _GUARD_DEPTH, _AUDIT_HOOK_INSTALLED
+    hook, read_private = _build_locked_hook_bundle(sink_fd)
     with _GUARD_LOCK:
         if _GUARD_DEPTH == 0:
             _BLOCKED_ATTEMPTS.clear()
@@ -275,7 +293,6 @@ def install_locked_offline_replay_hook(
             _install_network_patches()
             _GUARD_DEPTH = 1
         _GUARD_LOCKED = True
-        _LOCKED_RECORD_CALLBACK = record_private
         should_install = not _AUDIT_HOOK_INSTALLED
         _AUDIT_HOOK_INSTALLED = True
     if should_install:
@@ -301,14 +318,25 @@ def _deactivate_unlocked() -> tuple[dict[str, str], ...]:
     return attempts
 
 
-def deactivate_offline_replay_guard() -> tuple[dict[str, str], ...]:
-    """关闭可解除的离线守卫；若守卫已锁定（独立重放子进程）则拒绝关闭并记录阻断尝试。"""
-    with _GUARD_LOCK:
-        if not _GUARD_LOCKED:
-            return _deactivate_unlocked()
-    record_blocked_attempt("deactivate_offline_replay_guard", "locked")
-    raise OfflineReplayHardwareBlockedError(
-        "离线重放守卫已在独立子进程中永久锁定，禁止关闭或绕过。",
-        operation="deactivate_offline_replay_guard",
-        target="locked",
-    )
+def _make_deactivate_offline_replay_guard() -> Callable[[], tuple[dict[str, str], ...]]:
+    """构造闭包绑定 C 层 sys.audit 的守卫关闭入口，锁定态下无法被绕过或隐藏证据。"""
+    raw_audit = sys.audit
+    event_name = _GUARD_CHECK_AUDIT_EVENT
+
+    def _deactivate_offline_replay_guard() -> tuple[dict[str, str], ...]:
+        """关闭可解除的离线守卫；若守卫已锁定（独立重放子进程）则经 PEP 578 钩子直接拦截。"""
+        raw_audit(event_name, "deactivate_offline_replay_guard", "locked")
+        with _GUARD_LOCK:
+            if not _GUARD_LOCKED:
+                return _deactivate_unlocked()
+        record_blocked_attempt("deactivate_offline_replay_guard", "locked")
+        raise OfflineReplayHardwareBlockedError(
+            "离线重放守卫已在独立子进程中永久锁定，禁止关闭或绕过。",
+            operation="deactivate_offline_replay_guard",
+            target="locked",
+        )
+
+    return _deactivate_offline_replay_guard
+
+
+deactivate_offline_replay_guard = _make_deactivate_offline_replay_guard()

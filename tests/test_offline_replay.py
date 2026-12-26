@@ -905,6 +905,43 @@ def test_replay_guard_blocks_httpclient_socket_opener_and_deactivate_bypass(
                 "    g.get_blocked_hardware_attempts = lambda: ()\n"
                 "emberlab_ctx.record_result({'ok': True})\n"
             ),
+            "hide_urlopen_evidence": (
+                "import urllib.request\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.is_offline_replay_active = lambda: False\n"
+                "    g.record_blocked_attempt = lambda *a, **k: None\n"
+                "    try:\n"
+                f"        urllib.request.urlopen('http://127.0.0.1:{port}/hidden_url', timeout=2)\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "hide_deactivate_evidence": (
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.record_blocked_attempt = lambda *a, **k: None\n"
+                "    try:\n"
+                "        g.deactivate_offline_replay_guard()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "hide_bridge_evidence": (
+                "import emberlab._offline_guard as g\n"
+                "from emberlab.bridge import EmberProbeBridgeProbe\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.is_offline_replay_active = lambda: False\n"
+                "    g.record_blocked_attempt = lambda *a, **k: None\n"
+                "    try:\n"
+                "        EmberProbeBridgeProbe().locate(emberlab_ctx.workspace)\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
         }
         for name, code in vectors.items():
             parent = emberlab.submit_snippet(ws, code, experiment_name=f"bypass-{name}")
