@@ -30,6 +30,12 @@ from emberlab.kernel_backend import (
     stop_backend,
 )
 from emberlab.project import InitResult, init_project
+from emberlab.raw_verification import (
+    RawAcceptanceReport,
+    load_verification_bundle,
+    render_raw_verification_markdown,
+    verify_bundle,
+)
 
 STATUS_LABELS = {
     "ok": "OK",
@@ -167,6 +173,36 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_START_TIMEOUT_S,
         help="等待新 Kernel 启动就绪的超时秒数",
+    )
+
+    verify_parser = subparsers.add_parser(
+        "verify-raw",
+        help="只读核对实测资料包的显示/隐藏通道持续更新、图表布局与上游独立原始归档（A1/A2）",
+    )
+    verify_parser.add_argument(
+        "bundle",
+        help="实测资料包清单 JSON 路径（verification_bundle.json）",
+    )
+    verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以 JSON 格式输出核对报告",
+    )
+    verify_parser.add_argument(
+        "--output",
+        default="",
+        help="可选：将结构化 JSON 报告写入指定路径",
+    )
+    verify_parser.add_argument(
+        "--markdown",
+        default="",
+        help="可选：将中文 Markdown 差异与质量报告写入指定路径",
+    )
+    verify_parser.add_argument(
+        "--require-hardware",
+        action="store_true",
+        help="启用真机验收门禁：若缺少真实 MCU/普通传感器成对验证则返回非零退出码",
     )
     return parser
 
@@ -339,6 +375,53 @@ def _run_doctor(args: argparse.Namespace) -> int:
     else:
         print(_format_doctor_text(report))
     return 0 if report.offline_ready else 1
+
+
+def _format_verify_raw_text(report: RawAcceptanceReport) -> str:
+    """将原始样本核对结果渲染为简洁的中文终端摘要。"""
+    hw_label = "已真机通过" if report.hardware_verified else "未真机验证（hardware_verified=false）"
+    sw_label = "通过" if report.software_verification_passed else "失败"
+    lines = [
+        f"EmberProbe Lab 原始样本核对（{report.ticket} / {report.issue}）",
+        f"证据来源：{report.evidence_origin} | 软件核对：{sw_label} | 真机验收：{hw_label}",
+        f"A1 状态：passed={report.a1.passed}, hardware={report.a1.hardware_status}, "
+        f"layout_unchanged={report.a1.layout_diff.unchanged}",
+        f"A2 状态：passed={report.a2.passed}, hardware={report.a2.hardware_status}, "
+        f"unexplained_drops={report.a2.total_unexplained_drops}, "
+        f"same_ts_preserved={report.a2.all_same_timestamp_preserved}",
+    ]
+    if report.pending_real_hardware_items:
+        lines.append("待补齐真机项：" + "；".join(report.pending_real_hardware_items))
+    return "\n".join(lines)
+
+
+def _run_verify_raw(args: argparse.Namespace) -> int:
+    """执行 emberlab verify-raw 子命令（严格只读，不调用硬件设备）。"""
+    try:
+        bundle = load_verification_bundle(Path(args.bundle))
+        report = verify_bundle(bundle)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+    json_text = json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json_text + "\n", encoding="utf-8")
+    if args.markdown:
+        md_path = Path(args.markdown).expanduser().resolve()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_raw_verification_markdown(report), encoding="utf-8")
+
+    if args.as_json:
+        print(json_text)
+    else:
+        print(_format_verify_raw_text(report))
+
+    if args.require_hardware:
+        return 0 if report.hardware_verified else 1
+    return 0 if report.software_verification_passed else 1
 
 
 def _run_start(args: argparse.Namespace) -> int:
@@ -565,6 +648,7 @@ COMMAND_DISPATCH = {
     "connect": _run_connect,
     "interrupt": _run_interrupt,
     "restart": _run_restart,
+    "verify-raw": _run_verify_raw,
 }
 
 
