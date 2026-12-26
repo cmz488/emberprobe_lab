@@ -1847,12 +1847,15 @@ class LiveStreamTaskCoordinator:
         )
 
     def _resubscribe_same_session(self) -> LiveDataStream:
-        """在确认会话/固件/代次/时钟不变时建立同会话替代实时流。"""
+        """在确认会话/固件/代次/时钟不变时探测同会话替代实时流（采纳后再转移客户端所有权）。"""
         if self._resubscribe_same_session_fn is not None:
             candidate = self._resubscribe_same_session_fn(self._stream)
             self._assert_same_session_replacement(candidate)
             return candidate
-        return self._stream.resubscribe_same_session(start_position="latest")
+        return self._stream.resubscribe_same_session(
+            start_position="latest",
+            transfer_client_ownership=False,
+        )
 
     def _assert_same_session_replacement(self, candidate: LiveDataStream) -> None:
         """校验自定义同会话重订阅流未发生会话、固件、历史代次或时钟变化。"""
@@ -2674,29 +2677,71 @@ class LiveStreamTaskCoordinator:
         replacement: LiveDataStream | None,
         outcome_earliest_cursor: str | None,
         outcome_latest_cursor: str | None,
-    ) -> tuple[tuple[int, int] | None, str | None]:
-        """结合新订阅起始游标计算需补读或跳过的完整序号区间与目标游标，杜绝静默漏掉保留批。"""
-        if start_seq is None or latest_seq is None:
-            return (None, outcome_latest_cursor or outcome_earliest_cursor)
-        rep_init_seq = (
+    ) -> tuple[tuple[int, int] | None, str | None, bool]:
+        """结合新订阅起始游标计算 (完整缺口闭区间, 目标末端游标, 是否独立重编号)。"""
+        rep_cursor = (
             None
             if replacement is None
-            else _parse_cursor_seq(replacement.live_source.subscription.initial_cursor)
+            else replacement.live_source.subscription.initial_cursor
         )
-        continues_before_latest = (
-            rep_init_seq is not None
-            and start_seq - 1 <= rep_init_seq < latest_seq
-        )
-        if continues_before_latest:
-            assert rep_init_seq is not None
+        rep_init_seq = _parse_cursor_seq(rep_cursor)
+        if start_seq is None:
+            fallback_cursor = rep_cursor or outcome_latest_cursor or outcome_earliest_cursor
+            return (None, fallback_cursor, True)
+
+        if rep_init_seq is not None and rep_init_seq >= start_seq - 1:
             end_seq = rep_init_seq
-            to_cursor = outcome_earliest_cursor or outcome_latest_cursor
-        else:
-            end_seq = latest_seq
-            to_cursor = outcome_latest_cursor or outcome_earliest_cursor
-        if end_seq < start_seq:
-            return (None, to_cursor)
-        return ((start_seq, end_seq), to_cursor)
+            to_cursor = (
+                rep_cursor
+                if (latest_seq is None or rep_init_seq >= latest_seq)
+                else (outcome_earliest_cursor or rep_cursor)
+            )
+            seq_range = (start_seq, end_seq) if end_seq >= start_seq else None
+            return (seq_range, to_cursor, False)
+
+        end_seq = latest_seq if latest_seq is not None else earliest_seq
+        to_cursor = outcome_latest_cursor or outcome_earliest_cursor or rep_cursor
+        seq_range = (
+            (start_seq, end_seq) if (end_seq is not None and end_seq >= start_seq) else None
+        )
+        return (seq_range, to_cursor, True)
+
+    def _refresh_history_if_advanced(
+        self,
+        task: _ManagedTask,
+        hq: LiveHistoryQueryResult,
+        full_range: tuple[int, int] | None,
+        latest_seq: int | None,
+    ) -> tuple[RecoveryConfirmationRequest | None, LiveHistoryQueryResult]:
+        """重订阅基线高于旧 latest 且初次历史未覆盖到新基线时，补充查询一次历史以防竞态漏批。"""
+        if full_range is None or latest_seq is None or full_range[1] <= latest_seq:
+            return (None, hq)
+        if hq.ok and hq.page is not None:
+            max_hist_seq = max((b.batch_seq for b in hq.page.batches), default=-1)
+            if max_hist_seq >= full_range[1]:
+                return (None, hq)
+        refreshed = self._query_history(
+            channels=tuple(task.active_channels.keys()),
+            start_time=task.last_sample_time,
+            end_time=None,
+            max_batches=task.config.history_query_max_batches,
+        )
+        if refreshed.outcome is not None and refreshed.outcome.outcome_kind == "session_changed":
+            req = self._trigger_transition(
+                "session_changed",
+                reason=refreshed.outcome.reason,
+                boundary=refreshed.outcome.boundary,
+                expected_new_session_id=refreshed.outcome.current_session_id,
+            )
+            return (req, refreshed)
+        if refreshed.outcome is not None and refreshed.outcome.outcome_kind == "history_cleared":
+            req = self._trigger_transition(
+                "history_cleared",
+                reason=refreshed.outcome.reason,
+                boundary=refreshed.outcome.boundary,
+            )
+            return (req, refreshed)
+        return (None, refreshed)
 
     def _validate_complete_cursor_history(
         self,
@@ -2794,6 +2839,39 @@ class LiveStreamTaskCoordinator:
             )
             return (None, req)
 
+    def _evaluate_cursor_expired_complete_tasks(
+        self,
+        running_tasks: Sequence[_ManagedTask],
+        histories: dict[str, LiveHistoryQueryResult],
+        *,
+        full_range: tuple[int, int] | None,
+        latest_seq: int | None,
+        replacement: LiveDataStream | None,
+    ) -> tuple[
+        RecoveryConfirmationRequest | None,
+        dict[str, tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None]],
+        bool,
+    ]:
+        """校验全部 Complete 任务的游标过期历史补读（必要时重查新推进的基线区间）。"""
+        complete_results: dict[
+            str, tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None]
+        ] = {}
+        any_complete_ok = False
+        for task in running_tasks:
+            if task.config.gap_policy != "complete":
+                continue
+            ref_req, hq = self._refresh_history_if_advanced(
+                task, histories[task.task_id], full_range, latest_seq
+            )
+            if ref_req is not None:
+                return (ref_req, complete_results, False)
+            histories[task.task_id] = hq
+            validated = self._validate_complete_cursor_history(task, hq, full_range)
+            complete_results[task.task_id] = validated
+            if validated[0] is not None:
+                any_complete_ok = True
+        return (None, complete_results, any_complete_ok)
+
     def _handle_cursor_expired(
         self,
         step: LivePullStepResult,
@@ -2802,7 +2880,7 @@ class LiveStreamTaskCoordinator:
         events: dict[str, list[GapEventRecord]],
         now_mono: float,
     ) -> tuple[RecoveryConfirmationRequest | None, bool]:
-        """处置 CURSOR_EXPIRED：核对至 latest 完整区间，确认可恢复前不关闭旧订阅。"""
+        """处置 CURSOR_EXPIRED：核对至新订阅完整基线区间，确认可恢复前不关闭旧订阅。"""
         running_tasks = [task for task in self._tasks.values() if task.state == "running"]
         if not running_tasks:
             return (None, False)
@@ -2828,7 +2906,7 @@ class LiveStreamTaskCoordinator:
             if req is not None:
                 return (req, False)
 
-        full_range, to_cursor = self._effective_expired_range(
+        full_range, to_cursor, independent_renumbering = self._effective_expired_range(
             start_seq,
             earliest_seq,
             latest_seq,
@@ -2837,25 +2915,30 @@ class LiveStreamTaskCoordinator:
             outcome.latest_available_cursor,
         )
 
-        complete_results: dict[
-            str, tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None]
-        ] = {}
-        any_complete_ok = False
-        for task in running_tasks:
-            if task.config.gap_policy != "complete":
-                continue
-            validated = self._validate_complete_cursor_history(
-                task, histories[task.task_id], full_range
+        ref_req, complete_results, any_complete_ok = (
+            self._evaluate_cursor_expired_complete_tasks(
+                running_tasks,
+                histories,
+                full_range=full_range,
+                latest_seq=latest_seq,
+                replacement=replacement,
             )
-            complete_results[task.task_id] = validated
-            if validated[0] is not None:
-                any_complete_ok = True
+        )
+        if ref_req is not None:
+            if replacement is not None:
+                replacement.close()
+            return (ref_req, False)
 
         keep_replacement = replacement is not None and (any_latest or any_complete_ok)
         if replacement is not None and not keep_replacement:
             replacement.close()
             replacement = None
 
+        rep_cursor = (
+            None
+            if replacement is None
+            else replacement.live_source.subscription.initial_cursor
+        )
         for task in running_tasks:
             gap_id = f"gap-{uuid.uuid4().hex[:10]}"
             if task.config.gap_policy == "stop":
@@ -2919,6 +3002,8 @@ class LiveStreamTaskCoordinator:
                 outcome_missing=outcome.missing_sample_count,
                 hq=histories[task.task_id],
                 validated=complete_results[task.task_id],
+                independent_renumbering=independent_renumbering,
+                replacement_cursor=rep_cursor,
                 produced=produced,
                 events=events,
                 now_mono=now_mono,
@@ -2928,9 +3013,7 @@ class LiveStreamTaskCoordinator:
             return (None, False)
 
         old_stream = self._stream
-        if old_stream.live_source._owns_client:
-            replacement.live_source._owns_client = True
-            old_stream.live_source._owns_client = False
+        old_stream.live_source.transfer_client_ownership_to(replacement.live_source)
         self._stream = replacement
         self._current_segment.subscription_id = replacement.live_source.subscription_id
         self._current_segment.source_ref = replacement.source_ref
@@ -2945,6 +3028,8 @@ class LiveStreamTaskCoordinator:
         outcome_missing: int | None,
         hq: LiveHistoryQueryResult,
         validated: tuple[tuple[Batch, ...] | None, tuple[int, int] | None, str | None],
+        independent_renumbering: bool,
+        replacement_cursor: str | None,
         produced: dict[str, list[TaskResultRecord]],
         events: dict[str, list[GapEventRecord]],
         now_mono: float,
@@ -3000,6 +3085,11 @@ class LiveStreamTaskCoordinator:
                 now_mono=now_mono,
             )
             self._collect_results(produced, task.task_id, res)
+        if independent_renumbering:
+            # 新订阅独立重编号无法证明与旧序列末端无缝衔接，首条新批必须显式标记断点。
+            task.pending_gap_boundary_reason = (
+                f"cursor_expired_resubscribed_seq_reset:{replacement_cursor or 'unknown'}"
+            )
 
     def _deliver_batch_to_one_task(
         self,

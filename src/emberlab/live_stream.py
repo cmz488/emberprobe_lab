@@ -1979,12 +1979,27 @@ class BridgeLiveSource:
             pre_commit_check=pre_commit_check,
         )
 
+    @property
+    def owns_client(self) -> bool:
+        """返回当前实时数据源是否负责在关闭时释放底层 RPC 客户端。"""
+        return self._owns_client
+
+    def transfer_client_ownership_to(self, target: BridgeLiveSource) -> None:
+        """将共享底层 RPC 客户端的释放所有权原子转移至同客户端的新实时数据源。"""
+        if not self._owns_client:
+            return
+        if target._rpc_client is not self._rpc_client:
+            raise ValueError("只能向共享同一底层 RPC 客户端的目标实时数据源转移所有权")
+        target._owns_client = True
+        self._owns_client = False
+
     def resubscribe_same_session(
         self,
         *,
         start_position: StartPosition = "latest",
         timeout_s: float | None = None,
         max_bytes: int | None = None,
+        transfer_client_ownership: bool = True,
     ) -> BridgeLiveSource:
         """在同一会话、固件、代次与时钟契约不变前提下重建订阅；若身份变化则拒收并释放。"""
         effective_timeout = self._default_timeout_s if timeout_s is None else float(timeout_s)
@@ -2003,6 +2018,8 @@ class BridgeLiveSource:
         if identity_err is not None:
             candidate.close()
             raise RealtimeCapabilityError(identity_err)
+        if transfer_client_ownership:
+            self.transfer_client_ownership_to(candidate)
         return candidate
 
     def _check_same_session_candidate(
@@ -2311,16 +2328,20 @@ class LiveDataStream(DataStream):
         *,
         start_position: StartPosition = "latest",
         timeout_s: float | None = None,
+        transfer_client_ownership: bool = True,
     ) -> LiveDataStream:
-        """在同一会话与固件契约不变的前提下建立替代实时流（保持相同总缓存预算）。"""
+        """在同一会话与固件契约不变的前提下建立替代实时流（默认转移底层客户端所有权）。"""
         new_source = self._live_source.resubscribe_same_session(
             start_position=start_position,
             timeout_s=timeout_s,
             max_bytes=self._budget.max_bytes,
+            transfer_client_ownership=transfer_client_ownership,
         )
         try:
             return LiveDataStream(new_source, cache_budget=self._budget)
         except Exception:
+            if transfer_client_ownership:
+                new_source.transfer_client_ownership_to(self._live_source)
             new_source.close()
             raise
 
