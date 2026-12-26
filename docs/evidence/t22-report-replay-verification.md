@@ -6,7 +6,7 @@
 
 ## 1. 本地验证环境与基线
 
-- 合并基线：`origin/main`（`6516179`，已包含 T01–T19 与 T21 离线重放接口）
+- 合并基线：`origin/main`（`ff77c6a`，已包含 T01–T21 全部能力，保留 T20 接管与导出路径 `inspect-vars` / `export`）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
 - 核心实现模块：
   - [src/emberlab/report_models.py](../../src/emberlab/report_models.py)（报告数据结构、证据来源分级、防模拟伪装校验、确定性可重放归一化与补测需求模型）
@@ -36,6 +36,7 @@
 - `uv run --locked python scripts/smoke_install_and_doctor.py --output /tmp/t22-smoke.json`：通过（`passed = true`）；
 - `uv run --locked pytest -q tests/test_execution_isolation.py tests/test_persistent_kernel_cli.py tests/test_reports_and_replay.py`：`27 passed`（含 T22 10 项测试及 T18/T14 隔离与 HOME 零污染回归测试）；
 - `uv run --locked pytest -q tests/test_cli.py tests/test_offline_replay.py tests/test_reports_and_replay.py`：`27 passed`（含 T22 10 项测试、T21 离线重放 14 项及 CLI 回归测试）；
+- 合入 `origin/main`（`ff77c6a`，含 T20）后 `uv run --locked pytest -q tests/test_analysis_skill_takeover.py tests/test_reports_and_replay.py tests/test_cli.py`：`17 passed, 1 skipped`（确认 T20 接管与导出路径完整保留，与 T22 报告导出/重放路径零冲突）；
 - 全量跨平台回归测试结果以第 5 节 GitHub Actions `ubuntu-latest` 与 `windows-latest` CI 为准。
 
 ## 4. 明确列出的未验证证据（模拟不等于实测）
