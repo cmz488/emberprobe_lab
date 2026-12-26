@@ -1,0 +1,75 @@
+{
+  "ticket": "v0.1 T16",
+  "issue": "#17",
+  "verified_at": "2026-12-26T05:39:43.782343+00:00",
+  "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+  "python_version": "3.12.12",
+  "hardware_executed": false,
+  "hardware_verified": false,
+  "a3_hardware_status": "unverified",
+  "real_credentials_used": false,
+  "isolated_temp_projects_only": true,
+  "software_verification_passed": true,
+  "modes_and_lifecycle": {
+    "snapshot_time_range": [
+      1.0,
+      3.0
+    ],
+    "rolling_time_ranges": [
+      [
+        1.0,
+        3.0
+      ],
+      [
+        2.0,
+        4.0
+      ],
+      [
+        4.0,
+        6.0
+      ],
+      [
+        5.0,
+        7.0
+      ]
+    ],
+    "cumulative_seg1_time_ranges": [
+      [
+        1.0,
+        3.0
+      ],
+      [
+        1.0,
+        4.0
+      ],
+      [
+        1.0,
+        6.0
+      ],
+      [
+        1.0,
+        7.0
+      ]
+    ],
+    "cumulative_seg2_time_range": [
+      100.0,
+      100.0
+    ],
+    "paused_target_frozen_count": 1,
+    "terminal_resume_rejected_code": "TASK_TERMINAL",
+    "fault_error_name": "ZeroDivisionError",
+    "fault_last_valid_sample_time": 3.0,
+    "kernel_generation_after_restart": 2,
+    "silent_stitching_occurred": false,
+    "unsubscribed_count": 5
+  },
+  "unified_quota_and_isolation": {
+    "cross_project_task_rejected_code": "TASK_NOT_FOUND",
+    "unified_quota_rejected_code": "RESOURCE_LIMIT_EXCEEDED"
+  },
+  "pending_real_hardware_items": [
+    "A3 实机联调：真实 MCU + 普通传感器持续采样下，经 EmberProbe MCP 提交滚动脚本并连续观察采样结束前至少两个不同窗口更新（前台忙、等待输入、关闭图表、退出对话后仍持续更新）。",
+    "Windows 平台真实宿主与实机硬件联合验证（本轮本地仅在 Linux 验证，Windows 以 CI 为准）。",
+    "真实 EmberProbe 生产构建与真实设备多通道负载下的吞吐、延迟与性能基准对照（T23/T24）。"
+  ]
+}
