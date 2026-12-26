@@ -379,18 +379,21 @@ function createPrimaryHost(workspaceDir) {
     };
 
     const subscriptionTelemetry = () => {
+        let activeCount = 0;
         let evictedTotal = 0;
         let maxUnreadDepth = 0;
         let maxRetainedDepth = 0;
         for (const sub of host._labStreamService.subscriptions.values()) {
             evictedTotal += sub.evictedCount || 0;
+            if (sub.ended || sub.historyCleared || sub.sessionChanged) continue;
+            activeCount += 1;
             maxRetainedDepth = Math.max(maxRetainedDepth, sub.batches.length);
             const acked = lastAckedSeqBySub.get(sub.subscriptionId) || 0;
             const unread = Math.max(0, (sub.lastSeq || 0) - acked);
             maxUnreadDepth = Math.max(maxUnreadDepth, unread);
         }
         return {
-            active_subscriptions: host._labStreamService.subscriptions.size,
+            active_subscriptions: activeCount,
             evicted_total: evictedTotal,
             current_max_buffer_depth: maxUnreadDepth,
             current_retained_buffer_depth: maxRetainedDepth
@@ -402,6 +405,7 @@ function createPrimaryHost(workspaceDir) {
         const arch = samplingArchive.status(CACHE_KEYS.watchList);
         const subStats = subscriptionTelemetry();
         return {
+            now_ms: Date.now(),
             session_id: host._labStreamService.sessionId,
             firmware: host._labStreamService._firmwareIdentity(),
             panel_count: host._livePanels.size,
@@ -626,6 +630,18 @@ async function invokeMcpTool(toolName, args, targetWorkspace, instanceId) {
             } else if (act === "switch_session") {
                 primary.switchSession(cmd.reason);
                 res = primary.snapshotState();
+            } else if (act === "simulate_transport_disconnect") {
+                await primary.host._agentService.stop();
+                res = { ...primary.snapshotState(), bridge_stopped: true };
+            } else if (act === "simulate_transport_reconnect") {
+                const newDesc = await primary.host._agentService.start();
+                writeRegistryAndPointer(INSTANCE_A, workspaceA, newDesc);
+                primary.switchSession(cmd.reason || "transport_reconnected");
+                res = {
+                    ...primary.snapshotState(),
+                    bridge_stopped: false,
+                    port_a: newDesc.port
+                };
             } else if (act === "set_max_batches") {
                 primary.host._labStreamService.maxBatchesPerSubscription = Number(cmd.max_batches);
                 res = { max_batches: primary.host._labStreamService.maxBatchesPerSubscription };

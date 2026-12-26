@@ -8,9 +8,9 @@
 
 | 维度 | 核对内容 | 拒收 / 未验证条件 |
 | --- | --- | --- |
-| **A3 在线计算时间线** | 1. 真实采样结束前经现有 EmberProbe MCP（`lab_execute` / `lab_results` / `lab_status`）观察到至少 **2 个不同窗口**的更新（`sampling_active_at_observation = true` 且观察时刻早于采样结束时刻）；<br>2. 记录并核验 **前台忙**、**Live Watch 面板关闭**（`independent_of_chart_ui = true`）与 **AI 对话结束并重连**三阶段后台任务持续更新；<br>3. 显式区分宿主观察时钟（`host_wall_utc` / `host_monotonic`）与样本时钟（`host_monotonic_aligned` / `device_monotonic`）；<br>4. 使用真实独立实时订阅（`live_subscription_used = true`、`csv_polling_masquerade = false`）。 | 采样结束前不同窗口更新不足 2 次、使用 CSV/有限采样轮询伪装、任一持续阶段无更新或面板关闭未独立、未标注时钟来源、或声称 `real_hardware_paired` 但缺失/含占位 14 项实机档案。 |
-| **A5 故障注入与上游隔离** | 覆盖全部 4 类必填场景：<br>1. `backlog_gap`（慢消费者积压与采样缺口，未知缺失样本数保留 `null`）；<br>2. `disconnect_recovery`（断连或会话/固件切换暂停 `awaiting_reconfirm`、过期可见、拒绝未确认恢复、人工核对确认开启独立 `seg-002` 且零静默拼接）；<br>3. `task_exception`（任务脚本异常仅目标任务转 `failed`、保留最后有效时间、兄弟任务不受影响）；<br>4. `lab_exit`（Lab 正常退出释放订阅、强杀无孤儿进程残留、上游原采样持续推进）。 | 缺少任一场景、故障未定位、发生跨会话静默拼接、未拒绝盲恢复、存在孤儿进程，或任一场景出现 `upstream_sampling_blocked = true` / 上游采样中断。 |
-| **三态性能对照** | 在**完全一致的固件、通道集合与目标采样配置**下对照：<br>1. `lab_disabled`（未启用 Lab）<br>2. `subscribe_only`（仅订阅）<br>3. `analysis_running`（运行分析）<br>逐态记录有效吞吐（配置频率仅作参考）、分段延迟、缺口、重复、积压、RSS 内存、CPU 与上游阻塞状态。 | 三态条件不一致、跨未校准时钟域却输出数值延迟（违反时钟未校准仅比较同源分段延迟规则）、自定未实测通过阈值（`enforced_thresholds` 非空）、或任一状态上游阻塞。 |
+| **A3 在线计算时间线** | 1. 真实采样结束前经现有 EmberProbe MCP 白名单工具（`lab_status` / `lab_start` / `lab_execute` / `lab_results` / `lab_interrupt` / `lab_restart` / `lab_stop`）观察到至少 **2 个不同窗口**的更新（`sampling_active_at_observation = true` 且观察时刻早于采样结束时刻，窗口 ID 与 `(task_id, result_sequence)` 不重复）；<br>2. 记录并交叉核验 **前台忙**、**Live Watch 面板关闭**（`independent_of_chart_ui = true`）与 **独立 MCP 客户端对话退出并重连**三阶段后台任务持续更新（阶段起止与重连时间落于采样区间内、`observed_window_ids` 必须来自真实更新且 `updates_during_phase` 与时间窗及阶段标签一致）；<br>3. 显式区分宿主观察时钟（`host_wall_utc` / `host_monotonic`）与样本时钟（`host_monotonic_aligned` / `device_monotonic`）；<br>4. 使用真实独立实时订阅（`live_subscription_used = true`、`csv_polling_masquerade = false`）。 | 采样结束前不同窗口更新不足 2 次、工具名不在 T19 白名单、重复窗口或阶段时间/窗口 ID 交叉核对失败、使用 CSV/有限采样轮询伪装、任一持续阶段无更新或面板关闭未独立、未标注时钟来源、或声称 `real_hardware_paired` 但缺失/含占位 14 项实机档案。 |
+| **A5 故障注入与上游隔离** | 覆盖全部 4 类必填场景：<br>1. `backlog_gap`（慢消费者积压与采样缺口，显式声明合法 `gap_policy` 且显式保留 `missing_sample_count` 字段，未知缺失样本数填 `null`）；<br>2. `disconnect_recovery`（真实传输断开 `BRIDGE_UNAVAILABLE` 与/或会话/固件切换 `SESSION_CHANGED` 暂停 `awaiting_reconfirm`、过期可见、拒绝未确认恢复、人工核对确认开启不同于 `previous_segment` 的新分段并产出 `new_segment_result_count >= 1` 条结果且零静默拼接）；<br>3. `task_exception`（任务脚本异常仅目标任务转 `failed`、保留最后有效时间、兄弟任务不受影响）；<br>4. `lab_exit`（Lab 正常退出释放订阅、强杀无孤儿进程残留、上游原采样持续推进）。 | 缺少任一场景或必填字段、故障未定位、确认恢复分段未新建或无结果产出、发生跨会话静默拼接、未拒绝盲恢复、存在孤儿进程，或任一场景出现 `upstream_sampling_blocked = true` / 故障后上游采样未推进（`< 2` 样本）。 |
+| **三态性能对照** | 在**完全一致且非空的固件、通道集合与目标采样配置**下对照：<br>1. `lab_disabled`（未启用 Lab）<br>2. `subscribe_only`（仅订阅）<br>3. `analysis_running`（运行分析）<br>逐态显式记录全部必填指标：有效吞吐（并与样本/时长自洽，配置频率仅作参考）、分段延迟（`clock_source`/`time_source_role`/`clock_calibrated`/`cross_clock_domain` 全部显式且与 `benchmark.clock_domains` 一致）、缺口、重复、未读积压、RSS 内存（总峰值与分量一致）、CPU 与上游阻塞状态。 | 三态条件不一致或缺失必填指标/时钟布尔/空时钟域、吞吐或 RSS 自洽性失败、跨未校准时钟域却输出数值延迟（违反时钟未校准仅比较同源分段延迟规则）、自定未实测通过阈值（`enforced_thresholds` 非空）、或任一状态上游阻塞。 |
 
 ## 2. 时钟来源区分与性能阈值原则
 
@@ -58,6 +58,10 @@
   "benchmark": {
     "threshold_policy": "deferred_until_real_hardware_baseline",
     "enforced_thresholds": {},
+    "clock_domains": {
+      "host_monotonic_hrtime": "host_monotonic",
+      "host_perf_counter": "host_monotonic"
+    },
     "lab_disabled": { "...": "未启用 Lab 指标" },
     "subscribe_only": { "...": "仅订阅指标" },
     "analysis_running": { "...": "运行分析指标" }

@@ -423,9 +423,12 @@ class _PurePythonLoopbackHarness:
         self._sub_seq = 0
         self._subs: dict[str, dict[str, Any]] = {}
         self.unsubscribed_ids: list[str] = []
-        self._server = self._build_server()
+        self._server: ThreadingHTTPServer | None = self._build_server()
         self.port = int(self._server.server_address[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread: threading.Thread | None = threading.Thread(
+            target=self._server.serve_forever,
+            daemon=True,
+        )
         self.ready_info: dict[str, Any] = {}
 
     def _build_server(self) -> ThreadingHTTPServer:
@@ -494,8 +497,30 @@ class _PurePythonLoopbackHarness:
             encoding="utf-8",
         )
 
+    def _stop_http_listener(self) -> None:
+        """停止本地回环 HTTP 监听，用于模拟真实传输断开（BRIDGE_UNAVAILABLE）。"""
+        srv = self._server
+        self._server = None
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+    def _restart_http_listener(self) -> None:
+        """重新启动本地回环 HTTP 监听并刷新注册表与工作区指针。"""
+        self._stop_http_listener()
+        self._server = self._build_server()
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self._write_pointer(self.instance_a, self._ws_a)
+        self._write_pointer(self.instance_b, self._ws_b)
+
     def start(self) -> dict[str, Any]:
         """启动回环监听并注册双测试工作区。"""
+        assert self._thread is not None
         self._thread.start()
         self._write_pointer(self.instance_a, self._ws_a)
         self._write_pointer(self.instance_b, self._ws_b)
@@ -883,12 +908,12 @@ class _PurePythonLoopbackHarness:
     def _state_snapshot(self) -> dict[str, Any]:
         """采集当前回环宿主状态快照。"""
         with self._lock:
+            active_subs = [
+                s for s in self._subs.values() if not s["ended"] and not s["session_changed"]
+            ]
             evicted = sum(int(s["evicted"]) for s in self._subs.values())
             depth = max(
-                (
-                    max(0, int(s["last_seq"]) - int(s["last_acked_seq"]))
-                    for s in self._subs.values()
-                ),
+                (max(0, int(s["last_seq"]) - int(s["last_acked_seq"])) for s in active_subs),
                 default=0,
             )
             return {
@@ -899,7 +924,7 @@ class _PurePythonLoopbackHarness:
                 "session_stopped": not self.sampling_running,
                 "backpressured": False,
                 "archive_rows": self.archive_rows,
-                "active_subscription_count": len(self._subs),
+                "active_subscription_count": len(active_subs),
                 "subscription_evicted_total": evicted,
                 "subscription_max_buffer_depth": depth,
                 "unsubscribed_ids": list(self.unsubscribed_ids),
@@ -979,6 +1004,19 @@ class _PurePythonLoopbackHarness:
             for sub in self._subs.values():
                 sub["session_changed"] = True
 
+    def _reconnect_transport_session(self) -> dict[str, Any]:
+        """重启本地回环 HTTP 监听并推进会话代次，用于传输断连恢复验证。"""
+        self._restart_http_listener()
+        with self._lock:
+            self.session_gen += 1
+            self.session_id = f"sess-live-{self.session_gen}"
+            for sub in self._subs.values():
+                sub["session_changed"] = True
+        snap = self._state_snapshot()
+        snap["bridge_stopped"] = False
+        snap["port_a"] = self.port
+        return snap
+
     def control(self, payload: Mapping[str, object]) -> dict[str, Any]:
         """执行与 Node 宿主一致的控制原语。"""
         act = str(payload.get("action") or "")
@@ -1008,6 +1046,13 @@ class _PurePythonLoopbackHarness:
         if act == "change_elf":
             self._switch_elf_session(str(payload.get("sha256") or "999999999999"))
             return self._state_snapshot()
+        if act == "simulate_transport_disconnect":
+            self._stop_http_listener()
+            snap = self._state_snapshot()
+            snap["bridge_stopped"] = True
+            return snap
+        if act == "simulate_transport_reconnect":
+            return self._reconnect_transport_session()
         if act == "set_max_batches":
             with self._lock:
                 self.max_batches = int(payload["max_batches"])  # type: ignore[arg-type]
@@ -1036,8 +1081,7 @@ class _PurePythonLoopbackHarness:
 
     def close(self) -> None:
         """关闭本地回环监听。"""
-        self._server.shutdown()
-        self._server.server_close()
+        self._stop_http_listener()
 
 
 def _prepare_isolated_workspace(root: Path, name: str) -> Path:
@@ -1129,16 +1173,9 @@ def _emit_step_frame(harness: Any, t_ms: float, idx: int) -> None:
     )
 
 
-def _mcp_observe_task_window(
-    harness: Any,
-    task_id: str,
-    *,
-    update_index: int,
-    phase: str,
-) -> tuple[McpWindowUpdateRecord, dict[str, Any]]:
-    """经真实 T19 MCP lab_execute + lab_results 只读读取最新持久化滚动窗口并记录观察时间。"""
-    sampling_now = harness.call_mcp_tool("sampling_status")
-    snippet = (
+def _build_observe_snippet(task_id: str) -> str:
+    """生成在持久化 Kernel 内只读观察滚动任务最新窗口结果的 Python 片段。"""
+    return (
         "from pathlib import Path\n"
         "import emberlab\n"
         f"tid = {task_id!r}\n"
@@ -1159,6 +1196,147 @@ def _mcp_observe_task_window(
         "}\n"
         "emberlab_ctx.record_result(payload)\n"
     )
+
+
+def _run_independent_mcp_client_observe(
+    ws_a: Path,
+    reg_dir: Path,
+    task_id: str,
+    *,
+    dev_dir: Path | None,
+    instance_id: str,
+    update_index: int,
+    phase: str,
+    client_session_id: str,
+) -> tuple[McpWindowUpdateRecord, dict[str, Any]]:
+    """启动独立 MCP 客户端子进程完成一次观察并验证该进程退出，用于真实对话退出与重连。"""
+    snippet = _build_observe_snippet(task_id)
+    exp_name = f"t23-mcp-client-{client_session_id}-obs-{update_index}"
+    if dev_dir is not None:
+        node_code = (
+            "const path = require('path');\n"
+            "const devDir = process.argv[1];\n"
+            "const regDir = process.argv[2];\n"
+            "const ws = process.argv[3];\n"
+            "const inst = process.argv[4];\n"
+            "const code = process.argv[5];\n"
+            "const exp = process.argv[6];\n"
+            "const { callVia } = require(path.join(devDir, 'src/agent/client'));\n"
+            "const tools = require(path.join(devDir, 'src/mcp/tools'));\n"
+            "const byName = new Map(tools.TOOLS.map((t) => [t.name, t]));\n"
+            "const via = { name: 'mcp', client: 't23-independent-client/1.0', "
+            "instance: inst, registryDir: regDir };\n"
+            "async function call(name, args) {\n"
+            "  const t = byName.get(name);\n"
+            "  const req = t.request(args || {}, { workspace: ws });\n"
+            "  const val = await callVia(via, ws, req.method, req.params || {}, req.timeoutMs);\n"
+            "  return t.result ? t.result(val, args || {}, { workspace: ws }) : val;\n"
+            "}\n"
+            "(async () => {\n"
+            "  const samp = await call('sampling_status', {});\n"
+            "  const ex = await call('lab_execute', "
+            "{ code, experimentName: exp, autoStart: false });\n"
+            "  const res = await call('lab_results', { runId: ex.run_id });\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    client_pid: process.pid,\n"
+            "    sampling_running: Boolean(samp && samp.running),\n"
+            "    run_id: String(ex.run_id),\n"
+            "    custom_result: res.custom_result\n"
+            "  }) + '\\n');\n"
+            "})().catch((e) => { process.stderr.write(String(e.stack || e)); process.exit(1); });\n"
+        )
+        cmd = [
+            "node",
+            "-e",
+            node_code,
+            str(dev_dir),
+            str(reg_dir),
+            str(ws_a),
+            instance_id,
+            snippet,
+            exp_name,
+        ]
+    else:
+        py_code = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "from emberlab.mcp_bridge import EmberProbeMcpLabClient\n"
+            "ws, reg, code, exp = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]\n"
+            "with EmberProbeMcpLabClient.from_workspace(\n"
+            "    ws, env={'EMBERPROBE_BRIDGE_REGISTRY': str(reg)}, registry_dir=reg\n"
+            ") as cli:\n"
+            "    samp = cli.call_raw('sampling.status', {})\n"
+            "    ex = cli.lab_execute(code=code, experiment_name=exp, auto_start=False)\n"
+            "    res = cli.lab_results(run_id=str(ex['run_id']))\n"
+            "print(json.dumps({\n"
+            "    'client_pid': os.getpid(),\n"
+            "    'sampling_running': bool((samp.get('result') or {}).get('running')),\n"
+            "    'run_id': str(ex['run_id']),\n"
+            "    'custom_result': res['custom_result'],\n"
+            "}, ensure_ascii=False))\n"
+        )
+        cmd = [sys.executable, "-c", py_code, str(ws_a), str(reg_dir), snippet, exp_name]
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        cmd,
+        cwd=ws_a,
+        env=env,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=60.0,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"独立 MCP 客户端子进程失败（rc={proc.returncode}）：{proc.stderr}")
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    client_pid = int(data["client_pid"])
+    assert not _is_pid_alive(client_pid)
+    obs_wall = _utc_now()
+    obs_mono = time.monotonic()
+    custom = dict(data["custom_result"])
+    tr = custom["time_range"]
+    record = McpWindowUpdateRecord(
+        update_index=update_index,
+        observed_at=obs_wall,
+        observed_mono_s=round(obs_mono, 6),
+        observation_clock_source="host_wall_utc+host_monotonic",
+        via_mcp_tool="lab_execute",
+        mcp_run_id=str(data["run_id"]),
+        task_id=task_id,
+        window_snapshot_id=str(custom["window_snapshot_id"]),
+        result_sequence=int(custom["result_sequence"]),
+        sample_time_range=(float(tr[0]), float(tr[1])),
+        sample_clock_source="host_monotonic_aligned",
+        sample_time_unit="ms",
+        sample_count=int(custom["sample_count"]),
+        quality_flags=tuple(str(f) for f in custom["quality_flags"]),
+        sampling_active_at_observation=bool(data["sampling_running"]),
+        phase=phase,  # type: ignore[arg-type]
+        produced_at=str(custom.get("created_at") or "") or None,
+    )
+    meta = {
+        "client_pid": client_pid,
+        "client_session_id": client_session_id,
+        "client_exited": not _is_pid_alive(client_pid),
+        "custom": custom,
+    }
+    return (record, meta)
+
+
+def _mcp_observe_task_window(
+    harness: Any,
+    task_id: str,
+    *,
+    update_index: int,
+    phase: str,
+) -> tuple[McpWindowUpdateRecord, dict[str, Any]]:
+    """经真实 T19 MCP lab_execute + lab_results 只读读取最新持久化滚动窗口并记录观察时间。"""
+    sampling_now = harness.call_mcp_tool("sampling_status")
+    snippet = _build_observe_snippet(task_id)
     exec_res = harness.call_mcp_tool(
         "lab_execute",
         {"code": snippet, "experimentName": f"t23-mcp-observe-{update_index}", "autoStart": False},
@@ -1197,6 +1375,9 @@ def _run_a3_online_timeline(
     rolling_script: Path,
     reg_dir: Path,
     tmp_dir: Path,
+    *,
+    dev_dir: Path | None,
+    instance_id: str,
 ) -> tuple[OnlineTimelineEvidence, dict[str, Any]]:
     """通过 T16/T18/T19/T20 实际接口执行 A3 端到端在线分析时间线验证。"""
     events: list[dict[str, object]] = []
@@ -1206,7 +1387,8 @@ def _run_a3_online_timeline(
     harness.control({"action": "start_sampling"})
     sampling_started_at = _utc_now()
     sampling_started_mono = time.monotonic()
-    events.append({"at": sampling_started_at, "kind": "sampling_started"})
+    base_t = float(math.floor(time.time() * 1000.0))
+    events.append({"at": sampling_started_at, "kind": "sampling_started", "host_ms": base_t})
 
     vlist = harness.call_mcp_tool("variables_list")
     inspect_probe = EmberProbeBridgeProbe(
@@ -1246,10 +1428,9 @@ def _run_a3_online_timeline(
     task_id = task.task_id
     events.append({"at": _utc_now(), "kind": "rolling_task_submitted", "task_id": task_id})
 
-    base_t = 1735200000000.0
     updates: list[McpWindowUpdateRecord] = []
 
-    # 3. 窗口更新 #1 与 #2：按 5.0 ms 采样间隔发射，采样结束前经 MCP 观察两次更新
+    # 3. 窗口更新 #1 与 #2：按 5.0 ms 采样间隔与当前宿主纪元发射，采样结束前经 MCP 观察两次更新
     _emit_step_frame(harness, base_t + 5.0, 1)
     _wait_until(
         lambda: len(emberlab.get_background_task_results(ws_a, task_id)) >= 1,
@@ -1311,7 +1492,7 @@ def _run_a3_online_timeline(
         notes="前台 Kernel 持有长计算且 lab_status=busy 期间，后台滚动任务独立推进并由 MCP 确认。",
     )
 
-    # 5. 图表面板关闭阶段：关闭面板后独立订阅与上游采样持续，产出第 4 个窗口
+    # 5. 图表面板关闭阶段：关闭面板后由独立 MCP 客户端进程 #1 观察第 4 窗并随后退出
     panel_started_at = _utc_now()
     panel_started_mono = time.monotonic()
     closed_state = harness.control({"action": "close_panel"})
@@ -1321,7 +1502,16 @@ def _run_a3_online_timeline(
         lambda: len(emberlab.get_background_task_results(ws_a, task_id)) >= 4,
         desc="关闭图表面板后滚动任务产出第 4 个窗口",
     )
-    upd4, _ = _mcp_observe_task_window(harness, task_id, update_index=4, phase="panel_closed")
+    upd4, cli1_meta = _run_independent_mcp_client_observe(
+        ws_a,
+        reg_dir,
+        task_id,
+        dev_dir=dev_dir,
+        instance_id=instance_id,
+        update_index=4,
+        phase="panel_closed",
+        client_session_id="mcp-dialog-session-1",
+    )
     updates.append(upd4)
     panel_ended_at = _utc_now()
     panel_ended_mono = time.monotonic()
@@ -1337,17 +1527,46 @@ def _run_a3_online_timeline(
         notes="关闭 Live Watch 面板后 panel_count=0，独立订阅驱动滚动任务继续产出新窗口。",
     )
 
-    # 6. 对话结束与重连接管阶段：模拟无活跃 MCP 对话期间继续产窗，再由新会话与人工无 AI CLI 接管导出
+    # 6. 对话结束与重连：客户端 #1 已退出，零客户端期间产窗 #5，再起客户端 #2 重连
     dialog_exited_at = _utc_now()
     dialog_exited_mono = time.monotonic()
+    events.append(
+        {
+            "at": dialog_exited_at,
+            "kind": "mcp_client_exited",
+            "client_session_id": cli1_meta["client_session_id"],
+            "client_pid": cli1_meta["client_pid"],
+            "client_exited": cli1_meta["client_exited"],
+        }
+    )
     _emit_step_frame(harness, base_t + 25.0, 5)
     _wait_until(
         lambda: len(emberlab.get_background_task_results(ws_a, task_id)) >= 5,
-        desc="模拟对话退出期间滚动任务产出第 5 个窗口",
+        desc="独立 MCP 客户端退出期间滚动任务产出第 5 个窗口",
     )
     reconnected_at = _utc_now()
-    upd5, _ = _mcp_observe_task_window(harness, task_id, update_index=5, phase="after_dialog_exit")
+    upd5, cli2_meta = _run_independent_mcp_client_observe(
+        ws_a,
+        reg_dir,
+        task_id,
+        dev_dir=dev_dir,
+        instance_id=instance_id,
+        update_index=5,
+        phase="after_dialog_exit",
+        client_session_id="mcp-dialog-session-2",
+    )
+    assert cli2_meta["client_pid"] != cli1_meta["client_pid"]
+    assert upd5.produced_at is not None and dialog_exited_at <= upd5.produced_at <= reconnected_at
     updates.append(upd5)
+    events.append(
+        {
+            "at": reconnected_at,
+            "kind": "mcp_client_reconnected",
+            "client_session_id": cli2_meta["client_session_id"],
+            "client_pid": cli2_meta["client_pid"],
+            "observed_window_id": upd5.window_snapshot_id,
+        }
+    )
     human_conn = _run_cli(
         "connect",
         str(ws_a),
@@ -1373,7 +1592,10 @@ def _run_a3_online_timeline(
         updates_during_phase=1,
         observed_window_ids=(upd5.window_snapshot_id,),
         reconnected_at=reconnected_at,
-        notes="对话退出期间后台任务继续产窗，重连后经 MCP 与人工无 AI CLI 接管并导出。",
+        notes=(
+            f"独立 MCP 客户端进程 #1 (pid={cli1_meta['client_pid']}) 退出后后台持续产窗，"
+            f"新客户端进程 #2 (pid={cli2_meta['client_pid']}) 重连确认并由人工无 AI CLI 接管导出。"
+        ),
     )
 
     # 7. 全部观察完成后才结束本阶段采样，恢复面板并停止滚动任务
@@ -1404,6 +1626,9 @@ def _run_a3_online_timeline(
     meta = {
         "variables_list_total": vlist.get("total"),
         "inspect_vars_count": len(inspect_report.variables),
+        "dialog_client_1_pid": cli1_meta["client_pid"],
+        "dialog_client_2_pid": cli2_meta["client_pid"],
+        "distinct_mcp_client_processes": cli1_meta["client_pid"] != cli2_meta["client_pid"],
         "human_takeover_marker_ok": True,
         "offline_export_ai_used": exp_res.ai_used,
     }
@@ -1472,13 +1697,22 @@ def _inject_backlog_and_gap(
     )
 
 
+def _assert_unconfirmed_resume_rejected(ws_a: Path, task_id: str) -> bool:
+    """确认处于 awaiting_reconfirm 的任务拒绝直接 resume。"""
+    try:
+        emberlab.resume_background_task(ws_a, task_id)
+    except emberlab.BackendOperationError as exc:
+        return exc.code == "RECOVERY_CONFIRMATION_REQUIRED"
+    return False
+
+
 def _inject_disconnect_recovery(
     harness: Any,
     ws_a: Path,
     rolling_script: Path,
     base_t: float,
 ) -> FaultScenarioEvidence:
-    """注入 ELF/会话切换触发 awaiting_reconfirm，验证拒绝盲恢复与确认开启 seg-002。"""
+    """依次注入真实传输断连（BRIDGE_UNAVAILABLE -> seg-002）与固件/会话切换（seg-003）。"""
     task = emberlab.submit_background_task(
         ws_a,
         rolling_script,
@@ -1490,64 +1724,108 @@ def _inject_disconnect_recovery(
         poll_interval_s=0.02,
         pull_timeout_ms=60,
     )
-    _emit_step_frame(harness, base_t + 10.0, 20)
+    _emit_step_frame(harness, base_t + 5.0, 20)
     _wait_until(
         lambda: len(emberlab.get_background_task_results(ws_a, task.task_id)) >= 1,
-        desc="会话切换前产出首段结果",
+        desc="断连注入前产出 seg-001 首段结果",
     )
     arch_before = int(harness.control({"action": "state"})["archive_rows"])
+
+    # 1. 真实传输断开：停掉上游 AgentBridge HTTP 监听触发 BRIDGE_UNAVAILABLE，上游采样持续写入归档
+    harness.control({"action": "simulate_transport_disconnect"})
+    _emit_step_frame(harness, base_t + 10.0, 21)
+    _emit_step_frame(harness, base_t + 15.0, 22)
+    _wait_until(
+        lambda: emberlab.get_background_task(ws_a, task.task_id).state == "awaiting_reconfirm",
+        desc="传输断开后任务进入 awaiting_reconfirm",
+    )
+    disc_detail = emberlab.get_background_task(ws_a, task.task_id)
+    unconf_disc = _assert_unconfirmed_resume_rejected(ws_a, task.task_id)
+    reconn = harness.control({"action": "simulate_transport_reconnect"})
+    conf_disc = emberlab.confirm_background_task_recovery(
+        ws_a,
+        task.task_id,
+        confirmed_by="t23-verifier",
+        expected_session_id=str(reconn["session_id"]),
+        expected_firmware=str(reconn["firmware"]),
+        note="传输重连后核对会话身份开启 seg-002",
+    )
+    _emit_step_frame(harness, base_t + 40.0, 23)
+    _wait_until(
+        lambda: any(
+            r.segment_id == "seg-002"
+            for r in emberlab.get_background_task_results(ws_a, task.task_id)
+        ),
+        desc="传输断连确认恢复后在新分段 seg-002 产出结果",
+    )
+
+    # 2. 固件与会话切换：触发 change_elf -> SESSION_CHANGED -> 人工确认开启 seg-003
     new_sha = "55555555555555555555555555555555"
     changed = harness.control({"action": "change_elf", "sha256": new_sha})
     _wait_until(
         lambda: emberlab.get_background_task(ws_a, task.task_id).state == "awaiting_reconfirm",
         desc="固件切换后任务进入 awaiting_reconfirm",
     )
-    paused_detail = emberlab.get_background_task(ws_a, task.task_id)
-
-    unconfirmed_rejected = False
-    try:
-        emberlab.resume_background_task(ws_a, task.task_id)
-    except emberlab.BackendOperationError as exc:
-        unconfirmed_rejected = exc.code == "RECOVERY_CONFIRMATION_REQUIRED"
-
-    conf = emberlab.confirm_background_task_recovery(
+    fw_detail = emberlab.get_background_task(ws_a, task.task_id)
+    unconf_fw = _assert_unconfirmed_resume_rejected(ws_a, task.task_id)
+    conf_fw = emberlab.confirm_background_task_recovery(
         ws_a,
         task.task_id,
         confirmed_by="t23-verifier",
         expected_session_id=str(changed["session_id"]),
         expected_firmware=str(changed["firmware"]),
-        note="核对会话与固件身份后开启新分段",
+        note="核对固件变更后开启独立分段 seg-003",
     )
-    _emit_step_frame(harness, base_t + 80.0, 21)
+    _emit_step_frame(harness, base_t + 80.0, 24)
     _wait_until(
         lambda: any(
-            r.segment_id == "seg-002"
+            r.segment_id == "seg-003"
             for r in emberlab.get_background_task_results(ws_a, task.task_id)
         ),
-        desc="确认恢复后在新分段 seg-002 产出结果",
+        desc="固件切换确认恢复后在新分段 seg-003 产出结果",
     )
+    all_res = emberlab.get_background_task_results(ws_a, task.task_id)
+    seg2_cnt = sum(1 for r in all_res if r.segment_id == "seg-002")
+    seg3_cnt = sum(1 for r in all_res if r.segment_id == "seg-003")
     st_after = harness.control({"action": "state"})
     emberlab.stop_background_task(ws_a, task.task_id, reason="恢复场景完成", actor="verifier")
+
     silent_stitch = bool(
-        conf.confirmation is not None and conf.confirmation.get("silent_stitching_occurred", True)
+        (conf_disc.confirmation or {}).get("silent_stitching_occurred", True)
+        or (conf_fw.confirmation or {}).get("silent_stitching_occurred", True)
     )
     up_delta = max(1, int(st_after["archive_rows"]) - arch_before)
     return FaultScenarioEvidence(
         scenario_id="disconnect_recovery",
         injected=True,
-        fault_located=paused_detail.pending_confirmation is not None,
-        stale_marked=paused_detail.is_stale,
+        fault_located=(
+            disc_detail.pause_reason == "transport_disconnected"
+            and disc_detail.pending_confirmation is not None
+            and fw_detail.pending_confirmation is not None
+        ),
+        stale_marked=disc_detail.is_stale and fw_detail.is_stale,
         upstream_sampling_blocked=bool(st_after.get("backpressured", False)),
         upstream_sampling_continued=bool(st_after["sampling_running"]),
         upstream_samples_during_or_after_fault=up_delta * 4,
-        last_valid_sample_time_preserved=paused_detail.last_valid_sample_time is not None,
+        last_valid_sample_time_preserved=(
+            disc_detail.last_valid_sample_time is not None
+            and fw_detail.last_valid_sample_time is not None
+        ),
         silent_stitching_occurred=silent_stitch,
-        unconfirmed_resume_rejected=unconfirmed_rejected,
-        confirmed_recovery_new_segment="seg-002",
+        unconfirmed_resume_rejected=unconf_disc and unconf_fw,
+        previous_segment="seg-001",
+        confirmed_recovery_new_segment="seg-003",
+        new_segment_result_count=seg3_cnt,
         details={
+            "transport_disconnect_pause_reason": disc_detail.pause_reason,
+            "transport_recovery_segment": "seg-002",
+            "transport_recovery_results": seg2_cnt,
+            "firmware_switch_pause_reason": fw_detail.pause_reason,
+            "firmware_recovery_segment": "seg-003",
+            "firmware_recovery_results": seg3_cnt,
             "new_session_id": changed["session_id"],
             "new_firmware": changed["firmware"],
-            "last_valid_sample_time": paused_detail.last_valid_sample_time,
+            "last_valid_sample_time": fw_detail.last_valid_sample_time,
         },
     )
 
@@ -1720,7 +1998,7 @@ def _run_a5_fault_suite(
 ) -> tuple[tuple[FaultScenarioEvidence, ...], dict[str, Any]]:
     """执行 A5 全部四类故障注入场景与上游非阻塞验证。"""
     harness.control({"action": "start_sampling"})
-    base_t = 1735200100000.0
+    base_t = float(math.floor(time.time() * 1000.0))
     ev_gap = _inject_backlog_and_gap(harness, ws_a, rolling_script, base_t)
     ev_rec = _inject_disconnect_recovery(harness, ws_a, rolling_script, base_t + 1000.0)
     ev_exc = _inject_task_exception(harness, ws_a, rolling_script, fault_script, base_t + 2000.0)
@@ -2210,6 +2488,7 @@ def _execute_harness_stages(
     rolling_script: Path,
     fault_script: Path,
     *,
+    dev_dir: Path | None,
     burst_frames: int,
     interval_ms: float,
 ) -> tuple[
@@ -2226,7 +2505,13 @@ def _execute_harness_stages(
     ready_info = harness.start()
     try:
         timeline, a3_meta = _run_a3_online_timeline(
-            harness, ws_a, rolling_script, reg_dir, tmp_dir
+            harness,
+            ws_a,
+            rolling_script,
+            reg_dir,
+            tmp_dir,
+            dev_dir=dev_dir,
+            instance_id=str(ready_info.get("instance_a") or ""),
         )
         faults, a5_meta = _run_a5_fault_suite(
             harness, ws_a, ws_b, rolling_script, fault_script
@@ -2315,6 +2600,7 @@ def run_verification(
                 tmp_dir,
                 rolling_script,
                 fault_script,
+                dev_dir=dev_dir,
                 burst_frames=burst_frames,
                 interval_ms=interval_ms,
             )

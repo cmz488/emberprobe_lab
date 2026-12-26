@@ -48,7 +48,7 @@ def _load_t23_verifier() -> ModuleType:
 
 
 def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[str, Any]:
-    """构造满足全部 A3/A5 与三态基准核对规则的只读资料包字典（测试夹具）。"""
+    """构造满足全部 A3/A5 与三态基准严格核对规则的只读资料包字典（测试夹具）。"""
     is_real = origin == "real_hardware_paired"
     load_base = {
         "firmware": "thermal_bench.elf@a1b2c3d4e5f6",
@@ -150,7 +150,7 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                     "task_id": "task-a3",
                     "window_snapshot_id": "win-001",
                     "result_sequence": 1,
-                    "sample_time_range": [1000.0, 1015.0],
+                    "sample_time_range": [1798272000005.0, 1798272000005.0],
                     "sample_clock_source": "host_monotonic_aligned",
                     "sample_time_unit": "ms",
                     "sample_count": 4,
@@ -169,7 +169,7 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                     "task_id": "task-a3",
                     "window_snapshot_id": "win-002",
                     "result_sequence": 2,
-                    "sample_time_range": [1005.0, 1020.0],
+                    "sample_time_range": [1798272000005.0, 1798272000010.0],
                     "sample_clock_source": "host_monotonic_aligned",
                     "sample_time_unit": "ms",
                     "sample_count": 4,
@@ -177,11 +177,70 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                     "sampling_active_at_observation": True,
                     "phase": "initial_online",
                 },
+                {
+                    "update_index": 3,
+                    "observed_at": "2026-12-26T08:00:16+00:00",
+                    "observed_mono_s": 116.0,
+                    "produced_at": "2026-12-26T08:00:14+00:00",
+                    "observation_clock_source": "host_wall_utc+host_monotonic",
+                    "via_mcp_tool": "lab_execute",
+                    "mcp_run_id": "run-3",
+                    "task_id": "task-a3",
+                    "window_snapshot_id": "win-003",
+                    "result_sequence": 3,
+                    "sample_time_range": [1798272000005.0, 1798272000015.0],
+                    "sample_clock_source": "host_monotonic_aligned",
+                    "sample_time_unit": "ms",
+                    "sample_count": 6,
+                    "quality_flags": ["valid"],
+                    "sampling_active_at_observation": True,
+                    "phase": "foreground_busy",
+                },
+                {
+                    "update_index": 4,
+                    "observed_at": "2026-12-26T08:00:20+00:00",
+                    "observed_mono_s": 120.0,
+                    "produced_at": "2026-12-26T08:00:19+00:00",
+                    "observation_clock_source": "host_wall_utc+host_monotonic",
+                    "via_mcp_tool": "lab_execute",
+                    "mcp_run_id": "run-4",
+                    "task_id": "task-a3",
+                    "window_snapshot_id": "win-004",
+                    "result_sequence": 4,
+                    "sample_time_range": [1798272000010.0, 1798272000020.0],
+                    "sample_clock_source": "host_monotonic_aligned",
+                    "sample_time_unit": "ms",
+                    "sample_count": 6,
+                    "quality_flags": ["valid"],
+                    "sampling_active_at_observation": True,
+                    "phase": "panel_closed",
+                },
+                {
+                    "update_index": 5,
+                    "observed_at": "2026-12-26T08:00:27+00:00",
+                    "observed_mono_s": 127.0,
+                    "produced_at": "2026-12-26T08:00:24+00:00",
+                    "observation_clock_source": "host_wall_utc+host_monotonic",
+                    "via_mcp_tool": "lab_execute",
+                    "mcp_run_id": "run-5",
+                    "task_id": "task-a3",
+                    "window_snapshot_id": "win-005",
+                    "result_sequence": 5,
+                    "sample_time_range": [1798272000015.0, 1798272000025.0],
+                    "sample_clock_source": "host_monotonic_aligned",
+                    "sample_time_unit": "ms",
+                    "sample_count": 6,
+                    "quality_flags": ["valid"],
+                    "sampling_active_at_observation": True,
+                    "phase": "after_dialog_exit",
+                },
             ],
             "foreground_busy": {
                 "phase": "foreground_busy",
                 "started_at": "2026-12-26T08:00:12+00:00",
                 "ended_at": "2026-12-26T08:00:16+00:00",
+                "started_mono_s": 112.0,
+                "ended_mono_s": 116.0,
                 "updates_during_phase": 1,
                 "observed_window_ids": ["win-003"],
             },
@@ -189,6 +248,8 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                 "phase": "panel_closed",
                 "started_at": "2026-12-26T08:00:17+00:00",
                 "ended_at": "2026-12-26T08:00:21+00:00",
+                "started_mono_s": 117.0,
+                "ended_mono_s": 121.0,
                 "updates_during_phase": 1,
                 "observed_window_ids": ["win-004"],
                 "independent_of_chart_ui": True,
@@ -197,6 +258,8 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                 "phase": "dialog_exit",
                 "started_at": "2026-12-26T08:00:22+00:00",
                 "ended_at": "2026-12-26T08:00:28+00:00",
+                "started_mono_s": 122.0,
+                "ended_mono_s": 128.0,
                 "updates_during_phase": 1,
                 "observed_window_ids": ["win-005"],
                 "reconnected_at": "2026-12-26T08:00:26+00:00",
@@ -227,7 +290,9 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                 "last_valid_sample_time_preserved": True,
                 "silent_stitching_occurred": False,
                 "unconfirmed_resume_rejected": True,
+                "previous_segment": "seg-001",
                 "confirmed_recovery_new_segment": "seg-002",
+                "new_segment_result_count": 2,
             },
             {
                 "scenario_id": "task_exception",
@@ -259,6 +324,14 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
         "benchmark": {
             "threshold_policy": DEFAULT_THRESHOLD_POLICY,
             "enforced_thresholds": {},
+            "clock_domains": [
+                {
+                    "clock_source": "host_monotonic_hrtime",
+                    "time_source_role": "host_monotonic",
+                    "time_unit": "ms",
+                    "calibrated_against_device": False,
+                }
+            ],
             "lab_disabled": {
                 **load_base,
                 "state_name": "lab_disabled",
@@ -278,7 +351,7 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                 "state_name": "subscribe_only",
                 "lab_received_batches": 400,
                 "lab_received_samples": 1600,
-                "lab_effective_throughput_sps": 798.0,
+                "lab_effective_throughput_sps": 800.0,
                 "lab_processed_windows": 0,
                 "latency_segments": [delivery_seg, uncal_seg],
                 "lab_backend_rss_mb_peak": 95.0,
@@ -292,7 +365,7 @@ def _sample_valid_bundle_dict(*, origin: str = "real_hardware_paired") -> dict[s
                 "state_name": "analysis_running",
                 "lab_received_batches": 400,
                 "lab_received_samples": 1600,
-                "lab_effective_throughput_sps": 795.0,
+                "lab_effective_throughput_sps": 800.0,
                 "lab_processed_windows": 40,
                 "latency_segments": [delivery_seg, uncal_seg],
                 "lab_backend_rss_mb_peak": 210.0,
@@ -310,6 +383,29 @@ def _write_bundle(tmp_path: Path, payload: dict[str, Any], name: str = "bundle.j
     target = tmp_path / name
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return target
+
+
+def _strip_optional_load_state_fields(d: dict[str, Any]) -> None:
+    """删除三态中大量必填性能指标并置空 firmware，验证解析器绝不静默放行。"""
+    st = d["benchmark"]["analysis_running"]
+    st["firmware"] = ""
+    for key in (
+        "upstream_rss_mb_peak",
+        "upstream_cpu_time_s",
+        "gap_count",
+        "backlog_max_depth",
+        "duplicate_batch_count",
+        "upstream_sampling_blocked",
+    ):
+        st.pop(key, None)
+
+
+def _delete_latency_bool_and_set_numeric(d: dict[str, Any]) -> None:
+    """删除分段延迟的两个布尔开关并填入数值 p50_ms，验证解析器 fail-closed。"""
+    seg = d["benchmark"]["analysis_running"]["latency_segments"][1]
+    seg.pop("clock_calibrated", None)
+    seg.pop("cross_clock_domain", None)
+    seg["p50_ms"] = 2.5
 
 
 def test_valid_real_hardware_bundle_passes_all_gates_and_cli(tmp_path: Path) -> None:
@@ -385,6 +481,69 @@ def test_loopback_origin_never_passes_hardware_gate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("case_name", "mutator", "expected_error_fragment"),
+    [
+        (
+            "latency_missing_booleans_with_numeric",
+            _delete_latency_bool_and_set_numeric,
+            "缺少必填字段",
+        ),
+        (
+            "latency_empty_clock_source",
+            lambda d: d["benchmark"]["analysis_running"]["latency_segments"][0].update(
+                {"clock_source": ""}
+            ),
+            "clock_source",
+        ),
+        (
+            "latency_unknown_time_role",
+            lambda d: d["benchmark"]["analysis_running"]["latency_segments"][0].update(
+                {"time_source_role": "unknown"}
+            ),
+            "未知或空时钟标识",
+        ),
+        (
+            "benchmark_empty_clock_domains",
+            lambda d: d["benchmark"].update({"clock_domains": []}),
+            "clock_domains 必须为非空数组",
+        ),
+        (
+            "load_state_missing_required_metrics",
+            _strip_optional_load_state_fields,
+            "缺少必填字段",
+        ),
+        (
+            "load_state_empty_firmware",
+            lambda d: d["benchmark"]["lab_disabled"].update({"firmware": "   "}),
+            "firmware",
+        ),
+        (
+            "backlog_gap_missing_policy",
+            lambda d: d["fault_scenarios"][0].pop("gap_policy"),
+            "gap_policy",
+        ),
+        (
+            "backlog_gap_missing_sample_count_field",
+            lambda d: d["fault_scenarios"][0].pop("missing_sample_count"),
+            "missing_sample_count",
+        ),
+    ],
+)
+def test_schema_parse_mutations_rejected_fail_closed(
+    tmp_path: Path,
+    case_name: str,
+    mutator: Any,
+    expected_error_fragment: str,
+) -> None:
+    """确认缺失必填性能/时钟/故障字段或空时钟来源在加载阶段直接 fail-closed 报错。"""
+    payload = copy.deepcopy(_sample_valid_bundle_dict(origin="real_hardware_paired"))
+    mutator(payload)
+    bundle_path = _write_bundle(tmp_path, payload, f"parse_{case_name}.json")
+    with pytest.raises(ValueError, match=expected_error_fragment):
+        load_online_verification_bundle(bundle_path)
+
+
+@pytest.mark.parametrize(
     ("case_name", "mutator", "expected_issue_fragment"),
     [
         (
@@ -400,6 +559,37 @@ def test_loopback_origin_never_passes_hardware_gate(tmp_path: Path) -> None:
             "跨越未校准时钟域却输出了数值延迟",
         ),
         (
+            "undeclared_segment_clock_source",
+            lambda d: d["benchmark"]["analysis_running"]["latency_segments"][0].update(
+                {"clock_source": "undeclared_clock"}
+            ),
+            "未在 benchmark.clock_domains 中声明",
+        ),
+        (
+            "non_monotonic_latency_quantiles",
+            lambda d: d["benchmark"]["analysis_running"]["latency_segments"][0].update(
+                {"p50_ms": 0.2, "p95_ms": 0.1}
+            ),
+            "不满足单调顺序",
+        ),
+        (
+            "throughput_inconsistent_with_samples_duration",
+            lambda d: d["benchmark"]["analysis_running"].update(
+                {"upstream_effective_throughput_sps": 10.0}
+            ),
+            "samples/duration",
+        ),
+        (
+            "lab_received_exceeds_upstream_emitted",
+            lambda d: d["benchmark"]["subscribe_only"].update({"lab_received_samples": 9999}),
+            "超过上游发射样本数",
+        ),
+        (
+            "total_lab_rss_inconsistent_with_components",
+            lambda d: d["benchmark"]["analysis_running"].update({"total_lab_rss_mb_peak": 50.0}),
+            "backend+worker",
+        ),
+        (
             "custom_invented_thresholds",
             lambda d: d["benchmark"].update({"enforced_thresholds": {"max_cpu_percent": 15.0}}),
             "自定性能验收阈值",
@@ -411,10 +601,48 @@ def test_loopback_origin_never_passes_hardware_gate(tmp_path: Path) -> None:
         ),
         (
             "only_one_update_before_sampling_end",
-            lambda d: d["timeline"]["mcp_window_updates"][1].update(
-                {"observed_at": "2026-12-26T08:00:35+00:00", "observed_mono_s": 135.0}
+            lambda d: d["timeline"].update(
+                {"mcp_window_updates": d["timeline"]["mcp_window_updates"][:1]}
             ),
             "不足 2 次",
+        ),
+        (
+            "bogus_mcp_tool_name",
+            lambda d: d["timeline"]["mcp_window_updates"][0].update({"via_mcp_tool": "lab_bogus"}),
+            "非法的 MCP 工具",
+        ),
+        (
+            "duplicate_window_snapshot_id",
+            lambda d: d["timeline"]["mcp_window_updates"][1].update(
+                {"window_snapshot_id": "win-001"}
+            ),
+            "重复 window_snapshot_id",
+        ),
+        (
+            "phase_timestamp_in_2020_outside_sampling",
+            lambda d: d["timeline"]["foreground_busy"].update(
+                {"started_at": "2020-01-01T00:00:00+00:00", "ended_at": "2020-01-01T00:01:00+00:00"}
+            ),
+            "越出采样窗口",
+        ),
+        (
+            "phase_fake_window_id",
+            lambda d: d["timeline"]["panel_closed"].update(
+                {"observed_window_ids": ["not-a-real-window"]}
+            ),
+            "不存在的窗口标识",
+        ),
+        (
+            "phase_inflated_update_count_999",
+            lambda d: d["timeline"]["foreground_busy"].update({"updates_during_phase": 999}),
+            "updates_during_phase",
+        ),
+        (
+            "dialog_reconnect_in_2030",
+            lambda d: d["timeline"]["dialog_exit"].update(
+                {"reconnected_at": "2030-01-01T00:00:00+00:00"}
+            ),
+            "重连时间必须位于",
         ),
         (
             "csv_polling_masquerade",
@@ -430,6 +658,23 @@ def test_loopback_origin_never_passes_hardware_gate(tmp_path: Path) -> None:
             "upstream_blocked_during_fault",
             lambda d: d["fault_scenarios"][0].update({"upstream_sampling_blocked": True}),
             "上游原采样被阻塞",
+        ),
+        (
+            "backlog_gap_trivial_single_sample",
+            lambda d: d["fault_scenarios"][0].update(
+                {"upstream_samples_during_or_after_fault": 1}
+            ),
+            "至少须为 2",
+        ),
+        (
+            "disconnect_recovery_same_segment_seg001",
+            lambda d: d["fault_scenarios"][1].update({"confirmed_recovery_new_segment": "seg-001"}),
+            "不得与故障前分段",
+        ),
+        (
+            "disconnect_recovery_zero_new_segment_results",
+            lambda d: d["fault_scenarios"][1].update({"new_segment_result_count": 0}),
+            "新分段至少产出 1 条",
         ),
         (
             "silent_stitching_detected",
@@ -454,7 +699,7 @@ def test_negative_controls_fail_closed(
     mutator: Any,
     expected_issue_fragment: str,
 ) -> None:
-    """确认所有伪造实机、跨时钟混算、自定阈值、更新不足、上游阻塞与静默拼接均 fail-closed 拒收。"""
+    """确认全部伪造实机、跨时钟、阶段造假、非法工具、同分段伪恢复与自定阈值均 fail-closed 拒收。"""
     payload = copy.deepcopy(_sample_valid_bundle_dict(origin="real_hardware_paired"))
     mutator(payload)
     bundle_path = _write_bundle(tmp_path, payload, f"{case_name}.json")
@@ -481,6 +726,7 @@ def test_t23_end_to_end_loopback_via_actual_t16_to_t20_interfaces() -> None:
     assert result["real_credentials_used"] is False
     assert result["cli_verify_online_sw_exit_code"] == 0
     assert result["cli_verify_online_require_hardware_exit_code"] == 1
+    assert result["a3_interface_checks"]["distinct_mcp_client_processes"] is True
     assert result["a3_interface_checks"]["offline_export_ai_used"] is False
     assert (
         result["a5_interface_checks"]["dual_project_cross_task_rejected_code"] == "TASK_NOT_FOUND"
@@ -495,6 +741,10 @@ def test_t23_end_to_end_loopback_via_actual_t16_to_t20_interfaces() -> None:
     assert rep["a3"]["dialog_exit_continued"] is True
     assert rep["a5"]["upstream_blocked_anywhere"] is False
     assert rep["a5"]["silent_stitching_detected"] is False
+    disc = next(s for s in rep["fault_scenarios"] if s["scenario_id"] == "disconnect_recovery")
+    assert disc["details"]["transport_disconnect_pause_reason"] == "transport_disconnected"
+    assert disc["details"]["transport_recovery_segment"] == "seg-002"
+    assert disc["details"]["firmware_recovery_segment"] == "seg-003"
     assert rep["benchmark"]["condition_parity_verified"] is True
     assert rep["benchmark"]["clock_discipline_verified"] is True
     assert rep["benchmark"]["thresholds_enforced"] is False
@@ -524,6 +774,7 @@ def test_t23_evidence_docs_and_json_consistency() -> None:
     assert data["a3_hardware_status"] == "unverified"
     assert data["a5_hardware_status"] == "unverified"
     assert data["software_verification_passed"] is True
+    assert data["a3_interface_checks"]["distinct_mcp_client_processes"] is True
     assert data["acceptance_report"]["benchmark"]["thresholds_enforced"] is False
     assert data["acceptance_report"]["benchmark"]["threshold_policy"] == DEFAULT_THRESHOLD_POLICY
     assert len(data["negative_controls"]) == 7
@@ -548,3 +799,4 @@ def test_t23_real_upstream_dev_copy_integration() -> None:
     assert result["hardware_executed"] is False
     assert result["hardware_verified"] is False
     assert result["software_verification_passed"] is True
+    assert result["a3_interface_checks"]["distinct_mcp_client_processes"] is True

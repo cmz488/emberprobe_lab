@@ -306,6 +306,7 @@ from emberlab.model_validation import (
 )
 from emberlab.online_verification import (
     A3_A5_PENDING_REAL_HARDWARE_ITEMS,
+    ALLOWED_MCP_LAB_TOOLS,
     DEFAULT_THRESHOLD_POLICY,
     ONLINE_VERIFICATION_SCHEMA_VERSION,
     REQUIRED_FAULT_SCENARIOS,
@@ -527,6 +528,7 @@ __all__ = [
     "A3_A5_PENDING_REAL_HARDWARE_ITEMS",
     "A5FaultVerificationResult",
     "A5_PENDING_REAL_HARDWARE_ITEMS",
+    "ALLOWED_MCP_LAB_TOOLS",
     "AUDIT_LOG_FILENAME",
     "ActiveCaptureRehearsalResult",
     "ActiveCaptureReportContract",

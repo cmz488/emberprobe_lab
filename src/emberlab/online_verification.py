@@ -50,6 +50,17 @@ LoadStateName = Literal[
     "analysis_running",
 ]
 
+ALLOWED_MCP_LAB_TOOLS: frozenset[str] = frozenset(
+    {
+        "lab_status",
+        "lab_start",
+        "lab_execute",
+        "lab_results",
+        "lab_interrupt",
+        "lab_restart",
+        "lab_stop",
+    }
+)
 REQUIRED_FAULT_SCENARIOS: tuple[FaultScenarioId, ...] = (
     "backlog_gap",
     "disconnect_recovery",
@@ -60,6 +71,61 @@ REQUIRED_LOAD_STATES: tuple[LoadStateName, ...] = (
     "lab_disabled",
     "subscribe_only",
     "analysis_running",
+)
+VALID_GAP_POLICY_VALUES: frozenset[str] = frozenset({"latest", "complete", "stop"})
+_UNKNOWN_CLOCK_MARKERS: frozenset[str] = frozenset({"", "unknown", "none", "null", "n/a", "tbd"})
+_PHASE_TO_UPDATE_PHASE: Mapping[str, UpdatePhase] = MappingProxyType(
+    {
+        "foreground_busy": "foreground_busy",
+        "panel_closed": "panel_closed",
+        "dialog_exit": "after_dialog_exit",
+    }
+)
+_REQUIRED_LOAD_STATE_KEYS: tuple[str, ...] = (
+    "firmware",
+    "channels",
+    "configured_interval_ms",
+    "configured_rate_hz",
+    "duration_s",
+    "upstream_emitted_frames",
+    "upstream_emitted_samples",
+    "upstream_effective_throughput_sps",
+    "upstream_archive_rows_written",
+    "upstream_sampling_blocked",
+    "upstream_backpressured",
+    "lab_received_batches",
+    "lab_received_samples",
+    "lab_effective_throughput_sps",
+    "lab_processed_windows",
+    "latency_segments",
+    "gap_count",
+    "missing_sample_count",
+    "duplicate_batch_count",
+    "duplicate_sample_count",
+    "backlog_max_depth",
+    "backlog_evicted_batches",
+    "backlog_evicted_samples",
+    "upstream_rss_mb_peak",
+    "lab_backend_rss_mb_peak",
+    "lab_worker_rss_mb_peak",
+    "total_lab_rss_mb_peak",
+    "upstream_cpu_time_s",
+    "upstream_cpu_percent",
+    "lab_total_cpu_time_s",
+    "lab_total_cpu_percent",
+)
+_SPOOF_SUBSTRING_MARKERS: tuple[str, ...] = (
+    "mock",
+    "fake",
+    "synthetic",
+    "fixture",
+    "placeholder",
+    "dummy",
+    "loopback",
+    "simulat",
+    "模拟",
+    "虚构",
+    "虚拟",
 )
 
 A3_A5_PENDING_REAL_HARDWARE_ITEMS: tuple[str, ...] = (
@@ -89,6 +155,29 @@ def _parse_iso_datetime(value: object, label: str) -> datetime:
     except ValueError as exc:
         raise ValueError(f"{label} 不是合法的 ISO-8601 时间戳：{text!r}") from exc
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _require_present(raw: Mapping[str, object], key: str, label: str) -> object:
+    """严格要求映射中显式存在目标键，禁止静默缺省。"""
+    if key not in raw:
+        raise ValueError(f"{label} 缺少必填字段：{key}")
+    return raw[key]
+
+
+def _require_nonempty_str(raw: Mapping[str, object], key: str, label: str) -> str:
+    """要求字段显式存在且为非空字符串。"""
+    val = _clean_optional_str(_require_present(raw, key, label))
+    if val is None:
+        raise ValueError(f"{label}.{key} 必须为非空字符串。")
+    return val
+
+
+def _require_clock_token(value: str, label: str) -> str:
+    """要求时钟来源或角色字段非空且不为 unknown/占位标识。"""
+    cleaned = value.strip()
+    if cleaned.lower() in _UNKNOWN_CLOCK_MARKERS:
+        raise ValueError(f"{label} 不能为未知或空时钟标识：{value!r}")
+    return cleaned
 
 
 def _require_optional_float(value: object, label: str) -> float | None:
@@ -147,10 +236,10 @@ class ClockDomainRecord:
 
     def __post_init__(self) -> None:
         """校验时钟来源与布尔校准标记。"""
-        if not self.clock_source.strip():
-            raise ValueError("clock_source 不能为空。")
-        if not self.time_source_role.strip():
-            raise ValueError("time_source_role 不能为空。")
+        _require_clock_token(self.clock_source, "clock_domain.clock_source")
+        _require_clock_token(self.time_source_role, "clock_domain.time_source_role")
+        if not self.time_unit.strip():
+            raise ValueError("clock_domain.time_unit 不能为空。")
         _require_strict_bool(self.calibrated_against_device, "calibrated_against_device")
 
     def to_dict(self) -> dict[str, object]:
@@ -338,7 +427,9 @@ class FaultScenarioEvidence:
     last_valid_sample_time_preserved: bool = True
     silent_stitching_occurred: bool = False
     unconfirmed_resume_rejected: bool | None = None
+    previous_segment: str | None = None
     confirmed_recovery_new_segment: str | None = None
+    new_segment_result_count: int | None = None
     sibling_task_unaffected: bool | None = None
     subscription_released: bool | None = None
     orphan_workers_remaining: int | None = None
@@ -372,6 +463,11 @@ class FaultScenarioEvidence:
             self.silent_stitching_occurred,
             f"{self.scenario_id}.silent_stitching_occurred",
         )
+        if self.new_segment_result_count is not None:
+            _require_nonneg_int(
+                self.new_segment_result_count,
+                f"{self.scenario_id}.new_segment_result_count",
+            )
         object.__setattr__(self, "details", MappingProxyType(dict(self.details)))
 
     def to_dict(self) -> dict[str, object]:
@@ -387,7 +483,9 @@ class FaultScenarioEvidence:
             "last_valid_sample_time_preserved": self.last_valid_sample_time_preserved,
             "silent_stitching_occurred": self.silent_stitching_occurred,
             "unconfirmed_resume_rejected": self.unconfirmed_resume_rejected,
+            "previous_segment": self.previous_segment,
             "confirmed_recovery_new_segment": self.confirmed_recovery_new_segment,
+            "new_segment_result_count": self.new_segment_result_count,
             "sibling_task_unaffected": self.sibling_task_unaffected,
             "subscription_released": self.subscription_released,
             "orphan_workers_remaining": self.orphan_workers_remaining,
@@ -416,14 +514,18 @@ class LatencySegmentMetrics:
     notes: str = ""
 
     def __post_init__(self) -> None:
-        """校验延迟分段统计字段类型。"""
+        """校验延迟分段统计字段类型与非空时钟元数据。"""
+        if not self.segment_name.strip():
+            raise ValueError("latency_segment.segment_name 不能为空。")
+        _require_clock_token(self.clock_source, f"{self.segment_name}.clock_source")
+        _require_clock_token(self.time_source_role, f"{self.segment_name}.time_source_role")
         _require_strict_bool(self.clock_calibrated, f"{self.segment_name}.clock_calibrated")
         _require_strict_bool(self.cross_clock_domain, f"{self.segment_name}.cross_clock_domain")
         _require_nonneg_int(self.sample_count, f"{self.segment_name}.sample_count")
         for key in ("min_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms"):
             val = getattr(self, key)
             if val is not None:
-                _require_strict_float(val, f"{self.segment_name}.{key}")
+                _require_nonneg_float(val, f"{self.segment_name}.{key}")
 
     def has_numeric_stats(self) -> bool:
         """判断该分段是否给出了任何数值型延迟统计。"""
@@ -754,72 +856,6 @@ class OnlineAcceptanceReport:
         }
 
 
-def _check_update_before_end(
-    update: McpWindowUpdateRecord,
-    *,
-    start_dt: datetime,
-    end_dt: datetime,
-    start_mono: float | None,
-    end_mono: float | None,
-) -> bool:
-    """判断单次 MCP 窗口观察是否严格发生在采样启动之后且采样结束之前。"""
-    obs_dt = _parse_iso_datetime(update.observed_at, "observed_at")
-    wall_ok = start_dt <= obs_dt < end_dt
-    mono_ok = True
-    if start_mono is not None and end_mono is not None and update.observed_mono_s is not None:
-        mono_ok = start_mono <= update.observed_mono_s < end_mono
-    return wall_ok and mono_ok and update.sampling_active_at_observation
-
-
-def _check_reconnect_timing(
-    reconnected_at: str | None,
-    start_dt: datetime,
-) -> list[str]:
-    """核验对话结束阶段的重连时间戳存在且不早于退出时间。"""
-    if reconnected_at is None:
-        return ["对话结束阶段缺少重连时间戳 reconnected_at。"]
-    rec_dt = _parse_iso_datetime(reconnected_at, "dialog_exit.reconnected_at")
-    if rec_dt < start_dt:
-        return ["对话结束阶段重连时间早于退出时间。"]
-    return []
-
-
-def _check_continuity_phase(
-    record: ContinuityPhaseRecord,
-    *,
-    require_chart_independent: bool = False,
-    require_reconnect: bool = False,
-) -> tuple[bool, list[str]]:
-    """核验单个持续性阶段（前台忙/面板关闭/对话结束）是否满足时间顺序与更新证据。"""
-    issues: list[str] = []
-    start_dt = _parse_iso_datetime(record.started_at, f"{record.phase}.started_at")
-    end_dt = _parse_iso_datetime(record.ended_at, f"{record.phase}.ended_at")
-    if start_dt > end_dt:
-        issues.append(f"阶段 {record.phase} 起止时间倒挂。")
-    if record.updates_during_phase < 1 or not record.observed_window_ids:
-        issues.append(f"阶段 {record.phase} 缺少持续更新窗口证据（需至少 1 个新窗口）。")
-    if require_chart_independent and record.independent_of_chart_ui is not True:
-        issues.append("面板关闭阶段未确认 independent_of_chart_ui = true。")
-    if require_reconnect:
-        issues.extend(_check_reconnect_timing(record.reconnected_at, start_dt))
-    return (len(issues) == 0, issues)
-
-
-_SPOOF_SUBSTRING_MARKERS: tuple[str, ...] = (
-    "mock",
-    "fake",
-    "synthetic",
-    "fixture",
-    "placeholder",
-    "dummy",
-    "loopback",
-    "simulat",
-    "模拟",
-    "虚构",
-    "虚拟",
-)
-
-
 def _missing_or_spoofed_real_hardware_fields(profile: HardwareCaptureProfile) -> tuple[str, ...]:
     """合并基础 14 项实机档案校验与防伪造子串拦截（如 mock-mcu / fake / loopback）。"""
     missing = list(profile.missing_real_hardware_fields())
@@ -852,6 +888,173 @@ def _resolve_hardware_status(
     return "passed"
 
 
+def _check_update_before_end(
+    update: McpWindowUpdateRecord,
+    *,
+    start_dt: datetime,
+    end_dt: datetime,
+    start_mono: float | None,
+    end_mono: float | None,
+) -> bool:
+    """判断单次 MCP 窗口观察是否严格发生在采样启动之后且采样结束之前。"""
+    obs_dt = _parse_iso_datetime(update.observed_at, "observed_at")
+    wall_ok = start_dt <= obs_dt < end_dt
+    mono_ok = True
+    if start_mono is not None and end_mono is not None and update.observed_mono_s is not None:
+        mono_ok = start_mono <= update.observed_mono_s < end_mono
+    return wall_ok and mono_ok and update.sampling_active_at_observation
+
+
+def _check_single_update_entry(
+    upd: McpWindowUpdateRecord,
+    *,
+    start_dt: datetime,
+    end_dt: datetime,
+    seen_wids: set[str],
+    seen_seqs: set[tuple[str, int]],
+) -> list[str]:
+    """核验单条 MCP 窗口更新的工具白名单、窗口唯一性与产出/观察时间顺序。"""
+    issues: list[str] = []
+    if upd.via_mcp_tool not in ALLOWED_MCP_LAB_TOOLS:
+        issues.append(
+            f"窗口更新 #{upd.update_index} 使用了非法的 MCP 工具：{upd.via_mcp_tool!r}。"
+        )
+    if not upd.window_snapshot_id.strip():
+        issues.append(f"窗口更新 #{upd.update_index} 缺少 window_snapshot_id。")
+    if upd.window_snapshot_id in seen_wids:
+        issues.append(f"窗口更新存在重复 window_snapshot_id：{upd.window_snapshot_id}。")
+    seen_wids.add(upd.window_snapshot_id)
+
+    seq_key = (upd.task_id, upd.result_sequence)
+    if seq_key in seen_seqs:
+        issues.append(f"窗口更新存在重复结果序号：{upd.task_id}#{upd.result_sequence}。")
+    seen_seqs.add(seq_key)
+
+    obs_dt = _parse_iso_datetime(upd.observed_at, "observed_at")
+    if upd.produced_at is not None:
+        prod_dt = _parse_iso_datetime(upd.produced_at, "produced_at")
+        if prod_dt < start_dt or prod_dt > obs_dt or prod_dt > end_dt:
+            issues.append(
+                f"窗口更新 #{upd.update_index} 的 produced_at "
+                "超出 [sampling_started_at, observed_at]。"
+            )
+    return issues
+
+
+def _check_phase_mono_bounds(
+    record: ContinuityPhaseRecord,
+    sampling_start_mono: float | None,
+    sampling_end_mono: float | None,
+) -> list[str]:
+    """核验阶段单调时钟起止时刻单调递增且位于采样单调窗口内。"""
+    if record.started_mono_s is None and record.ended_mono_s is None:
+        return []
+    if record.started_mono_s is None or record.ended_mono_s is None:
+        return [f"阶段 {record.phase} 单调时钟起止字段不完整。"]
+    issues: list[str] = []
+    if record.started_mono_s > record.ended_mono_s:
+        issues.append(f"阶段 {record.phase} 单调时钟起止倒挂。")
+    if sampling_start_mono is not None and record.started_mono_s < sampling_start_mono:
+        issues.append(f"阶段 {record.phase} 单调开始时间早于采样开始时间。")
+    if sampling_end_mono is not None and record.ended_mono_s > sampling_end_mono:
+        issues.append(f"阶段 {record.phase} 单调结束时间晚于采样结束时间。")
+    return issues
+
+
+def _check_reconnect_timing(
+    record: ContinuityPhaseRecord,
+    start_dt: datetime,
+    end_dt: datetime,
+    sampling_end_dt: datetime,
+) -> list[str]:
+    """核验对话结束阶段的重连时间戳位于退出之后且不晚于阶段与采样结束时刻。"""
+    if record.reconnected_at is None:
+        return ["对话结束阶段缺少重连时间戳 reconnected_at。"]
+    rec_dt = _parse_iso_datetime(record.reconnected_at, "dialog_exit.reconnected_at")
+    if rec_dt < start_dt or rec_dt > end_dt or rec_dt > sampling_end_dt:
+        return ["对话结束阶段重连时间必须位于 [dialog_exit.started_at, sampling_ended_at] 内。"]
+    return []
+
+
+def _check_phase_window_match(
+    record: ContinuityPhaseRecord,
+    *,
+    phase_start_dt: datetime,
+    phase_end_dt: datetime,
+    updates_by_wid: Mapping[str, McpWindowUpdateRecord],
+) -> list[str]:
+    """交叉核对阶段声明的窗口 ID 与时间线真实 MCP 窗口更新及其阶段时间窗。"""
+    issues: list[str] = []
+    expected_upd_phase = _PHASE_TO_UPDATE_PHASE[record.phase]
+    if len(set(record.observed_window_ids)) != len(record.observed_window_ids):
+        issues.append(f"阶段 {record.phase} 存在重复的 observed_window_ids。")
+    if record.updates_during_phase != len(record.observed_window_ids):
+        issues.append(
+            f"阶段 {record.phase} 的 updates_during_phase ({record.updates_during_phase}) "
+            f"与 observed_window_ids 数量 ({len(record.observed_window_ids)}) 不一致。"
+        )
+    matched_count = 0
+    for wid in record.observed_window_ids:
+        upd = updates_by_wid.get(wid)
+        if upd is None:
+            issues.append(f"阶段 {record.phase} 引用了不存在的窗口标识：{wid}。")
+            continue
+        if upd.phase != expected_upd_phase:
+            issues.append(
+                f"阶段 {record.phase} 引用的窗口 {wid} 阶段标签为 {upd.phase}，"
+                f"预期 {expected_upd_phase}。"
+            )
+            continue
+        anchor_ts = upd.produced_at or upd.observed_at
+        anchor_dt = _parse_iso_datetime(anchor_ts, f"{record.phase}.{wid}.anchor")
+        if anchor_dt < phase_start_dt or anchor_dt > phase_end_dt:
+            issues.append(f"阶段 {record.phase} 窗口 {wid} 的产出时间不在该阶段时间窗内。")
+            continue
+        matched_count += 1
+    if matched_count < 1:
+        issues.append(f"阶段 {record.phase} 缺少在时间线中可交叉核验的真实更新窗口。")
+    return issues
+
+
+def _check_continuity_phase(
+    record: ContinuityPhaseRecord,
+    *,
+    sampling_start_dt: datetime,
+    sampling_end_dt: datetime,
+    sampling_start_mono: float | None,
+    sampling_end_mono: float | None,
+    updates_by_wid: Mapping[str, McpWindowUpdateRecord],
+    require_chart_independent: bool = False,
+    require_reconnect: bool = False,
+) -> tuple[bool, list[str]]:
+    """核验单个持续性阶段（前台忙/面板关闭/对话结束）的边界、重连与真实更新交叉一致性。"""
+    issues: list[str] = []
+    start_dt = _parse_iso_datetime(record.started_at, f"{record.phase}.started_at")
+    end_dt = _parse_iso_datetime(record.ended_at, f"{record.phase}.ended_at")
+    if start_dt > end_dt:
+        issues.append(f"阶段 {record.phase} 起止时间倒挂。")
+    if start_dt < sampling_start_dt or end_dt > sampling_end_dt:
+        issues.append(
+            f"阶段 {record.phase} 时间区间越出采样窗口 [sampling_started_at, sampling_ended_at]。"
+        )
+    issues.extend(_check_phase_mono_bounds(record, sampling_start_mono, sampling_end_mono))
+    if record.updates_during_phase < 1 or not record.observed_window_ids:
+        issues.append(f"阶段 {record.phase} 缺少持续更新窗口证据（需至少 1 个新窗口）。")
+    if require_chart_independent and record.independent_of_chart_ui is not True:
+        issues.append("面板关闭阶段未确认 independent_of_chart_ui = true。")
+    if require_reconnect:
+        issues.extend(_check_reconnect_timing(record, start_dt, end_dt, sampling_end_dt))
+    issues.extend(
+        _check_phase_window_match(
+            record,
+            phase_start_dt=start_dt,
+            phase_end_dt=end_dt,
+            updates_by_wid=updates_by_wid,
+        )
+    )
+    return (len(issues) == 0, issues)
+
+
 def verify_a3_online_timeline(
     timeline: OnlineTimelineEvidence,
     capture_profile: HardwareCaptureProfile,
@@ -873,10 +1076,10 @@ def verify_a3_online_timeline(
     if not live_ok:
         issues.append("必须使用独立实时订阅拉取，禁止使用 CSV/有限采样轮询伪装在线分析。")
 
-    clock_sep = bool(
-        timeline.timeline_clock_source.strip()
-        and timeline.sample_clock_source.strip()
-        and timeline.sample_time_source_role.strip()
+    clock_sep = (
+        timeline.timeline_clock_source.strip().lower() not in _UNKNOWN_CLOCK_MARKERS
+        and timeline.sample_clock_source.strip().lower() not in _UNKNOWN_CLOCK_MARKERS
+        and timeline.sample_time_source_role.strip().lower() not in _UNKNOWN_CLOCK_MARKERS
     )
     if not clock_sep:
         issues.append("时间线未完整标注宿主观察时钟来源与样本时钟来源。")
@@ -884,9 +1087,21 @@ def verify_a3_online_timeline(
     valid_before: list[McpWindowUpdateRecord] = []
     distinct_win_ids: set[str] = set()
     distinct_ranges: set[tuple[float, float]] = set()
+    seen_wids: set[str] = set()
+    seen_seqs: set[tuple[str, int]] = set()
+    updates_by_wid: dict[str, McpWindowUpdateRecord] = {}
+
     for upd in timeline.mcp_window_updates:
-        if not upd.via_mcp_tool.startswith("lab_"):
-            issues.append(f"窗口更新 #{upd.update_index} 未使用现有 MCP lab_* 工具。")
+        entry_issues = _check_single_update_entry(
+            upd,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            seen_wids=seen_wids,
+            seen_seqs=seen_seqs,
+        )
+        issues.extend(entry_issues)
+        updates_by_wid[upd.window_snapshot_id] = upd
+        if entry_issues:
             continue
         is_before = _check_update_before_end(
             upd,
@@ -911,13 +1126,30 @@ def verify_a3_online_timeline(
         if len(seq_set) < 2:
             issues.append("采样结束前的多次窗口更新未体现窗口推进（时间范围与序号均未前进）。")
 
-    fg_ok, fg_issues = _check_continuity_phase(timeline.foreground_busy)
+    fg_ok, fg_issues = _check_continuity_phase(
+        timeline.foreground_busy,
+        sampling_start_dt=start_dt,
+        sampling_end_dt=end_dt,
+        sampling_start_mono=timeline.sampling_started_mono_s,
+        sampling_end_mono=timeline.sampling_ended_mono_s,
+        updates_by_wid=updates_by_wid,
+    )
     panel_ok, panel_issues = _check_continuity_phase(
         timeline.panel_closed,
+        sampling_start_dt=start_dt,
+        sampling_end_dt=end_dt,
+        sampling_start_mono=timeline.sampling_started_mono_s,
+        sampling_end_mono=timeline.sampling_ended_mono_s,
+        updates_by_wid=updates_by_wid,
         require_chart_independent=True,
     )
     dialog_ok, dialog_issues = _check_continuity_phase(
         timeline.dialog_exit,
+        sampling_start_dt=start_dt,
+        sampling_end_dt=end_dt,
+        sampling_start_mono=timeline.sampling_started_mono_s,
+        sampling_end_mono=timeline.sampling_ended_mono_s,
+        updates_by_wid=updates_by_wid,
         require_reconnect=True,
     )
     issues.extend(fg_issues)
@@ -953,15 +1185,40 @@ def verify_a3_online_timeline(
     )
 
 
+def _evaluate_backlog_fault(ev: FaultScenarioEvidence) -> list[str]:
+    """核验积压/缺口故障场景的策略声明与持续上游采样量。"""
+    issues: list[str] = []
+    if ev.gap_policy not in VALID_GAP_POLICY_VALUES:
+        issues.append(
+            f"backlog_gap 必须声明合法的 gap_policy（latest/complete/stop）：{ev.gap_policy!r}。"
+        )
+    if ev.upstream_samples_during_or_after_fault < 2:
+        issues.append("backlog_gap 故障期间或之后的上游持续采样样本数至少须为 2。")
+    return issues
+
+
 def _evaluate_disconnect_fault(ev: FaultScenarioEvidence) -> list[str]:
-    """核验断连/会话与固件切换恢复场景的特有必检项。"""
+    """核验断连/会话与固件切换恢复场景的新旧分段隔离、结果计数与拒绝盲恢复。"""
     issues: list[str] = []
     if not ev.stale_marked or not ev.last_valid_sample_time_preserved:
         issues.append("disconnect_recovery 必须标记过期并保留最后有效时间。")
     if ev.unconfirmed_resume_rejected is not True:
         issues.append("disconnect_recovery 必须验证未确认恢复被拒绝。")
-    if not ev.confirmed_recovery_new_segment:
+    if not ev.previous_segment or not ev.previous_segment.strip():
+        issues.append("disconnect_recovery 必须声明故障前分段标识 previous_segment。")
+    if not ev.confirmed_recovery_new_segment or not ev.confirmed_recovery_new_segment.strip():
         issues.append("disconnect_recovery 必须记录人工确认开启的新分段标识。")
+    if (
+        ev.previous_segment
+        and ev.confirmed_recovery_new_segment
+        and ev.confirmed_recovery_new_segment.strip() == ev.previous_segment.strip()
+    ):
+        issues.append(
+            f"disconnect_recovery 确认恢复的新分段 ({ev.confirmed_recovery_new_segment}) "
+            f"不得与故障前分段 ({ev.previous_segment}) 相同。"
+        )
+    if ev.new_segment_result_count is None or ev.new_segment_result_count < 1:
+        issues.append("disconnect_recovery 必须证明新分段至少产出 1 条独立分析结果。")
     return issues
 
 
@@ -1001,6 +1258,8 @@ def _evaluate_single_fault(ev: FaultScenarioEvidence) -> tuple[bool, list[str]]:
     if ev.silent_stitching_occurred:
         issues.append(f"{ev.scenario_id} 发生了禁止的跨会话静默拼接。")
 
+    if ev.scenario_id == "backlog_gap":
+        issues.extend(_evaluate_backlog_fault(ev))
     if ev.scenario_id == "disconnect_recovery":
         issues.extend(_evaluate_disconnect_fault(ev))
     if ev.scenario_id == "task_exception":
@@ -1068,20 +1327,59 @@ def verify_a5_fault_isolation(
     )
 
 
-def _check_latency_clock_discipline(state: LoadStateMetrics) -> list[str]:
-    """核验单负载状态下的分段延迟严格遵守时钟来源纪律，拒收未校准跨时钟延迟。"""
+def _check_segment_quantiles(seg: LatencySegmentMetrics, prefix: str) -> list[str]:
+    """核验同源延迟分段的五分位完整且满足 min <= p50 <= p95 <= p99 <= max。"""
+    vals = (seg.min_ms, seg.p50_ms, seg.p95_ms, seg.p99_ms, seg.max_ms)
+    if seg.sample_count > 0 and any(v is None for v in vals):
+        return [f"{prefix} 同源分段缺少完整延迟分位数（min/p50/p95/p99/max）。"]
+    if any(v is None for v in vals):
+        return []
+    nums = [float(v) for v in vals if v is not None]
+    if any(nums[i] > nums[i + 1] for i in range(len(nums) - 1)):
+        return [f"{prefix} 延迟分位数不满足单调顺序 min <= p50 <= p95 <= p99 <= max。"]
+    return []
+
+
+def _check_single_latency_segment(
+    state_name: str,
+    seg: LatencySegmentMetrics,
+    declared_domains: Mapping[str, str],
+) -> list[str]:
+    """核验单条延迟分段的时钟来源一致性与跨时钟纪律。"""
+    prefix = f"{state_name}.{seg.segment_name}"
     issues: list[str] = []
-    if not state.latency_segments:
-        issues.append(f"负载状态 {state.state_name} 缺少分段延迟记录。")
+    if seg.cross_clock_domain and not seg.clock_calibrated and seg.has_numeric_stats():
+        issues.append(
+            f"{prefix} 跨越未校准时钟域却输出了数值延迟，"
+            "违反时钟未校准时仅比较可验证分段延迟的规则。"
+        )
         return issues
+    if seg.cross_clock_domain:
+        return issues
+    expected_role = declared_domains.get(seg.clock_source)
+    if expected_role is None:
+        issues.append(
+            f"{prefix} 使用的时钟来源 {seg.clock_source!r} 未在 benchmark.clock_domains 中声明。"
+        )
+    elif expected_role != seg.time_source_role:
+        issues.append(
+            f"{prefix} 时钟角色 {seg.time_source_role!r} "
+            f"与 clock_domains 声明 {expected_role!r} 不一致。"
+        )
+    issues.extend(_check_segment_quantiles(seg, prefix))
+    return issues
+
+
+def _check_latency_clock_discipline(
+    state: LoadStateMetrics,
+    declared_domains: Mapping[str, str],
+) -> list[str]:
+    """核验单负载状态下的分段延迟严格遵守时钟来源纪律，拒收未校准跨时钟延迟。"""
+    if not state.latency_segments:
+        return [f"负载状态 {state.state_name} 缺少分段延迟记录。"]
+    issues: list[str] = []
     for seg in state.latency_segments:
-        if seg.cross_clock_domain and not seg.clock_calibrated and seg.has_numeric_stats():
-            issues.append(
-                f"{state.state_name}.{seg.segment_name} 跨越未校准时钟域却输出了数值延迟，"
-                "违反时钟未校准时仅比较可验证分段延迟的规则。"
-            )
-        if not seg.cross_clock_domain and seg.sample_count > 0 and seg.p50_ms is None:
-            issues.append(f"{state.state_name}.{seg.segment_name} 同源分段缺少 p50_ms。")
+        issues.extend(_check_single_latency_segment(state.state_name, seg, declared_domains))
     return issues
 
 
@@ -1132,16 +1430,64 @@ def _check_three_state_parity(
     return (len(issues) == 0, issues)
 
 
+def _check_load_state_consistency(st: LoadStateMetrics) -> list[str]:
+    """核验单负载状态内部字段的基本数值一致性（不含任何自定性能门槛）。"""
+    issues: list[str] = []
+    if not st.firmware.strip():
+        issues.append(f"负载状态 {st.state_name} 缺少非空 firmware 标识。")
+    if st.configured_interval_ms <= 0.0 or st.configured_rate_hz <= 0.0:
+        issues.append(f"负载状态 {st.state_name} 配置间隔与配置频率必须为正数。")
+    if st.duration_s <= 0.0 or st.upstream_emitted_frames <= 0 or st.upstream_emitted_samples <= 0:
+        issues.append(f"负载状态 {st.state_name} 缺少有效的持续时间或上游发射样本数。")
+        return issues
+
+    expected_up_tp = st.upstream_emitted_samples / st.duration_s
+    up_ok = math.isclose(
+        st.upstream_effective_throughput_sps,
+        expected_up_tp,
+        rel_tol=0.05,
+        abs_tol=2.0,
+    )
+    if not up_ok:
+        issues.append(
+            f"{st.state_name} upstream_effective_throughput_sps "
+            f"({st.upstream_effective_throughput_sps}) "
+            f"与 samples/duration ({expected_up_tp:.2f}) 不一致。"
+        )
+    if st.lab_received_samples > st.upstream_emitted_samples + st.duplicate_sample_count:
+        issues.append(
+            f"{st.state_name} lab_received_samples ({st.lab_received_samples}) 超过上游发射样本数。"
+        )
+    expected_lab_tp = st.lab_received_samples / st.duration_s
+    lab_ok = math.isclose(
+        st.lab_effective_throughput_sps,
+        expected_lab_tp,
+        rel_tol=0.05,
+        abs_tol=2.0,
+    )
+    if not lab_ok:
+        issues.append(
+            f"{st.state_name} lab_effective_throughput_sps "
+            f"({st.lab_effective_throughput_sps}) 与 lab_received_samples/duration 不一致。"
+        )
+    rss_sum = st.lab_backend_rss_mb_peak + st.lab_worker_rss_mb_peak
+    if abs(st.total_lab_rss_mb_peak - rss_sum) > 1.0:
+        issues.append(
+            f"{st.state_name} total_lab_rss_mb_peak ({st.total_lab_rss_mb_peak}) "
+            f"与 backend+worker 分量之和 ({rss_sum:.2f}) 不一致。"
+        )
+    return issues
+
+
 def _check_state_functional_invariants(
     st_off: LoadStateMetrics,
     st_sub: LoadStateMetrics,
     st_ana: LoadStateMetrics,
 ) -> list[str]:
-    """核验三态基本功能不变量（不含任何自定性能验收阈值）。"""
+    """核验三态基本功能不变量与内部数值一致性（不含任何自定性能验收阈值）。"""
     issues: list[str] = []
     for st in (st_off, st_sub, st_ana):
-        if st.duration_s <= 0.0 or st.upstream_emitted_samples <= 0:
-            issues.append(f"负载状态 {st.state_name} 缺少有效的持续时间或上游发射样本数。")
+        issues.extend(_check_load_state_consistency(st))
         if st.upstream_sampling_blocked:
             issues.append(f"负载状态 {st.state_name} 出现上游采样阻塞。")
     if st_off.lab_received_samples != 0 or st_off.lab_processed_windows != 0:
@@ -1169,8 +1515,11 @@ def verify_three_state_benchmark(
     issues.extend(_check_state_functional_invariants(st_off, st_sub, st_ana))
 
     clock_issues: list[str] = []
+    if not benchmark.clock_domains:
+        clock_issues.append("benchmark.clock_domains 不能为空，必须显式声明三态使用的时钟来源。")
+    declared_domains = {cd.clock_source: cd.time_source_role for cd in benchmark.clock_domains}
     for st in all_states:
-        clock_issues.extend(_check_latency_clock_discipline(st))
+        clock_issues.extend(_check_latency_clock_discipline(st, declared_domains))
     issues.extend(clock_issues)
 
     custom_thresholds_rejected = False
@@ -1276,32 +1625,42 @@ def _parse_mcp_update(raw: object, idx: int) -> McpWindowUpdateRecord:
     """严格解析单条 MCP 窗口更新记录。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"mcp_window_updates[{idx}] 必须为对象。")
-    tr = raw.get("sample_time_range")
+    label = f"mcp_window_updates[{idx}]"
+    tr = _require_present(raw, "sample_time_range", label)
     if not isinstance(tr, list) or len(tr) != 2:
-        raise ValueError(f"mcp_window_updates[{idx}].sample_time_range 必须为长度 2 的数组。")
-    flags = raw.get("quality_flags", [])
+        raise ValueError(f"{label}.sample_time_range 必须为长度 2 的数组。")
+    flags = _require_present(raw, "quality_flags", label)
     if not isinstance(flags, list):
-        raise ValueError(f"mcp_window_updates[{idx}].quality_flags 必须为数组。")
-    phase = str(raw.get("phase") or "initial_online")
+        raise ValueError(f"{label}.quality_flags 必须为数组。")
+    phase = _require_nonempty_str(raw, "phase", label)
     if phase not in ("initial_online", "foreground_busy", "panel_closed", "after_dialog_exit"):
         raise ValueError(f"不支持的窗口更新阶段：{phase!r}")
     return McpWindowUpdateRecord(
-        update_index=_require_strict_int(raw.get("update_index", idx + 1), "update_index"),
-        observed_at=str(raw.get("observed_at") or ""),
+        update_index=_require_strict_int(
+            _require_present(raw, "update_index", label),
+            "update_index",
+        ),
+        observed_at=_require_nonempty_str(raw, "observed_at", label),
         observed_mono_s=_require_optional_float(raw.get("observed_mono_s"), "observed_mono_s"),
-        observation_clock_source=str(raw.get("observation_clock_source") or "host_wall_utc"),
-        via_mcp_tool=str(raw.get("via_mcp_tool") or ""),
+        observation_clock_source=_require_nonempty_str(raw, "observation_clock_source", label),
+        via_mcp_tool=_require_nonempty_str(raw, "via_mcp_tool", label),
         mcp_run_id=_clean_optional_str(raw.get("mcp_run_id")),
-        task_id=str(raw.get("task_id") or ""),
-        window_snapshot_id=str(raw.get("window_snapshot_id") or ""),
-        result_sequence=_require_strict_int(raw.get("result_sequence", 0), "result_sequence"),
+        task_id=_require_nonempty_str(raw, "task_id", label),
+        window_snapshot_id=_require_nonempty_str(raw, "window_snapshot_id", label),
+        result_sequence=_require_strict_int(
+            _require_present(raw, "result_sequence", label),
+            "result_sequence",
+        ),
         sample_time_range=(float(tr[0]), float(tr[1])),
-        sample_clock_source=str(raw.get("sample_clock_source") or ""),
-        sample_time_unit=str(raw.get("sample_time_unit") or "ms"),
-        sample_count=_require_nonneg_int(raw.get("sample_count", 0), "sample_count"),
+        sample_clock_source=_require_nonempty_str(raw, "sample_clock_source", label),
+        sample_time_unit=_require_nonempty_str(raw, "sample_time_unit", label),
+        sample_count=_require_nonneg_int(
+            _require_present(raw, "sample_count", label),
+            "sample_count",
+        ),
         quality_flags=tuple(str(f) for f in flags),
         sampling_active_at_observation=_require_strict_bool(
-            raw.get("sampling_active_at_observation"),
+            _require_present(raw, "sampling_active_at_observation", label),
             "sampling_active_at_observation",
         ),
         phase=phase,  # type: ignore[arg-type]
@@ -1316,20 +1675,21 @@ def _parse_continuity_phase(
     """严格解析单个持续性验证阶段对象。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"timeline.{phase} 必须为对象。")
-    win_ids = raw.get("observed_window_ids", [])
+    label = f"timeline.{phase}"
+    win_ids = _require_present(raw, "observed_window_ids", label)
     if not isinstance(win_ids, list):
-        raise ValueError(f"timeline.{phase}.observed_window_ids 必须为数组。")
+        raise ValueError(f"{label}.observed_window_ids 必须为数组。")
     return ContinuityPhaseRecord(
         phase=phase,
-        started_at=str(raw.get("started_at") or ""),
-        ended_at=str(raw.get("ended_at") or ""),
+        started_at=_require_nonempty_str(raw, "started_at", label),
+        ended_at=_require_nonempty_str(raw, "ended_at", label),
         started_mono_s=_require_optional_float(
             raw.get("started_mono_s"),
             f"{phase}.started_mono_s",
         ),
         ended_mono_s=_require_optional_float(raw.get("ended_mono_s"), f"{phase}.ended_mono_s"),
         updates_during_phase=_require_nonneg_int(
-            raw.get("updates_during_phase", 0),
+            _require_present(raw, "updates_during_phase", label),
             f"{phase}.updates_during_phase",
         ),
         observed_window_ids=tuple(str(item) for item in win_ids),
@@ -1346,15 +1706,15 @@ def _parse_timeline(raw: object) -> OnlineTimelineEvidence:
     """解析资料包中的 A3 时间线证据。"""
     if not isinstance(raw, Mapping):
         raise ValueError("资料包缺少 timeline 对象。")
-    raw_updates = raw.get("mcp_window_updates")
+    raw_updates = _require_present(raw, "mcp_window_updates", "timeline")
     if not isinstance(raw_updates, list):
         raise ValueError("timeline.mcp_window_updates 必须为数组。")
     raw_events = raw.get("events", [])
     if not isinstance(raw_events, list):
         raise ValueError("timeline.events 必须为数组。")
     return OnlineTimelineEvidence(
-        sampling_started_at=str(raw.get("sampling_started_at") or ""),
-        sampling_ended_at=str(raw.get("sampling_ended_at") or ""),
+        sampling_started_at=_require_nonempty_str(raw, "sampling_started_at", "timeline"),
+        sampling_ended_at=_require_nonempty_str(raw, "sampling_ended_at", "timeline"),
         sampling_started_mono_s=_require_optional_float(
             raw.get("sampling_started_mono_s"),
             "timeline.sampling_started_mono_s",
@@ -1363,18 +1723,16 @@ def _parse_timeline(raw: object) -> OnlineTimelineEvidence:
             raw.get("sampling_ended_mono_s"),
             "timeline.sampling_ended_mono_s",
         ),
-        timeline_clock_source=str(
-            raw.get("timeline_clock_source") or "host_wall_utc+host_monotonic"
-        ),
-        sample_clock_source=str(raw.get("sample_clock_source") or ""),
-        sample_time_source_role=str(raw.get("sample_time_source_role") or ""),
-        sample_time_unit=str(raw.get("sample_time_unit") or "ms"),
+        timeline_clock_source=_require_nonempty_str(raw, "timeline_clock_source", "timeline"),
+        sample_clock_source=_require_nonempty_str(raw, "sample_clock_source", "timeline"),
+        sample_time_source_role=_require_nonempty_str(raw, "sample_time_source_role", "timeline"),
+        sample_time_unit=_require_nonempty_str(raw, "sample_time_unit", "timeline"),
         live_subscription_used=_require_strict_bool(
-            raw.get("live_subscription_used"),
+            _require_present(raw, "live_subscription_used", "timeline"),
             "timeline.live_subscription_used",
         ),
         csv_polling_masquerade=_require_strict_bool(
-            raw.get("csv_polling_masquerade", False),
+            _require_present(raw, "csv_polling_masquerade", "timeline"),
             "timeline.csv_polling_masquerade",
         ),
         mcp_window_updates=tuple(
@@ -1388,46 +1746,61 @@ def _parse_timeline(raw: object) -> OnlineTimelineEvidence:
 
 
 def _parse_fault_scenario(raw: object, idx: int) -> FaultScenarioEvidence:
-    """严格解析单条 A5 故障注入场景记录。"""
+    """严格解析单条 A5 故障注入场景记录，禁止缺失关键字段静默兜底。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"fault_scenarios[{idx}] 必须为对象。")
     sid = str(raw.get("scenario_id") or "")
     if sid not in REQUIRED_FAULT_SCENARIOS:
         raise ValueError(f"不支持的故障场景标识：{sid!r}")
+    label = f"fault_scenarios[{sid}]"
     details = raw.get("details", {})
     if not isinstance(details, Mapping):
-        raise ValueError(f"fault_scenarios[{idx}].details 必须为对象。")
+        raise ValueError(f"{label}.details 必须为对象。")
+    if sid == "backlog_gap":
+        _require_present(raw, "gap_policy", label)
+        _require_present(raw, "missing_sample_count", label)
     return FaultScenarioEvidence(
         scenario_id=sid,  # type: ignore[arg-type]
-        injected=_require_strict_bool(raw.get("injected"), f"{sid}.injected"),
-        fault_located=_require_strict_bool(raw.get("fault_located"), f"{sid}.fault_located"),
-        stale_marked=_require_strict_bool(raw.get("stale_marked"), f"{sid}.stale_marked"),
+        injected=_require_strict_bool(_require_present(raw, "injected", label), f"{sid}.injected"),
+        fault_located=_require_strict_bool(
+            _require_present(raw, "fault_located", label),
+            f"{sid}.fault_located",
+        ),
+        stale_marked=_require_strict_bool(
+            _require_present(raw, "stale_marked", label),
+            f"{sid}.stale_marked",
+        ),
         upstream_sampling_blocked=_require_strict_bool(
-            raw.get("upstream_sampling_blocked"),
+            _require_present(raw, "upstream_sampling_blocked", label),
             f"{sid}.upstream_sampling_blocked",
         ),
         upstream_sampling_continued=_require_strict_bool(
-            raw.get("upstream_sampling_continued"),
+            _require_present(raw, "upstream_sampling_continued", label),
             f"{sid}.upstream_sampling_continued",
         ),
         upstream_samples_during_or_after_fault=_require_nonneg_int(
-            raw.get("upstream_samples_during_or_after_fault", 0),
+            _require_present(raw, "upstream_samples_during_or_after_fault", label),
             f"{sid}.upstream_samples_during_or_after_fault",
         ),
         last_valid_sample_time_preserved=_require_strict_bool(
-            raw.get("last_valid_sample_time_preserved", True),
+            _require_present(raw, "last_valid_sample_time_preserved", label),
             f"{sid}.last_valid_sample_time_preserved",
         ),
         silent_stitching_occurred=_require_strict_bool(
-            raw.get("silent_stitching_occurred", False),
+            _require_present(raw, "silent_stitching_occurred", label),
             f"{sid}.silent_stitching_occurred",
         ),
         unconfirmed_resume_rejected=_require_optional_bool(
             raw.get("unconfirmed_resume_rejected"),
             f"{sid}.unconfirmed_resume_rejected",
         ),
+        previous_segment=_clean_optional_str(raw.get("previous_segment")),
         confirmed_recovery_new_segment=_clean_optional_str(
             raw.get("confirmed_recovery_new_segment")
+        ),
+        new_segment_result_count=_require_optional_int(
+            raw.get("new_segment_result_count"),
+            f"{sid}.new_segment_result_count",
         ),
         sibling_task_unaffected=_require_optional_bool(
             raw.get("sibling_task_unaffected"),
@@ -1455,177 +1828,192 @@ def _parse_fault_scenario(raw: object, idx: int) -> FaultScenarioEvidence:
 
 
 def _parse_latency_segment(raw: object, label: str) -> LatencySegmentMetrics:
-    """解析单条分段延迟指标记录。"""
+    """严格解析单条分段延迟指标，拒绝缺失布尔开关或空时钟来源的静默放行。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"{label} 必须为对象。")
+    seg_name = _require_nonempty_str(raw, "segment_name", label)
+    clock_src = _require_clock_token(
+        _require_nonempty_str(raw, "clock_source", label),
+        f"{label}.clock_source",
+    )
+    time_role = _require_clock_token(
+        _require_nonempty_str(raw, "time_source_role", label),
+        f"{label}.time_source_role",
+    )
     return LatencySegmentMetrics(
-        segment_name=str(raw.get("segment_name") or ""),
-        clock_source=str(raw.get("clock_source") or ""),
-        time_source_role=str(raw.get("time_source_role") or ""),
+        segment_name=seg_name,
+        clock_source=clock_src,
+        time_source_role=time_role,
         clock_calibrated=_require_strict_bool(
-            raw.get("clock_calibrated", False),
+            _require_present(raw, "clock_calibrated", label),
             f"{label}.clock_calibrated",
         ),
         cross_clock_domain=_require_strict_bool(
-            raw.get("cross_clock_domain", False),
+            _require_present(raw, "cross_clock_domain", label),
             f"{label}.cross_clock_domain",
         ),
-        sample_count=_require_nonneg_int(raw.get("sample_count", 0), f"{label}.sample_count"),
-        min_ms=_require_optional_float(raw.get("min_ms"), f"{label}.min_ms"),
-        p50_ms=_require_optional_float(raw.get("p50_ms"), f"{label}.p50_ms"),
-        p95_ms=_require_optional_float(raw.get("p95_ms"), f"{label}.p95_ms"),
-        p99_ms=_require_optional_float(raw.get("p99_ms"), f"{label}.p99_ms"),
-        max_ms=_require_optional_float(raw.get("max_ms"), f"{label}.max_ms"),
+        sample_count=_require_nonneg_int(
+            _require_present(raw, "sample_count", label),
+            f"{label}.sample_count",
+        ),
+        min_ms=_require_optional_float(_require_present(raw, "min_ms", label), f"{label}.min_ms"),
+        p50_ms=_require_optional_float(_require_present(raw, "p50_ms", label), f"{label}.p50_ms"),
+        p95_ms=_require_optional_float(_require_present(raw, "p95_ms", label), f"{label}.p95_ms"),
+        p99_ms=_require_optional_float(_require_present(raw, "p99_ms", label), f"{label}.p99_ms"),
+        max_ms=_require_optional_float(_require_present(raw, "max_ms", label), f"{label}.max_ms"),
         notes=str(raw.get("notes") or ""),
     )
 
 
 def _parse_load_state(raw: object, expected_name: LoadStateName) -> LoadStateMetrics:
-    """严格解析三态对照中单个负载状态的全部性能与质量字段。"""
+    """严格解析三态对照中单个负载状态的全部必填指标，禁止静默用 0/False/空串兜底。"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"benchmark.{expected_name} 必须为对象。")
-    channels = raw.get("channels")
+    label = f"benchmark.{expected_name}"
+    for key in _REQUIRED_LOAD_STATE_KEYS:
+        _require_present(raw, key, label)
+    firmware = _require_nonempty_str(raw, "firmware", label)
+    channels = raw["channels"]
     if not isinstance(channels, list) or not channels:
-        raise ValueError(f"benchmark.{expected_name}.channels 必须为非空数组。")
-    raw_segs = raw.get("latency_segments")
-    if not isinstance(raw_segs, list):
-        raise ValueError(f"benchmark.{expected_name}.latency_segments 必须为数组。")
+        raise ValueError(f"{label}.channels 必须为非空数组。")
+    raw_segs = raw["latency_segments"]
+    if not isinstance(raw_segs, list) or not raw_segs:
+        raise ValueError(f"{label}.latency_segments 必须为非空数组。")
     return LoadStateMetrics(
         state_name=expected_name,
-        firmware=str(raw.get("firmware") or ""),
+        firmware=firmware,
         channels=tuple(str(c) for c in channels),
         configured_interval_ms=_require_nonneg_float(
-            raw.get("configured_interval_ms"),
-            f"{expected_name}.configured_interval_ms",
+            raw["configured_interval_ms"],
+            f"{label}.configured_interval_ms",
         ),
         configured_rate_hz=_require_nonneg_float(
-            raw.get("configured_rate_hz"),
-            f"{expected_name}.configured_rate_hz",
+            raw["configured_rate_hz"],
+            f"{label}.configured_rate_hz",
         ),
-        duration_s=_require_nonneg_float(raw.get("duration_s"), f"{expected_name}.duration_s"),
+        duration_s=_require_nonneg_float(raw["duration_s"], f"{label}.duration_s"),
         upstream_emitted_frames=_require_nonneg_int(
-            raw.get("upstream_emitted_frames", 0),
-            f"{expected_name}.upstream_emitted_frames",
+            raw["upstream_emitted_frames"],
+            f"{label}.upstream_emitted_frames",
         ),
         upstream_emitted_samples=_require_nonneg_int(
-            raw.get("upstream_emitted_samples", 0),
-            f"{expected_name}.upstream_emitted_samples",
+            raw["upstream_emitted_samples"],
+            f"{label}.upstream_emitted_samples",
         ),
         upstream_effective_throughput_sps=_require_nonneg_float(
-            raw.get("upstream_effective_throughput_sps", 0.0),
-            f"{expected_name}.upstream_effective_throughput_sps",
+            raw["upstream_effective_throughput_sps"],
+            f"{label}.upstream_effective_throughput_sps",
         ),
         upstream_archive_rows_written=_require_nonneg_int(
-            raw.get("upstream_archive_rows_written", 0),
-            f"{expected_name}.upstream_archive_rows_written",
+            raw["upstream_archive_rows_written"],
+            f"{label}.upstream_archive_rows_written",
         ),
         upstream_sampling_blocked=_require_strict_bool(
-            raw.get("upstream_sampling_blocked", False),
-            f"{expected_name}.upstream_sampling_blocked",
+            raw["upstream_sampling_blocked"],
+            f"{label}.upstream_sampling_blocked",
         ),
         upstream_backpressured=_require_strict_bool(
-            raw.get("upstream_backpressured", False),
-            f"{expected_name}.upstream_backpressured",
+            raw["upstream_backpressured"],
+            f"{label}.upstream_backpressured",
         ),
         lab_received_batches=_require_nonneg_int(
-            raw.get("lab_received_batches", 0),
-            f"{expected_name}.lab_received_batches",
+            raw["lab_received_batches"],
+            f"{label}.lab_received_batches",
         ),
         lab_received_samples=_require_nonneg_int(
-            raw.get("lab_received_samples", 0),
-            f"{expected_name}.lab_received_samples",
+            raw["lab_received_samples"],
+            f"{label}.lab_received_samples",
         ),
         lab_effective_throughput_sps=_require_nonneg_float(
-            raw.get("lab_effective_throughput_sps", 0.0),
-            f"{expected_name}.lab_effective_throughput_sps",
+            raw["lab_effective_throughput_sps"],
+            f"{label}.lab_effective_throughput_sps",
         ),
         lab_processed_windows=_require_nonneg_int(
-            raw.get("lab_processed_windows", 0),
-            f"{expected_name}.lab_processed_windows",
+            raw["lab_processed_windows"],
+            f"{label}.lab_processed_windows",
         ),
         latency_segments=tuple(
-            _parse_latency_segment(seg, f"{expected_name}.latency_segments[{idx}]")
+            _parse_latency_segment(seg, f"{label}.latency_segments[{idx}]")
             for idx, seg in enumerate(raw_segs)
         ),
-        gap_count=_require_nonneg_int(raw.get("gap_count", 0), f"{expected_name}.gap_count"),
+        gap_count=_require_nonneg_int(raw["gap_count"], f"{label}.gap_count"),
         missing_sample_count=_require_optional_int(
-            raw.get("missing_sample_count"),
-            f"{expected_name}.missing_sample_count",
+            raw["missing_sample_count"],
+            f"{label}.missing_sample_count",
         ),
         duplicate_batch_count=_require_nonneg_int(
-            raw.get("duplicate_batch_count", 0),
-            f"{expected_name}.duplicate_batch_count",
+            raw["duplicate_batch_count"],
+            f"{label}.duplicate_batch_count",
         ),
         duplicate_sample_count=_require_nonneg_int(
-            raw.get("duplicate_sample_count", 0),
-            f"{expected_name}.duplicate_sample_count",
+            raw["duplicate_sample_count"],
+            f"{label}.duplicate_sample_count",
         ),
         backlog_max_depth=_require_nonneg_int(
-            raw.get("backlog_max_depth", 0),
-            f"{expected_name}.backlog_max_depth",
+            raw["backlog_max_depth"],
+            f"{label}.backlog_max_depth",
         ),
         backlog_evicted_batches=_require_nonneg_int(
-            raw.get("backlog_evicted_batches", 0),
-            f"{expected_name}.backlog_evicted_batches",
+            raw["backlog_evicted_batches"],
+            f"{label}.backlog_evicted_batches",
         ),
         backlog_evicted_samples=_require_nonneg_int(
-            raw.get("backlog_evicted_samples", 0),
-            f"{expected_name}.backlog_evicted_samples",
+            raw["backlog_evicted_samples"],
+            f"{label}.backlog_evicted_samples",
         ),
         upstream_rss_mb_peak=_require_nonneg_float(
-            raw.get("upstream_rss_mb_peak", 0.0),
-            f"{expected_name}.upstream_rss_mb_peak",
+            raw["upstream_rss_mb_peak"],
+            f"{label}.upstream_rss_mb_peak",
         ),
         lab_backend_rss_mb_peak=_require_nonneg_float(
-            raw.get("lab_backend_rss_mb_peak", 0.0),
-            f"{expected_name}.lab_backend_rss_mb_peak",
+            raw["lab_backend_rss_mb_peak"],
+            f"{label}.lab_backend_rss_mb_peak",
         ),
         lab_worker_rss_mb_peak=_require_nonneg_float(
-            raw.get("lab_worker_rss_mb_peak", 0.0),
-            f"{expected_name}.lab_worker_rss_mb_peak",
+            raw["lab_worker_rss_mb_peak"],
+            f"{label}.lab_worker_rss_mb_peak",
         ),
         total_lab_rss_mb_peak=_require_nonneg_float(
-            raw.get("total_lab_rss_mb_peak", 0.0),
-            f"{expected_name}.total_lab_rss_mb_peak",
+            raw["total_lab_rss_mb_peak"],
+            f"{label}.total_lab_rss_mb_peak",
         ),
         upstream_cpu_time_s=_require_nonneg_float(
-            raw.get("upstream_cpu_time_s", 0.0),
-            f"{expected_name}.upstream_cpu_time_s",
+            raw["upstream_cpu_time_s"],
+            f"{label}.upstream_cpu_time_s",
         ),
         upstream_cpu_percent=_require_nonneg_float(
-            raw.get("upstream_cpu_percent", 0.0),
-            f"{expected_name}.upstream_cpu_percent",
+            raw["upstream_cpu_percent"],
+            f"{label}.upstream_cpu_percent",
         ),
         lab_total_cpu_time_s=_require_nonneg_float(
-            raw.get("lab_total_cpu_time_s", 0.0),
-            f"{expected_name}.lab_total_cpu_time_s",
+            raw["lab_total_cpu_time_s"],
+            f"{label}.lab_total_cpu_time_s",
         ),
         lab_total_cpu_percent=_require_nonneg_float(
-            raw.get("lab_total_cpu_percent", 0.0),
-            f"{expected_name}.lab_total_cpu_percent",
+            raw["lab_total_cpu_percent"],
+            f"{label}.lab_total_cpu_percent",
         ),
         notes=str(raw.get("notes") or ""),
     )
 
 
 def _parse_clock_domains(raw: object) -> tuple[ClockDomainRecord, ...]:
-    """解析时钟域声明数组。"""
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        raise ValueError("benchmark.clock_domains 必须为数组。")
+    """严格解析非空时钟域声明数组。"""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("benchmark.clock_domains 必须为非空数组。")
     out: list[ClockDomainRecord] = []
     for idx, item in enumerate(raw):
         if not isinstance(item, Mapping):
             raise ValueError(f"benchmark.clock_domains[{idx}] 必须为对象。")
+        label = f"clock_domains[{idx}]"
         out.append(
             ClockDomainRecord(
-                clock_source=str(item.get("clock_source") or ""),
-                time_source_role=str(item.get("time_source_role") or ""),
-                time_unit=str(item.get("time_unit") or "ms"),
+                clock_source=_require_nonempty_str(item, "clock_source", label),
+                time_source_role=_require_nonempty_str(item, "time_source_role", label),
+                time_unit=_require_nonempty_str(item, "time_unit", label),
                 calibrated_against_device=_require_strict_bool(
-                    item.get("calibrated_against_device", False),
-                    f"clock_domains[{idx}].calibrated_against_device",
+                    _require_present(item, "calibrated_against_device", label),
+                    f"{label}.calibrated_against_device",
                 ),
                 notes=str(item.get("notes") or ""),
             )
@@ -1644,7 +2032,7 @@ def _parse_benchmark(raw: object) -> ThreeStateBenchmarkEvidence:
         lab_disabled=_parse_load_state(raw.get("lab_disabled"), "lab_disabled"),
         subscribe_only=_parse_load_state(raw.get("subscribe_only"), "subscribe_only"),
         analysis_running=_parse_load_state(raw.get("analysis_running"), "analysis_running"),
-        threshold_policy=str(raw.get("threshold_policy") or DEFAULT_THRESHOLD_POLICY),
+        threshold_policy=_require_nonempty_str(raw, "threshold_policy", "benchmark"),
         enforced_thresholds=dict(enforced),
         clock_domains=_parse_clock_domains(raw.get("clock_domains")),
     )
@@ -1804,6 +2192,7 @@ def render_online_verification_markdown(report: OnlineAcceptanceReport) -> str:
 
 __all__ = [
     "A3_A5_PENDING_REAL_HARDWARE_ITEMS",
+    "ALLOWED_MCP_LAB_TOOLS",
     "DEFAULT_THRESHOLD_POLICY",
     "ONLINE_VERIFICATION_SCHEMA_VERSION",
     "REQUIRED_FAULT_SCENARIOS",
