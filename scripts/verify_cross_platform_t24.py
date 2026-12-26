@@ -298,6 +298,27 @@ def _run_install_and_start_checks(ws: Path) -> dict[str, Any]:
     }
 
 
+def _assert_replay_guard_fields(
+    case_id: str,
+    *,
+    replay_verdict: Any,
+    within_tolerance: Any,
+    code_executed: Any,
+    hardware_access_allowed: Any,
+    blocked_hardware_attempts: Any,
+) -> None:
+    """统一断言单条离线重放的匹配结论、代码执行与零硬件访问守卫。"""
+    assert replay_verdict == "matched", f"{case_id} 重放结论非 matched：{replay_verdict!r}"
+    assert within_tolerance is True, f"{case_id} 未通过容差判定：{within_tolerance!r}"
+    assert code_executed is True, f"{case_id} 未实际执行固化代码：{code_executed!r}"
+    assert hardware_access_allowed is False, (
+        f"{case_id} 离线重放允许硬件访问：{hardware_access_allowed!r}"
+    )
+    assert blocked_hardware_attempts == 0, (
+        f"{case_id} 检测到受阻硬件访问尝试：{blocked_hardware_attempts!r}"
+    )
+
+
 def _stop_and_wipe_runtime(ws: Path) -> None:
     """停止工程后端并清空 .runtime 临时缓存。"""
     stop_proc = _run_cli("stop", str(ws), "--json", cwd=ws)
@@ -353,6 +374,17 @@ def _run_temperature_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     )
     assert rep_proc.returncode == 0, rep_proc.stderr
     rep = json.loads(rep_proc.stdout)
+    blocked_count = len(rep["offline_guard"]["blocked_attempts"])
+    _assert_replay_guard_fields(
+        "temperature_stats_replay",
+        replay_verdict=rep["verdict"],
+        within_tolerance=rep["within_tolerance"],
+        code_executed=rep["code_executed"],
+        hardware_access_allowed=rep["offline_guard"]["hardware_access_allowed"],
+        blocked_hardware_attempts=blocked_count,
+    )
+    parent_unchanged = _dir_hashes(parent_dir) == hashes_before
+    assert parent_unchanged, "temperature_stats_replay 父运行目录 SHA-256 发生变化"
     replay_results = json.loads((Path(rep["replay_run_dir"]) / "results.json").read_text("utf-8"))
     custom = replay_results["custom_result"]
 
@@ -368,12 +400,12 @@ def _run_temperature_replay_case(ws: Path, base: Path) -> dict[str, Any]:
         "snapshot_code_sha256": snap_code_sha,
         "parent_run_id": parent["run_id"],
         "replay_run_id": rep["replay_run_id"],
-        "parent_dir_sha256_unchanged": _dir_hashes(parent_dir) == hashes_before,
+        "parent_dir_sha256_unchanged": parent_unchanged,
         "replay_verdict": rep["verdict"],
         "within_tolerance": rep["within_tolerance"],
         "code_executed": rep["code_executed"],
         "hardware_access_allowed": rep["offline_guard"]["hardware_access_allowed"],
-        "blocked_hardware_attempts": len(rep["offline_guard"]["blocked_attempts"]),
+        "blocked_hardware_attempts": blocked_count,
         "report_offline_verify_passed": None,
         "ranking_verified": None,
         "candidate_ranking": [],
@@ -448,6 +480,19 @@ def _run_damping_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     )
     assert ver_proc.returncode == 0, ver_proc.stderr
     ver_doc = json.loads(ver_proc.stdout)
+    replay_ref = exp_doc["replay_reference"]
+    _assert_replay_guard_fields(
+        "mechanical_damping_report_replay",
+        replay_verdict=replay_ref["verdict"],
+        within_tolerance=replay_ref["within_tolerance"],
+        code_executed=replay_ref["code_executed"],
+        hardware_access_allowed=replay_ref["hardware_access_allowed"],
+        blocked_hardware_attempts=replay_ref["blocked_hardware_attempts"],
+    )
+    assert ver_doc["passed"] is True, ver_doc
+    assert ver_doc["hardware_accessed"] is False, ver_doc
+    parent_unchanged = _dir_hashes(parent_dir) == hashes_before
+    assert parent_unchanged, "mechanical_damping_report_replay 父运行目录 SHA-256 发生变化"
     rep_json = json.loads(Path(exp_doc["json_path"]).read_text(encoding="utf-8"))
     model = rep_json["estimation"]["model"]
     fit = rep_json["estimation"]["fit_metrics"]
@@ -463,13 +508,13 @@ def _run_damping_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
         "script_sha256": script_sha,
         "snapshot_code_sha256": snap_code_sha,
         "parent_run_id": parent["run_id"],
-        "replay_run_id": exp_doc["replay_reference"]["replay_run_id"],
-        "parent_dir_sha256_unchanged": _dir_hashes(parent_dir) == hashes_before,
-        "replay_verdict": exp_doc["replay_reference"]["verdict"],
-        "within_tolerance": exp_doc["replay_reference"]["within_tolerance"],
-        "code_executed": True,
-        "hardware_access_allowed": False,
-        "blocked_hardware_attempts": 0,
+        "replay_run_id": replay_ref["replay_run_id"],
+        "parent_dir_sha256_unchanged": parent_unchanged,
+        "replay_verdict": replay_ref["verdict"],
+        "within_tolerance": replay_ref["within_tolerance"],
+        "code_executed": replay_ref["code_executed"],
+        "hardware_access_allowed": replay_ref["hardware_access_allowed"],
+        "blocked_hardware_attempts": replay_ref["blocked_hardware_attempts"],
         "report_offline_verify_passed": ver_doc["passed"],
         "ranking_verified": None,
         "candidate_ranking": [],
@@ -573,6 +618,20 @@ def _run_pid_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
     )
     assert ver_proc.returncode == 0, ver_proc.stderr
     ver_doc = json.loads(ver_proc.stdout)
+    replay_ref = exp_doc["replay_reference"]
+    _assert_replay_guard_fields(
+        "thermal_pid_report_replay",
+        replay_verdict=replay_ref["verdict"],
+        within_tolerance=replay_ref["within_tolerance"],
+        code_executed=replay_ref["code_executed"],
+        hardware_access_allowed=replay_ref["hardware_access_allowed"],
+        blocked_hardware_attempts=replay_ref["blocked_hardware_attempts"],
+    )
+    assert ver_doc["passed"] is True, ver_doc
+    assert ver_doc["ranking_verified"] is True, ver_doc
+    assert ver_doc["hardware_accessed"] is False, ver_doc
+    parent_unchanged = _dir_hashes(parent_dir) == hashes_before
+    assert parent_unchanged, "thermal_pid_report_replay 父运行目录 SHA-256 发生变化"
     rep_json = json.loads(Path(exp_doc["json_path"]).read_text(encoding="utf-8"))
     model = rep_json["identification"]["model"]
     val_metrics = rep_json["holdout_validation"]["metrics"]
@@ -592,13 +651,13 @@ def _run_pid_report_replay_case(ws: Path, base: Path) -> dict[str, Any]:
         "script_sha256": template_sha,
         "snapshot_code_sha256": snap_template_sha,
         "parent_run_id": parent["run_id"],
-        "replay_run_id": exp_doc["replay_reference"]["replay_run_id"],
-        "parent_dir_sha256_unchanged": _dir_hashes(parent_dir) == hashes_before,
-        "replay_verdict": exp_doc["replay_reference"]["verdict"],
-        "within_tolerance": exp_doc["replay_reference"]["within_tolerance"],
-        "code_executed": True,
-        "hardware_access_allowed": False,
-        "blocked_hardware_attempts": 0,
+        "replay_run_id": replay_ref["replay_run_id"],
+        "parent_dir_sha256_unchanged": parent_unchanged,
+        "replay_verdict": replay_ref["verdict"],
+        "within_tolerance": replay_ref["within_tolerance"],
+        "code_executed": replay_ref["code_executed"],
+        "hardware_access_allowed": replay_ref["hardware_access_allowed"],
+        "blocked_hardware_attempts": replay_ref["blocked_hardware_attempts"],
         "report_offline_verify_passed": ver_doc["passed"],
         "ranking_verified": ver_doc["ranking_verified"],
         "candidate_ranking": ranking,

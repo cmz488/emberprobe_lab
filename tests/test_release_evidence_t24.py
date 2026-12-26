@@ -556,6 +556,36 @@ def test_repo_t24_evidence_bundle_if_present_is_consistent_and_blocks_release() 
             assert (REPO_ROOT / ref).exists(), f"{entry.criterion_id} 引用路径不存在：{ref}"
 
 
+def test_replay_guard_assertion_helper_fails_closed() -> None:
+    """三组重放共用守卫断言遇到任意异常标志必须抛错并使验证脚本非零退出。"""
+    verify_cross_platform_t24._assert_replay_guard_fields(
+        "ok_case",
+        replay_verdict="matched",
+        within_tolerance=True,
+        code_executed=True,
+        hardware_access_allowed=False,
+        blocked_hardware_attempts=0,
+    )
+    bad_kwargs_list: list[dict[str, Any]] = [
+        {"replay_verdict": "mismatch"},
+        {"within_tolerance": False},
+        {"code_executed": False},
+        {"hardware_access_allowed": True},
+        {"blocked_hardware_attempts": 1},
+    ]
+    for override in bad_kwargs_list:
+        kwargs: dict[str, Any] = {
+            "replay_verdict": "matched",
+            "within_tolerance": True,
+            "code_executed": True,
+            "hardware_access_allowed": False,
+            "blocked_hardware_attempts": 0,
+            **override,
+        }
+        with pytest.raises(AssertionError):
+            verify_cross_platform_t24._assert_replay_guard_fields("bad_case", **kwargs)
+
+
 def test_parse_rejects_malformed_bundle_fail_closed() -> None:
     """解析器对缺失或非法布尔/SHA/状态字段必须严格抛 ValueError。"""
     bad = copy.deepcopy(_make_honest_bundle())
