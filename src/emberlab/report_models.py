@@ -57,34 +57,53 @@ _RUN_INPUT_PATH_RE = re.compile(
     r".*[/\\]runs[/\\][A-Za-z0-9._-]+[/\\]input[/\\]([^/\\]+)$"
 )
 
-_TRANSIENT_ID_MAP = {
-    "run_id": "<run_id>",
-    "fit_run_id": "<fit_run_id>",
-    "validation_run_id": "<validation_run_id>",
-    "estimation_run_id": "<estimation_run_id>",
-    "pid_tuning_run_id": "<pid_tuning_run_id>",
-    "estimation_id": "<estimation_id>",
-    "identification_id": "<identification_id>",
-    "validation_id": "<validation_id>",
-    "model_validation_id": "<model_validation_id>",
-    "io_validation_id": "<io_validation_id>",
-    "fit_io_validation_id": "<fit_io_validation_id>",
-    "validation_io_id": "<validation_io_id>",
-    "window_snapshot_id": "<window_snapshot_id>",
-    "fit_window_snapshot_id": "<fit_window_snapshot_id>",
-    "validation_window_snapshot_id": "<validation_window_snapshot_id>",
-    "tuning_id": "<tuning_id>",
-    "simulation_id": "<simulation_id>",
-    "created_at": "<deterministic>",
-}
+_TRANSIENT_ID_KEYS = frozenset(
+    {
+        "run_id",
+        "fit_run_id",
+        "validation_run_id",
+        "estimation_run_id",
+        "pid_tuning_run_id",
+        "estimation_id",
+        "identification_id",
+        "validation_id",
+        "model_validation_id",
+        "io_validation_id",
+        "fit_io_validation_id",
+        "validation_io_id",
+        "window_snapshot_id",
+        "fit_window_snapshot_id",
+        "validation_window_snapshot_id",
+        "tuning_id",
+        "simulation_id",
+    }
+)
 
 
-def _normalize_transient_scalar(key: str, value: object, *, scope_tag: str = "") -> object:
-    """将运行期随机 UUID、墙钟时间戳和含 run_id 的临时副本路径归一化为确定性标记。"""
+def _canonical_id_token(raw_id: str, id_table: dict[str, str]) -> str:
+    """按首次出现顺序为运行期随机标识分配保等价关系的确定性令牌。"""
+    existing = id_table.get(raw_id)
+    if existing is not None:
+        return existing
+    token = f"<id-{len(id_table) + 1}>"
+    id_table[raw_id] = token
+    return token
+
+
+def _normalize_transient_scalar(
+    key: str,
+    value: object,
+    *,
+    id_table: dict[str, str],
+    scope_tag: str = "",
+) -> object:
+    """将运行期随机 UUID、墙钟时间戳和含 run_id 的临时副本路径归一化为保等价确定性标记。"""
+    if key == "created_at" and value is not None:
+        return "<deterministic>"
     if key == "simulation_id" and isinstance(value, str):
-        return f"<sim:{scope_tag}>" if scope_tag else "<simulation_id>"
-    if key in _TRANSIENT_ID_MAP and value is not None:
-        return _TRANSIENT_ID_MAP[key]
+        return f"<sim:{scope_tag}>" if scope_tag else _canonical_id_token(value, id_table)
+    if key in _TRANSIENT_ID_KEYS and isinstance(value, str) and value:
+        return _canonical_id_token(value, id_table)
     if key in ("source_ref", "fit_source_ref", "validation_source_ref") and isinstance(value, str):
         matched = _RUN_INPUT_PATH_RE.match(value)
         if matched is not None:
@@ -92,25 +111,33 @@ def _normalize_transient_scalar(key: str, value: object, *, scope_tag: str = "")
     return value
 
 
-def _canonicalize_obj(obj: object, *, scope_tag: str = "") -> object:
-    """递归归一化报告字典中的运行期瞬态字段，保留全部数值、指标、曲线、排序与证据标识。"""
+def _canonicalize_obj(
+    obj: object,
+    *,
+    id_table: dict[str, str],
+    scope_tag: str = "",
+) -> object:
+    """递归归一化报告字典中的运行期瞬态字段，保留跨块 ID 等价关系与全部数值/曲线/排序。"""
     if isinstance(obj, list):
-        return [_canonicalize_obj(item, scope_tag=scope_tag) for item in obj]
+        return [_canonicalize_obj(item, id_table=id_table, scope_tag=scope_tag) for item in obj]
     if not isinstance(obj, Mapping):
         return obj
     cand_tag = str(obj["candidate_id"]) if isinstance(obj.get("candidate_id"), str) else scope_tag
     result: dict[str, object] = {}
     for key, val in obj.items():
         if isinstance(val, (Mapping, list)):
-            result[str(key)] = _canonicalize_obj(val, scope_tag=cand_tag)
+            result[str(key)] = _canonicalize_obj(val, id_table=id_table, scope_tag=cand_tag)
         else:
-            result[str(key)] = _normalize_transient_scalar(str(key), val, scope_tag=cand_tag)
+            result[str(key)] = _normalize_transient_scalar(
+                str(key), val, id_table=id_table, scope_tag=cand_tag
+            )
     return result
 
 
 def canonicalize_report_dict(payload: Mapping[str, object]) -> dict[str, object]:
-    """将报告字典转为不含随机 UUID 与墙钟时间戳的可确定性重放字典。"""
-    normalized = _canonicalize_obj(payload)
+    """将报告字典转为不含随机 UUID 与墙钟时间戳且保同链路等价关系的确定性重放字典。"""
+    id_table: dict[str, str] = {}
+    normalized = _canonicalize_obj(payload, id_table=id_table)
     assert isinstance(normalized, dict)
     kind = str(normalized.get("report_kind") or "report")
     exp = str(normalized.get("experiment_name") or "default")

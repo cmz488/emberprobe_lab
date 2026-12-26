@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from emberlab.damping import (
-    DampingModel,
-    DampingUncertainty,
-    PhysicalConstraints,
-    _evaluate_physical_damping,
-    evaluate_free_decay,
+from emberlab._report_verify_checks import (
+    check_evidence_anti_spoofing,
+    check_evidence_layers_consistency,
+    check_series_match,
+    fail_check,
+    record_numeric_check,
+    to_float_array,
+    verify_config_snapshot_consistency,
+    verify_damping_chain_provenance,
+    verify_damping_physical_damping,
+    verify_first_order_chain_provenance,
+    verify_holdout_thresholds_and_gate,
+    verify_pid_entry_grid_and_resimulate,
 )
+from emberlab.damping import evaluate_free_decay
 from emberlab.identification import FirstOrderModel, simulate_first_order_zoh
 from emberlab.pid import (
     MetricEvaluationConfig,
@@ -26,7 +33,6 @@ from emberlab.pid import (
     PIDLimits,
     PIDScenario,
     PIDSimulationResult,
-    _run_closed_loop_simulation,
     evaluate_pid_response,
 )
 from emberlab.pid_tuning import (
@@ -46,132 +52,14 @@ from emberlab.report_models import (
     REPORT_SCHEMA_VERSION,
     AnalysisReport,
     ReplayReferenceSummary,
-    ReportEvidenceOrigin,
     ReportKind,
     ReportReplayVerificationResult,
     ReportVerificationCheck,
     ReportVerificationVerdict,
     RetestRequirement,
-    _has_simulation_marker,
     append_unique_str,
 )
 from emberlab.run_store import SolidifiedRunResult, get_run_record
-
-
-def _within_tol(
-    expected: float,
-    observed: float,
-    tol: ReplayToleranceConfig,
-    field_path: str,
-) -> tuple[bool, float, float | None, float, float]:
-    """按预登记绝对/相对容差比较两个有限浮点数。"""
-    ft = tol.resolve_field(field_path)
-    abs_diff = abs(expected - observed)
-    scale = max(abs(expected), abs(observed))
-    rel_diff = (abs_diff / scale) if scale > 0.0 else (0.0 if abs_diff == 0.0 else None)
-    passed = abs_diff <= max(ft.abs_tol, ft.rel_tol * scale)
-    return (passed, abs_diff, rel_diff, ft.abs_tol, ft.rel_tol)
-
-
-def _record_numeric_check(
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-    *,
-    check_id: str,
-    category: str,
-    expected: object,
-    observed: object,
-    tol: ReplayToleranceConfig,
-) -> bool:
-    """比较单个数值字段的报告声明值与独立复算值，记录检查项与不匹配说明。"""
-    if expected is None and observed is None:
-        checks.append(ReportVerificationCheck(check_id, category, True, "双方均为 None。"))
-        return True
-    if (
-        isinstance(expected, bool)
-        or isinstance(observed, bool)
-        or not isinstance(expected, (int, float))
-        or not isinstance(observed, (int, float))
-    ):
-        msg = f"{check_id} 类型或空值不一致（报告={expected!r}，复算={observed!r}）。"
-        mismatches.append(msg)
-        checks.append(ReportVerificationCheck(check_id, category, False, msg, expected, observed))
-        return False
-    exp_f, obs_f = float(expected), float(observed)
-    if not (math.isfinite(exp_f) and math.isfinite(obs_f)):
-        msg = f"{check_id} 存在非有限数值（报告={exp_f}，复算={obs_f}）。"
-        mismatches.append(msg)
-        checks.append(ReportVerificationCheck(check_id, category, False, msg, exp_f, obs_f))
-        return False
-    passed, abs_d, rel_d, a_tol, r_tol = _within_tol(exp_f, obs_f, tol, check_id)
-    detail = (
-        f"一致（abs_diff={abs_d:.3e} <= tol）"
-        if passed
-        else f"超出容差：报告={exp_f:.6g}，复算={obs_f:.6g}，abs_diff={abs_d:.3e}"
-    )
-    if not passed:
-        mismatches.append(f"{check_id}：{detail}")
-    checks.append(
-        ReportVerificationCheck(
-            check_id=check_id,
-            category=category,
-            passed=passed,
-            detail=detail,
-            expected=exp_f,
-            observed=obs_f,
-            abs_diff=abs_d,
-            rel_diff=rel_d,
-            abs_tol=a_tol,
-            rel_tol=r_tol,
-        )
-    )
-    return passed
-
-
-def _fail_check(
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-    check_id: str,
-    category: str,
-    msg: str,
-) -> bool:
-    """记录单条失败核验并返回 False，减少重复分支嵌套。"""
-    mismatches.append(msg)
-    checks.append(ReportVerificationCheck(check_id, category, False, msg))
-    return False
-
-
-def _check_series_match(
-    reported_raw: object,
-    recomputed: np.ndarray,
-    check_id: str,
-    tol: ReplayToleranceConfig,
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-    *,
-    require_present: bool = False,
-) -> bool:
-    """校验报告保存的拟合、预测或仿真曲线数组与独立前向复算曲线在容差内一致。"""
-    if reported_raw is None:
-        if require_present:
-            return _fail_check(
-                checks, mismatches, check_id, "metrics", f"{check_id} 曲线数组缺失。"
-            )
-        return True
-    reported = _to_float_array(reported_raw)
-    if reported is None or reported.size != recomputed.size:
-        return _fail_check(
-            checks, mismatches, check_id, "metrics", f"{check_id} 曲线长度或有限性与复算不一致。"
-        )
-    max_diff = float(np.max(np.abs(reported - recomputed)))
-    scale = float(np.max(np.abs(recomputed))) if recomputed.size else 0.0
-    ft = tol.resolve_field(check_id)
-    passed = max_diff <= max(ft.abs_tol, ft.rel_tol * scale)
-    detail = f"曲线最大偏差 {max_diff:.3e}" + ("（容差内）" if passed else "（超出容差）")
-    if not passed:
-        mismatches.append(f"{check_id}：{detail}")
-    checks.append(ReportVerificationCheck(check_id, "metrics", passed, detail, abs_diff=max_diff))
-    return passed
 
 
 def _compute_error_metrics(y_meas: np.ndarray, y_pred: np.ndarray) -> dict[str, float | None]:
@@ -192,19 +80,6 @@ def _compute_error_metrics(y_meas: np.ndarray, y_pred: np.ndarray) -> dict[str, 
     }
 
 
-def _to_float_array(raw: object) -> np.ndarray | None:
-    """将 JSON 数值列表转换为只读一维 float64 数组，含非有限值则返回 None。"""
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not raw:
-        return None
-    if any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in raw):
-        return None
-    arr = np.asarray(raw, dtype=np.float64)
-    if not np.all(np.isfinite(arr)):
-        return None
-    arr.flags.writeable = False
-    return arr
-
-
 def _declared_layers(payload: Mapping[str, Any]) -> set[str]:
     """安全提取报告 evidence 中声明的证据层级集合。"""
     ev = payload.get("evidence")
@@ -212,104 +87,6 @@ def _declared_layers(payload: Mapping[str, Any]) -> set[str]:
         return set()
     raw = ev.get("evidence_layers_present")
     return {str(i) for i in raw} if isinstance(raw, Sequence) else set()
-
-
-def _check_evidence_anti_spoofing(
-    payload: Mapping[str, Any],
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-) -> tuple[ReportEvidenceOrigin, bool]:
-    """核验报告证据声明未被篡改，禁止模拟数据伪装为真机实测或宣称硬件写入。"""
-    ev = payload.get("evidence")
-    if not isinstance(ev, Mapping):
-        _fail_check(checks, mismatches, "evidence.present", "evidence", "报告缺少 evidence 声明。")
-        return ("recorded_unverified_hardware", False)
-
-    origin_raw = str(ev.get("evidence_origin") or "recorded_unverified_hardware")
-    hw_measured = bool(ev.get("hardware_measured", False))
-    hw_written = bool(ev.get("hardware_written", False))
-    if hw_written:
-        _fail_check(
-            checks,
-            mismatches,
-            "evidence.hardware_written",
-            "evidence",
-            "报告非法声明 hardware_written=True，违反 v0.1 不自动写硬件边界。",
-        )
-    else:
-        checks.append(
-            ReportVerificationCheck(
-                "evidence.hardware_written", "evidence", True, "确认 hardware_written=False。"
-            )
-        )
-
-    has_sim = _payload_contains_simulation_markers(payload)
-    if (origin_raw == "real_hardware_measurement" or hw_measured) and has_sim:
-        _fail_check(
-            checks,
-            mismatches,
-            "evidence.anti_spoofing",
-            "evidence",
-            "检测到仿真或内置样例标识，报告却宣称真机实测，已拦截模拟伪装为实测。",
-        )
-    else:
-        checks.append(
-            ReportVerificationCheck(
-                "evidence.anti_spoofing",
-                "evidence",
-                True,
-                f"证据来源声明与输入元数据一致（origin={origin_raw}, "
-                f"hardware_measured={hw_measured}）。",
-            )
-        )
-    origin: ReportEvidenceOrigin = (
-        origin_raw
-        if origin_raw
-        in ("real_hardware_measurement", "simulated_recording", "recorded_unverified_hardware")
-        else "recorded_unverified_hardware"
-    )
-    return (origin, hw_measured)
-
-
-def _collect_input_ref_markers(repro: object) -> tuple[bool, list[str | None]]:
-    """从可复算清单的 input_refs 中抽取仿真标识，返回 (是否明确仿真源, 候选字符串列表)。"""
-    if not isinstance(repro, Mapping):
-        return (False, [])
-    refs = repro.get("input_refs")
-    if not isinstance(refs, Sequence):
-        return (False, [])
-    markers: list[str | None] = []
-    for ref in refs:
-        if not isinstance(ref, Mapping):
-            continue
-        if ref.get("source_kind") == "simulation":
-            return (True, markers)
-        markers.extend(
-            str(ref.get(k)) if ref.get(k) is not None else None
-            for k in ("source_id", "source_ref", "dataset_id", "firmware", "session_id")
-        )
-    return (False, markers)
-
-
-def _payload_contains_simulation_markers(payload: Mapping[str, Any]) -> bool:
-    """扫描报告输入与可复算引用中是否存在仿真源、夹具或内置样例特征。"""
-    is_sim, candidates = _collect_input_ref_markers(payload.get("reproducibility"))
-    if is_sim:
-        return True
-    inp = payload.get("input_summary")
-    if isinstance(inp, Mapping):
-        keys = (
-            "dataset_id",
-            "session_id",
-            "firmware",
-            "source_ref",
-            "fit_dataset_id",
-            "fit_session_id",
-            "validation_dataset_id",
-            "validation_session_id",
-        )
-        candidates.extend(str(inp.get(k)) if inp.get(k) is not None else None for k in keys)
-    return any(_has_simulation_marker(item) for item in candidates)
 
 
 def _verify_single_figure(
@@ -326,13 +103,13 @@ def _verify_single_figure(
     fig_id = str(item.get("figure_id") or f"figure_{idx}")
     rel_path = Path(rel)
     if not rel or rel_path.is_absolute() or ".." in rel_path.parts:
-        return _fail_check(
+        return fail_check(
             checks, mismatches, f"figure.{fig_id}", "figures", f"静态图 {fig_id} 路径越界：{rel}"
         )
     raw_target = base / rel_path
     target = raw_target.resolve()
     if raw_target.is_symlink() or not target.is_relative_to(base) or not target.is_file():
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             f"figure.{fig_id}",
@@ -343,7 +120,7 @@ def _verify_single_figure(
     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     size_mismatch = isinstance(expected_size, int) and len(raw_bytes) != expected_size
     if actual_sha != expected_sha or size_mismatch:
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             f"figure.{fig_id}",
@@ -373,7 +150,7 @@ def _verify_figures_on_disk(
         or isinstance(raw_figs, (str, bytes))
         or len(raw_figs) == 0
     ):
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "figures.present",
@@ -384,311 +161,12 @@ def _verify_figures_on_disk(
     all_ok = True
     for idx, item in enumerate(raw_figs):
         if not isinstance(item, Mapping):
-            all_ok = _fail_check(
+            all_ok = fail_check(
                 checks, mismatches, f"figure.item_{idx}", "figures", "静态图条目格式非法。"
             )
             continue
         all_ok = _verify_single_figure(base, item, idx, checks, mismatches) and all_ok
     return all_ok
-
-
-def _evaluate_holdout_thresholds(
-    thresholds: Mapping[str, Any],
-    calc: Mapping[str, float | None],
-    sample_count: int,
-) -> dict[str, bool]:
-    """按预登记阈值字典独立核算各项留出验证指标是否通过。"""
-    results: dict[str, bool] = {}
-    max_rmse = thresholds.get("max_rmse")
-    if isinstance(max_rmse, (int, float)) and calc.get("rmse") is not None:
-        results["rmse"] = float(calc["rmse"]) <= float(max_rmse)  # type: ignore[arg-type]
-    max_bias = thresholds.get("max_abs_bias")
-    if isinstance(max_bias, (int, float)) and calc.get("abs_bias") is not None:
-        results["abs_bias"] = float(calc["abs_bias"]) <= float(max_bias)  # type: ignore[arg-type]
-    max_abs = thresholds.get("max_abs_error")
-    if isinstance(max_abs, (int, float)) and calc.get("max_abs_error") is not None:
-        results["max_abs_error"] = float(calc["max_abs_error"]) <= float(max_abs)  # type: ignore[arg-type]
-    min_r2 = thresholds.get("min_r2")
-    if isinstance(min_r2, (int, float)):
-        r2_val = calc.get("r2")
-        results["r2"] = (r2_val is not None) and (float(r2_val) >= float(min_r2))
-    min_cnt = thresholds.get("min_sample_count")
-    if isinstance(min_cnt, int) and not isinstance(min_cnt, bool):
-        results["sample_count"] = sample_count >= min_cnt
-    return results
-
-
-def _verify_threshold_checks_list(
-    hv: Mapping[str, Any],
-    expected_map: Mapping[str, bool],
-    prefix: str,
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-) -> bool:
-    """核对报告 threshold_checks 列表中各条 passed 判定与独立复算一致。"""
-    raw_checks = hv.get("threshold_checks")
-    if not isinstance(raw_checks, Sequence):
-        return True
-    ok = True
-    for item in raw_checks:
-        if not isinstance(item, Mapping):
-            continue
-        name = str(item.get("name") or "")
-        if name in expected_map and bool(item.get("passed")) != expected_map[name]:
-            ok = _fail_check(
-                checks,
-                mismatches,
-                f"{prefix}.threshold.{name}",
-                "gate",
-                f"留出阈值核查 {name} 结论篡改（报告 passed={item.get('passed')}，"
-                f"复算={expected_map[name]}）。",
-            )
-    return ok
-
-
-def _verify_holdout_thresholds_and_gate(
-    hv: Mapping[str, Any],
-    calc: Mapping[str, float | None],
-    sample_count: int,
-    *,
-    prefix: str,
-    is_first_order: bool,
-    top_ready: bool | None,
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-) -> bool:
-    """独立复算留出验证预登记阈值、重叠/泄漏门禁与 status/ready_for_tuning 自洽性。"""
-    ok = True
-    thresholds = hv.get("thresholds")
-    if not isinstance(thresholds, Mapping):
-        return _fail_check(checks, mismatches, f"{prefix}.thresholds", "gate", "缺少留出阈值配置。")
-
-    expected_map = _evaluate_holdout_thresholds(thresholds, calc, sample_count)
-    all_thresh_pass = all(expected_map.values()) if expected_map else False
-    ok = _verify_threshold_checks_list(hv, expected_map, prefix, checks, mismatches) and ok
-
-    ov = hv.get("overlap") if isinstance(hv.get("overlap"), Mapping) else {}
-    overlap_blocked = bool(ov.get("overlap_detected", False)) or bool(
-        ov.get("leakage_detected", False)
-    )
-    hv_status = str(hv.get("status") or "")
-    hv_ready = bool(hv.get("ready_for_tuning", False))
-
-    if (not all_thresh_pass or overlap_blocked) and hv_status == "validated":
-        ok = _fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.status_gate",
-            "gate",
-            "留出验证存在超阈值误差或区间重叠/泄漏，报告却声明 status='validated'。",
-        )
-    if (not all_thresh_pass or overlap_blocked) and hv_ready:
-        ok = _fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.ready_gate",
-            "gate",
-            "留出验证未通过阈值或重叠检查，报告却放行 ready_for_tuning=True。",
-        )
-    if not is_first_order and hv_ready:
-        ok = _fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.free_decay_gate",
-            "gate",
-            "自由衰减留出验证严禁设置 ready_for_tuning=True。",
-        )
-    if is_first_order and top_ready is not None and top_ready != hv_ready:
-        return _fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.top_ready_sync",
-            "gate",
-            f"顶层 model_ready_for_tuning ({top_ready}) 与 "
-            f"holdout.ready_for_tuning ({hv_ready}) 不一致。",
-        )
-    if ok:
-        checks.append(
-            ReportVerificationCheck(
-                f"{prefix}.threshold_gate",
-                "gate",
-                True,
-                f"留出阈值与门禁自洽校验通过（thresholds_passed={all_thresh_pass}, "
-                f"overlap_blocked={overlap_blocked}）。",
-            )
-        )
-    return ok
-
-
-def _rebuild_damping_model(raw: Mapping[str, Any]) -> DampingModel:
-    """从 JSON 字典重建 DampingModel，供离线复算有量纲物理阻尼复用。"""
-    return DampingModel(
-        damping_ratio=float(raw["damping_ratio"]),
-        damping_ratio_unit=str(raw["damping_ratio_unit"]),
-        decay_rate=float(raw["decay_rate"]),
-        decay_rate_unit=str(raw["decay_rate_unit"]),
-        damped_angular_frequency=float(raw["damped_angular_frequency"]),
-        damped_frequency=float(raw["damped_frequency"]),
-        natural_angular_frequency=float(raw["natural_angular_frequency"]),
-        natural_frequency=float(raw["natural_frequency"]),
-        frequency_unit=str(raw["frequency_unit"]),
-        angular_frequency_unit=str(raw["angular_frequency_unit"]),
-        amplitude=float(raw["amplitude"]),
-        phase=float(raw["phase"]),
-        equilibrium_offset=float(raw["equilibrium_offset"]),
-        linear_drift_rate=float(raw.get("linear_drift_rate", 0.0)),
-        linear_drift_unit=str(raw.get("linear_drift_unit", "")),
-        reference_time=float(raw["reference_time"]),
-        output_unit=str(raw["output_unit"]),
-        time_unit=str(raw["time_unit"]),
-    )
-
-
-def _rebuild_damping_uncertainty(raw: Mapping[str, Any]) -> DampingUncertainty:
-    """从 JSON 字典重建 DampingUncertainty。"""
-    ci_z = raw["damping_ratio_ci_95"]
-    ci_fd = raw["damped_frequency_ci_95"]
-    ci_fn = raw["natural_frequency_ci_95"]
-    return DampingUncertainty(
-        damping_ratio_std_error=float(raw["damping_ratio_std_error"]),
-        decay_rate_std_error=float(raw["decay_rate_std_error"]),
-        damped_angular_frequency_std_error=float(raw["damped_angular_frequency_std_error"]),
-        damped_frequency_std_error=float(raw["damped_frequency_std_error"]),
-        natural_angular_frequency_std_error=float(raw["natural_angular_frequency_std_error"]),
-        natural_frequency_std_error=float(raw["natural_frequency_std_error"]),
-        damping_ratio_ci_95=(float(ci_z[0]), float(ci_z[1])),
-        damped_frequency_ci_95=(float(ci_fd[0]), float(ci_fd[1])),
-        natural_frequency_ci_95=(float(ci_fn[0]), float(ci_fn[1])),
-        residual_std=float(raw["residual_std"]),
-        jacobian_condition_number=float(raw["jacobian_condition_number"]),
-        degrees_of_freedom=int(raw["degrees_of_freedom"]),
-        basis=str(raw["basis"]),
-    )
-
-
-def _rebuild_physical_constraints(raw: object) -> PhysicalConstraints | None:
-    """从可选 JSON 字典重建 PhysicalConstraints。"""
-    if not isinstance(raw, Mapping):
-        return None
-    return PhysicalConstraints(
-        coordinate_kind=raw.get("coordinate_kind", "unknown"),
-        inertia_value=raw.get("inertia_value"),
-        inertia_unit=raw.get("inertia_unit"),
-        inertia_std_error=raw.get("inertia_std_error"),
-        calibrated=bool(raw.get("calibrated", False)),
-        coordinate_calibrated=bool(raw.get("coordinate_calibrated", False)),
-        evidence=raw.get("evidence"),
-    )
-
-
-def _verify_damping_physical_damping(
-    est: Mapping[str, Any],
-    model_raw: Mapping[str, Any],
-    tol: ReplayToleranceConfig,
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-) -> bool:
-    """调用 _evaluate_physical_damping 独立复算有量纲物理阻尼系数、刚度与拒绝原因。"""
-    unc_raw = est.get("uncertainty")
-    if not isinstance(unc_raw, Mapping):
-        return _fail_check(
-            checks, mismatches, "damping.uncertainty", "metrics", "可辨识阻尼报告缺少 uncertainty。"
-        )
-    cfg = est.get("config") if isinstance(est.get("config"), Mapping) else {}
-    constraints = _rebuild_physical_constraints(cfg.get("physical_constraints"))
-    expected_phys, expected_reasons, _notes = _evaluate_physical_damping(
-        model=_rebuild_damping_model(model_raw),
-        uncertainty=_rebuild_damping_uncertainty(unc_raw),
-        output_unit=str(est.get("output_unit") or ""),
-        time_unit=str(est.get("time_unit") or "s"),
-        constraints=constraints,
-    )
-    rep_phys = est.get("physical_damping")
-    rep_reasons = tuple(str(r) for r in (est.get("physical_damping_rejection_reasons") or ()))
-
-    if expected_phys is None:
-        ok = True
-        if rep_phys is not None:
-            ok = _fail_check(
-                checks,
-                mismatches,
-                "damping.physical.unexpected",
-                "metrics",
-                "物理约束不完备或未标定，报告却包含非空 physical_damping。",
-            )
-        if set(rep_reasons) != set(expected_reasons):
-            ok = _fail_check(
-                checks,
-                mismatches,
-                "damping.physical.rejection_reasons",
-                "metrics",
-                f"物理阻尼拒绝原因不一致（报告={list(rep_reasons)}，复算={list(expected_reasons)}）。",
-            )
-        if ok:
-            checks.append(
-                ReportVerificationCheck(
-                    "damping.physical_constraints",
-                    "metrics",
-                    True,
-                    "物理约束缺失/未标定拒绝项与复算完全一致。",
-                )
-            )
-        return ok
-
-    if not isinstance(rep_phys, Mapping):
-        return _fail_check(
-            checks,
-            mismatches,
-            "damping.physical.missing",
-            "metrics",
-            "已提供完备校准物理约束，但报告缺少 physical_damping 有量纲估计。",
-        )
-
-    ok = True
-    if rep_reasons:
-        ok = _fail_check(
-            checks,
-            mismatches,
-            "damping.physical.spurious_reasons",
-            "metrics",
-            f"物理约束完备时不应存在拒绝原因：{list(rep_reasons)}。",
-        )
-    for field_name in (
-        "damping_coefficient",
-        "damping_coefficient_std_error",
-        "stiffness",
-        "stiffness_std_error",
-        "inertia_value_si",
-    ):
-        ok = (
-            _record_numeric_check(
-                checks,
-                mismatches,
-                check_id=f"damping.physical.{field_name}",
-                category="metrics",
-                expected=rep_phys.get(field_name),
-                observed=getattr(expected_phys, field_name),
-                tol=tol,
-            )
-            and ok
-        )
-    unit_keys = (
-        "coordinate_kind",
-        "damping_coefficient_unit",
-        "stiffness_unit",
-        "inertia_unit_si",
-    )
-    for unit_key in unit_keys:
-        if rep_phys.get(unit_key) != getattr(expected_phys, unit_key):
-            ok = _fail_check(
-                checks,
-                mismatches,
-                f"damping.physical.{unit_key}",
-                "metrics",
-                f"物理阻尼字段 {unit_key} 不一致（报告={rep_phys.get(unit_key)!r}，"
-                f"复算={getattr(expected_phys, unit_key)!r}）。",
-            )
-    return ok
 
 
 def _verify_missing_damping_holdout(
@@ -699,7 +177,7 @@ def _verify_missing_damping_holdout(
     """当阻尼报告不含 holdout_validation 时，核查顶层状态与证据层声明不矛盾。"""
     ok = True
     if payload.get("status") == "complete":
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "damping.holdout.missing_for_complete",
@@ -707,7 +185,7 @@ def _verify_missing_damping_holdout(
             "缺少 holdout_validation 独立复现验证，阻尼报告不得声明 status='complete'。",
         )
     if "holdout_prediction" in _declared_layers(payload):
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "damping.holdout.layer_mismatch",
@@ -723,10 +201,10 @@ def _verify_damping_metrics(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> bool:
-    """独立复算阻尼拟合曲线、残差、物理约束及可选留出验证，并校验状态自洽。"""
+    """独立复算阻尼拟合曲线、残差、物理约束、同链路 ID 及可选留出验证。"""
     ok = True
     if payload.get("ready_for_tuning") is not False:
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "damping.ready_for_tuning",
@@ -745,13 +223,13 @@ def _verify_damping_metrics(
 
     est = payload.get("estimation")
     if not isinstance(est, Mapping):
-        return _fail_check(checks, mismatches, "damping.estimation", "metrics", "缺少 estimation。")
+        return fail_check(checks, mismatches, "damping.estimation", "metrics", "缺少 estimation。")
 
     identifiable = bool(est.get("identifiable", False))
     model = est.get("model")
     has_model = isinstance(model, Mapping)
     if identifiable != has_model:
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "damping.identifiable_model_sync",
@@ -760,7 +238,7 @@ def _verify_damping_metrics(
         )
     if not identifiable:
         if payload.get("status") != "failed":
-            ok = _fail_check(
+            ok = fail_check(
                 checks,
                 mismatches,
                 "damping.failed_status",
@@ -778,11 +256,11 @@ def _verify_damping_metrics(
         return ok
 
     assert isinstance(model, Mapping)
-    ts = _to_float_array(est.get("timestamps"))
-    y_meas = _to_float_array(est.get("measured_output"))
+    ts = to_float_array(est.get("timestamps"))
+    y_meas = to_float_array(est.get("measured_output"))
     fit_m = est.get("fit_metrics")
     if ts is None or y_meas is None or not isinstance(fit_m, Mapping):
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "damping.fit_inputs",
@@ -801,7 +279,7 @@ def _verify_damping_metrics(
         linear_drift_rate=float(model.get("linear_drift_rate", 0.0)),
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             est.get("fitted_output"),
             recomp_y,
             "damping.fit.curve",
@@ -813,7 +291,7 @@ def _verify_damping_metrics(
         and ok
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             est.get("residuals"),
             y_meas - recomp_y,
             "damping.fit.residuals",
@@ -827,7 +305,7 @@ def _verify_damping_metrics(
     calc = _compute_error_metrics(y_meas, recomp_y)
     for key in ("rmse", "bias", "max_abs_error", "r2"):
         ok = (
-            _record_numeric_check(
+            record_numeric_check(
                 checks,
                 mismatches,
                 check_id=f"damping.fit.{key}",
@@ -839,7 +317,8 @@ def _verify_damping_metrics(
             and ok
         )
 
-    ok = _verify_damping_physical_damping(est, model, tol, checks, mismatches) and ok
+    ok = verify_damping_physical_damping(est, model, tol, checks, mismatches) and ok
+    ok = verify_damping_chain_provenance(payload, tol, checks, mismatches) and ok
     ok = _verify_damping_holdout(payload, model, tol, checks, mismatches) and ok
     return ok
 
@@ -851,15 +330,15 @@ def _verify_damping_holdout(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> bool:
-    """核验阻尼报告留出验证的存在性、预测曲线、残差、指标与阈值自洽性。"""
+    """核验阻尼报告留出验证的存在性、预测曲线、残差、指标与阈值/动态门禁自洽性。"""
     hv = payload.get("holdout_validation")
     if hv is None:
         return _verify_missing_damping_holdout(payload, checks, mismatches)
     if not isinstance(hv, Mapping):
-        return _fail_check(checks, mismatches, "damping.holdout", "metrics", "holdout 格式非法。")
+        return fail_check(checks, mismatches, "damping.holdout", "metrics", "holdout 格式非法。")
     if not isinstance(hv.get("metrics"), Mapping):
         if hv.get("status") == "validated":
-            return _fail_check(
+            return fail_check(
                 checks,
                 mismatches,
                 "damping.holdout.metrics",
@@ -868,10 +347,10 @@ def _verify_damping_holdout(
             )
         return True
 
-    ts = _to_float_array(hv.get("timestamps"))
-    y_meas = _to_float_array(hv.get("measured_output"))
+    ts = to_float_array(hv.get("timestamps"))
+    y_meas = to_float_array(hv.get("measured_output"))
     if ts is None or y_meas is None:
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "damping.holdout.inputs",
@@ -888,7 +367,7 @@ def _verify_damping_holdout(
         equilibrium_offset=float(model["equilibrium_offset"]),
         linear_drift_rate=float(model.get("linear_drift_rate", 0.0)),
     )
-    ok = _check_series_match(
+    ok = check_series_match(
         hv.get("predicted_output"),
         recomp,
         "damping.holdout.curve",
@@ -898,7 +377,7 @@ def _verify_damping_holdout(
         require_present=True,
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             hv.get("residuals"),
             y_meas - recomp,
             "damping.holdout.residuals",
@@ -913,7 +392,7 @@ def _verify_damping_holdout(
     hm = hv["metrics"]
     for key in ("rmse", "abs_bias", "max_abs_error"):
         ok = (
-            _record_numeric_check(
+            record_numeric_check(
                 checks,
                 mismatches,
                 check_id=f"damping.holdout.{key}",
@@ -925,13 +404,15 @@ def _verify_damping_holdout(
             and ok
         )
     ok = (
-        _verify_holdout_thresholds_and_gate(
+        verify_holdout_thresholds_and_gate(
             hv,
             calc,
-            int(y_meas.size),
+            y_meas,
+            recomp,
             prefix="damping.holdout",
             is_first_order=False,
             top_ready=None,
+            tol=tol,
             checks=checks,
             mismatches=mismatches,
         )
@@ -1034,11 +515,11 @@ def _rebuild_first_order_model(raw: Mapping[str, Any] | None) -> FirstOrderModel
 
 def _rebuild_simulation(raw: Mapping[str, Any]) -> PIDSimulationResult:
     """从报告保留的仿真轨迹字典重建只读 PIDSimulationResult，供公开 rank_pid_candidates 复算。"""
-    ts = _to_float_array(raw.get("timestamps"))
-    sp = _to_float_array(raw.get("setpoint"))
-    y_pred = _to_float_array(raw.get("predicted_output"))
-    u_cmd = _to_float_array(raw.get("command_output"))
-    u_app = _to_float_array(raw.get("control_output"))
+    ts = to_float_array(raw.get("timestamps"))
+    sp = to_float_array(raw.get("setpoint"))
+    y_pred = to_float_array(raw.get("predicted_output"))
+    u_cmd = to_float_array(raw.get("command_output"))
+    u_app = to_float_array(raw.get("control_output"))
     return PIDSimulationResult(
         simulation_id=str(raw["simulation_id"]),
         run_id=str(raw["run_id"]),
@@ -1134,7 +615,7 @@ def _verify_missing_first_order_holdout(
     """当一阶报告缺少 holdout_validation 时，严禁放行整定、推荐或标为 complete。"""
     ok = True
     if bool(payload.get("model_ready_for_tuning", False)):
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "holdout.missing_for_ready",
@@ -1142,7 +623,7 @@ def _verify_missing_first_order_holdout(
             "缺少 holdout_validation 留出验证，model_ready_for_tuning 必须为 False。",
         )
     if payload.get("status") == "complete":
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "holdout.missing_for_complete",
@@ -1150,7 +631,7 @@ def _verify_missing_first_order_holdout(
             "缺少 holdout_validation 留出验证，报告状态不得为 'complete'。",
         )
     if payload.get("recommendation_status") != "blocked":
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "holdout.missing_blocks_recommendation",
@@ -1158,7 +639,7 @@ def _verify_missing_first_order_holdout(
             "缺少 holdout_validation 时 recommendation_status 必须为 'blocked'。",
         )
     if "holdout_prediction" in _declared_layers(payload):
-        ok = _fail_check(
+        ok = fail_check(
             checks,
             mismatches,
             "holdout.layer_mismatch",
@@ -1174,11 +655,11 @@ def _verify_first_order_fit_and_holdout(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> bool:
-    """复算一阶模型拟合段与独立留出验证段预测曲线、残差、误差与门禁自洽性。"""
+    """复算一阶模型拟合段与留出段曲线/残差/误差/阈值，并核查全链路 ID 与模型一致。"""
     ok = True
     ident = payload.get("identification")
     if not isinstance(ident, Mapping):
-        return _fail_check(
+        return fail_check(
             checks, mismatches, "first_order.identification", "metrics", "缺少 identification。"
         )
 
@@ -1186,7 +667,7 @@ def _verify_first_order_fit_and_holdout(
     model_raw = ident.get("model")
     has_model = isinstance(model_raw, Mapping)
     if identifiable != has_model:
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "first_order.identifiable_model_sync",
@@ -1198,7 +679,7 @@ def _verify_first_order_fit_and_holdout(
         if payload.get("recommendation_status") == "recommended" or payload.get(
             "model_ready_for_tuning"
         ):
-            return _fail_check(
+            return fail_check(
                 checks,
                 mismatches,
                 "first_order.gate",
@@ -1216,12 +697,12 @@ def _verify_first_order_fit_and_holdout(
         return ok
 
     assert isinstance(model_raw, Mapping)
-    ts = _to_float_array(ident.get("timestamps"))
-    u_meas = _to_float_array(ident.get("measured_input"))
-    y_meas = _to_float_array(ident.get("measured_output"))
+    ts = to_float_array(ident.get("timestamps"))
+    u_meas = to_float_array(ident.get("measured_input"))
+    y_meas = to_float_array(ident.get("measured_output"))
     fit_m = ident.get("fit_metrics")
     if ts is None or u_meas is None or y_meas is None or not isinstance(fit_m, Mapping):
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "first_order.fit_inputs",
@@ -1240,7 +721,7 @@ def _verify_first_order_fit_and_holdout(
         baseline_output=float(model_raw["baseline_output"]),
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             ident.get("fitted_output"),
             y_fit,
             "first_order.fit.curve",
@@ -1252,7 +733,7 @@ def _verify_first_order_fit_and_holdout(
         and ok
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             ident.get("residuals"),
             y_meas - y_fit,
             "first_order.fit.residuals",
@@ -1266,7 +747,7 @@ def _verify_first_order_fit_and_holdout(
     calc = _compute_error_metrics(y_meas, y_fit)
     for key in ("rmse", "bias", "max_abs_error", "r2"):
         ok = (
-            _record_numeric_check(
+            record_numeric_check(
                 checks,
                 mismatches,
                 check_id=f"first_order.fit.{key}",
@@ -1278,6 +759,7 @@ def _verify_first_order_fit_and_holdout(
             and ok
         )
 
+    ok = verify_first_order_chain_provenance(payload, tol, checks, mismatches) and ok
     return _verify_first_order_holdout(payload, model_raw, tol, checks, mismatches) and ok
 
 
@@ -1288,10 +770,10 @@ def _verify_first_order_holdout(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> bool:
-    """复算一阶模型留出预测曲线、残差、误差指标与预登记阈值/重叠门禁。"""
+    """复算一阶模型留出预测曲线、残差、误差指标与预登记阈值/重叠/动态证据门禁。"""
     ready = bool(payload.get("model_ready_for_tuning", False))
     if not ready and payload.get("recommendation_status") == "recommended":
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "holdout.gate_consistency",
@@ -1303,12 +785,12 @@ def _verify_first_order_holdout(
     if hv is None:
         return _verify_missing_first_order_holdout(payload, checks, mismatches)
     if not isinstance(hv, Mapping):
-        return _fail_check(
+        return fail_check(
             checks, mismatches, "holdout.type", "metrics", "holdout_validation 非法。"
         )
     if not isinstance(hv.get("metrics"), Mapping):
         if hv.get("status") == "validated" or hv.get("ready_for_tuning") or ready:
-            return _fail_check(
+            return fail_check(
                 checks,
                 mismatches,
                 "holdout.missing_metrics",
@@ -1317,11 +799,11 @@ def _verify_first_order_holdout(
             )
         return True
 
-    ts = _to_float_array(hv.get("timestamps"))
-    u_meas = _to_float_array(hv.get("measured_input"))
-    y_meas = _to_float_array(hv.get("measured_output"))
+    ts = to_float_array(hv.get("timestamps"))
+    u_meas = to_float_array(hv.get("measured_input"))
+    y_meas = to_float_array(hv.get("measured_output"))
     if ts is None or u_meas is None or y_meas is None:
-        return _fail_check(
+        return fail_check(
             checks, mismatches, "holdout.inputs", "metrics", "留出验证缺少时间轴、输入或输出。"
         )
 
@@ -1337,7 +819,7 @@ def _verify_first_order_holdout(
         baseline_input=float(model_raw["baseline_input"]),
         baseline_output=float(model_raw["baseline_output"]),
     )
-    ok = _check_series_match(
+    ok = check_series_match(
         hv.get("predicted_output"),
         y_pred,
         "first_order.holdout.curve",
@@ -1347,7 +829,7 @@ def _verify_first_order_holdout(
         require_present=True,
     )
     ok = (
-        _check_series_match(
+        check_series_match(
             hv.get("residuals"),
             y_meas - y_pred,
             "first_order.holdout.residuals",
@@ -1360,10 +842,12 @@ def _verify_first_order_holdout(
     )
     hm = hv["metrics"]
     start_idx = 1 if bool(hm.get("excluded_initial_sample", False)) else 0
-    calc = _compute_error_metrics(y_meas[start_idx:], y_pred[start_idx:])
+    score_meas = y_meas[start_idx:]
+    score_pred = y_pred[start_idx:]
+    calc = _compute_error_metrics(score_meas, score_pred)
     for key in ("rmse", "bias", "abs_bias", "max_abs_error", "r2"):
         ok = (
-            _record_numeric_check(
+            record_numeric_check(
                 checks,
                 mismatches,
                 check_id=f"first_order.holdout.{key}",
@@ -1375,103 +859,20 @@ def _verify_first_order_holdout(
             and ok
         )
     ok = (
-        _verify_holdout_thresholds_and_gate(
+        verify_holdout_thresholds_and_gate(
             hv,
             calc,
-            int(y_meas[start_idx:].size),
+            score_meas,
+            score_pred,
             prefix="first_order.holdout",
             is_first_order=True,
             top_ready=ready,
+            tol=tol,
             checks=checks,
             mismatches=mismatches,
         )
         and ok
     )
-    return ok
-
-
-def _verify_entry_controller_and_resimulate(
-    entry: Mapping[str, Any],
-    sim: PIDSimulationResult,
-    plant_model: FirstOrderModel | None,
-    tol: ReplayToleranceConfig,
-    checks: list[ReportVerificationCheck],
-    mismatches: list[str],
-) -> bool:
-    """校验候选控制器参数三方一致，并用声明模型与控制器独立重算闭环轨迹防参数篡改。"""
-    cid = str(entry.get("candidate_id") or "candidate")
-    ok = True
-    params = entry.get("parameters") if isinstance(entry.get("parameters"), Mapping) else {}
-    ctrl_raw = entry.get("controller") if isinstance(entry.get("controller"), Mapping) else {}
-    for gain_key in ("kp", "ki", "kd"):
-        sim_val = getattr(sim.controller, gain_key)
-        if gain_key in params:
-            ok = (
-                _record_numeric_check(
-                    checks,
-                    mismatches,
-                    check_id=f"pid.{cid}.params.{gain_key}",
-                    category="metrics",
-                    expected=params.get(gain_key),
-                    observed=sim_val,
-                    tol=tol,
-                )
-                and ok
-            )
-        if gain_key in ctrl_raw:
-            ok = (
-                _record_numeric_check(
-                    checks,
-                    mismatches,
-                    check_id=f"pid.{cid}.ctrl.{gain_key}",
-                    category="metrics",
-                    expected=ctrl_raw.get(gain_key),
-                    observed=sim_val,
-                    tol=tol,
-                )
-                and ok
-            )
-
-    use_model = plant_model or sim.model
-    if (
-        sim.status != "completed"
-        or use_model is None
-        or sim.timestamps is None
-        or sim.step_index is None
-    ):
-        return ok
-
-    arrays, _resolved, _aw, overflow, _diags = _run_closed_loop_simulation(
-        model=use_model,
-        controller=sim.controller,
-        scenario=sim.scenario,
-        initial_state=sim.initial_state_request,
-        timestamps=sim.timestamps,
-        step_index=sim.step_index,
-    )
-    if overflow is not None:
-        return _fail_check(
-            checks,
-            mismatches,
-            f"pid.{cid}.resim_overflow",
-            "metrics",
-            f"候选 {cid} 使用声明模型与控制器独立重算发生数值溢出（step={overflow}）。",
-        )
-    for trace_key in ("predicted_output", "control_output", "command_output"):
-        rep_arr = getattr(sim, trace_key)
-        raw_list = rep_arr.tolist() if rep_arr is not None else None
-        ok = (
-            _check_series_match(
-                raw_list,
-                arrays[trace_key],
-                f"pid.{cid}.resim.{trace_key}",
-                tol,
-                checks,
-                mismatches,
-                require_present=True,
-            )
-            and ok
-        )
     return ok
 
 
@@ -1488,7 +889,7 @@ def _compare_candidate_row(
     ranking_ok = True
 
     for gain_key, unit_key in (("kp", "kp_unit"), ("ki", "ki_unit"), ("kd", "kd_unit")):
-        passed = _record_numeric_check(
+        passed = record_numeric_check(
             checks,
             mismatches,
             check_id=f"pid.{cid}.table.{gain_key}",
@@ -1499,7 +900,7 @@ def _compare_candidate_row(
         )
         metrics_ok = metrics_ok and passed
         if str(row.get(unit_key) or "") != str(getattr(recomp.controller, unit_key) or ""):
-            metrics_ok = _fail_check(
+            metrics_ok = fail_check(
                 checks,
                 mismatches,
                 f"pid.{cid}.table.{unit_key}",
@@ -1508,7 +909,7 @@ def _compare_candidate_row(
             )
 
     if bool(row.get("feasible")) != bool(recomp.feasible):
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.feasible",
@@ -1516,7 +917,7 @@ def _compare_candidate_row(
             f"候选 {cid} 可行性不一致（报告={row.get('feasible')}，复算={recomp.feasible}）。",
         )
     if row.get("rank") != recomp.rank or row.get("rank_with_baseline") != recomp.rank_with_baseline:
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.rank",
@@ -1525,7 +926,7 @@ def _compare_candidate_row(
             f"复算={recomp.rank}/{recomp.rank_with_baseline}）。",
         )
     if bool(row.get("beats_baseline", False)) != bool(recomp.beats_baseline):
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.beats_baseline",
@@ -1546,7 +947,7 @@ def _compare_candidate_row(
         ("saturation_fraction", recomp.saturation_fraction),
     )
     for key, expected_val in metric_pairs:
-        passed = _record_numeric_check(
+        passed = record_numeric_check(
             checks,
             mismatches,
             check_id=f"pid.{cid}.{key}",
@@ -1559,7 +960,7 @@ def _compare_candidate_row(
 
     recomp_settled = rm.settled if rm else False
     if bool(row.get("settled")) != bool(recomp_settled):
-        metrics_ok = _fail_check(
+        metrics_ok = fail_check(
             checks,
             mismatches,
             f"pid.{cid}.settled",
@@ -1576,7 +977,7 @@ def _verify_pid_baseline_only(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> bool:
-    """当报告仅含独立基线仿真时，重算闭环轨迹与五项指标并核对候选表基线行。"""
+    """当报告仅含独立基线仿真时，核验时间网格、闭环全轨迹与五项指标。"""
     if base_sim_raw.get("status") != "completed":
         return True
     sim = _rebuild_simulation(base_sim_raw)
@@ -1591,17 +992,18 @@ def _verify_pid_baseline_only(
         or sim.control_output is None
         or sim.step_index is None
     ):
-        return _fail_check(
+        return fail_check(
             checks, mismatches, "pid.baseline.trace", "metrics", "PID 基线仿真缺少完整轨迹。"
         )
 
-    ok = _verify_entry_controller_and_resimulate(
+    ok = verify_pid_entry_grid_and_resimulate(
         {"candidate_id": "baseline", "controller": base_sim_raw.get("controller")},
         sim,
         plant_model,
-        tol,
-        checks,
-        mismatches,
+        require_parameters_block=False,
+        tol=tol,
+        checks=checks,
+        mismatches=mismatches,
     )
     recomp = evaluate_pid_response(
         timestamps=sim.timestamps,
@@ -1626,7 +1028,7 @@ def _verify_pid_baseline_only(
         "peak_applied_control",
     ):
         ok = (
-            _record_numeric_check(
+            record_numeric_check(
                 checks,
                 mismatches,
                 check_id=f"pid.baseline.{key}",
@@ -1641,7 +1043,7 @@ def _verify_pid_baseline_only(
     if isinstance(table, Sequence) and len(table) == 1 and isinstance(table[0], Mapping):
         for gain_key in ("kp", "ki", "kd"):
             ok = (
-                _record_numeric_check(
+                record_numeric_check(
                     checks,
                     mismatches,
                     check_id=f"pid.baseline.table.{gain_key}",
@@ -1682,7 +1084,7 @@ def _verify_missing_pid_tuning(
 ) -> tuple[bool, bool | None]:
     """当 pid_tuning 缺失或未完成时，拦截悬空的推荐/候选表声明并校验可选独立基线。"""
     if _has_pid_tuning_claims(payload):
-        _fail_check(
+        fail_check(
             checks,
             mismatches,
             "pid.tuning.missing_for_claims",
@@ -1697,7 +1099,7 @@ def _verify_missing_pid_tuning(
 
     table = payload.get("candidate_table")
     if isinstance(table, Sequence) and len(table) > 0:
-        _fail_check(
+        fail_check(
             checks,
             mismatches,
             "pid.candidate_table.orphan",
@@ -1705,16 +1107,51 @@ def _verify_missing_pid_tuning(
             "报告缺少 pid_tuning 与 pid_baseline，但 candidate_table 非空。",
         )
         return (False, False)
-    if "control_simulation" in _declared_layers(payload):
-        _fail_check(
+    return (True, None)
+
+
+def _verify_resolved_scales(
+    reported_raw: object,
+    recomputed_scales: Mapping[Any, float],
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """独立核对报告声明的 resolved_objective_scales 与重算归一化尺度完全一致。"""
+    if not isinstance(reported_raw, Mapping):
+        return fail_check(
             checks,
             mismatches,
-            "pid.control_sim.layer_mismatch",
-            "evidence",
-            "报告声明了 control_simulation 证据层，但缺少 PID 仿真或整定数据。",
+            "pid.resolved_objective_scales",
+            "ranking",
+            "缺少 resolved_objective_scales 归一化尺度表。",
         )
-        return (False, None)
-    return (True, None)
+    rep_keys = {str(k) for k in reported_raw}
+    exp_keys = {str(k) for k in recomputed_scales}
+    if rep_keys != exp_keys:
+        return fail_check(
+            checks,
+            mismatches,
+            "pid.resolved_objective_scales.keys",
+            "ranking",
+            f"resolved_objective_scales 键集不一致（报告={sorted(rep_keys)}，"
+            f"复算={sorted(exp_keys)}）。",
+        )
+    ok = True
+    for k, exp_val in recomputed_scales.items():
+        ok = (
+            record_numeric_check(
+                checks,
+                mismatches,
+                check_id=f"pid.resolved_objective_scales.{k}",
+                category="ranking",
+                expected=reported_raw.get(str(k)),
+                observed=exp_val,
+                tol=tol,
+            )
+            and ok
+        )
+    return ok
 
 
 def _verify_pid_tuning_and_ranking(
@@ -1723,15 +1160,19 @@ def _verify_pid_tuning_and_ranking(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> tuple[bool, bool | None]:
-    """重跑闭环轨迹并调用公开 rank_pid_candidates 离线复算全部候选参数、指标、排序与推荐。"""
+    """核验时间网格、重跑闭环轨迹并调用公开 rank_pid_candidates 复算候选参数、指标与排序。"""
     tuning = payload.get("pid_tuning")
     if not isinstance(tuning, Mapping) or tuning.get("status") != "completed":
         return _verify_missing_pid_tuning(payload, tol, checks, mismatches)
 
     base_entry = tuning.get("baseline")
     raw_cands = tuning.get("candidates")
-    if not isinstance(base_entry, Mapping) or not isinstance(raw_cands, Sequence):
-        _fail_check(
+    if (
+        not isinstance(base_entry, Mapping)
+        or not isinstance(base_entry.get("simulation"), Mapping)
+        or not isinstance(raw_cands, Sequence)
+    ):
+        fail_check(
             checks,
             mismatches,
             "pid.tuning.inputs",
@@ -1745,41 +1186,79 @@ def _verify_pid_tuning_and_ranking(
         ident.get("model") if isinstance(ident, Mapping) else None
     )
     base_sim = _rebuild_simulation(base_entry["simulation"])
-    metrics_ok = _verify_entry_controller_and_resimulate(
-        base_entry, base_sim, plant_model, tol, checks, mismatches
+    metrics_ok = verify_pid_entry_grid_and_resimulate(
+        base_entry,
+        base_sim,
+        plant_model,
+        require_parameters_block=True,
+        tol=tol,
+        checks=checks,
+        mismatches=mismatches,
     )
+    top_baseline = payload.get("pid_baseline")
+    if top_baseline is not None and top_baseline != base_entry["simulation"]:
+        metrics_ok = fail_check(
+            checks,
+            mismatches,
+            "pid.baseline.top_sync",
+            "metrics",
+            "顶层 pid_baseline 与 pid_tuning.baseline.simulation 不一致。",
+        )
 
     cand_pairs_list: list[tuple[str, PIDSimulationResult]] = []
-    for item in raw_cands:
+    for idx, item in enumerate(raw_cands):
         if not isinstance(item, Mapping) or not isinstance(item.get("simulation"), Mapping):
+            metrics_ok = fail_check(
+                checks,
+                mismatches,
+                f"pid.cand_{idx}.simulation_present",
+                "metrics",
+                f"候选条目[{idx}]缺少有效 simulation 轨迹数据。",
+            )
             continue
         c_sim = _rebuild_simulation(item["simulation"])
         metrics_ok = (
-            _verify_entry_controller_and_resimulate(
-                item, c_sim, plant_model, tol, checks, mismatches
+            verify_pid_entry_grid_and_resimulate(
+                item,
+                c_sim,
+                plant_model,
+                require_parameters_block=True,
+                tol=tol,
+                checks=checks,
+                mismatches=mismatches,
             )
             and metrics_ok
         )
         cand_pairs_list.append((str(item["candidate_id"]), c_sim))
 
-    raw_scales = tuning.get("resolved_objective_scales")
-    scales = (
-        {k: float(v) for k, v in raw_scales.items()}
-        if isinstance(raw_scales, Mapping) and raw_scales
-        else None
-    )
-    summary = rank_pid_candidates(
-        baseline_simulation=base_sim,
-        candidate_simulations=tuple(cand_pairs_list),
-        constraints=_rebuild_constraints(tuning["hard_constraints"]),
-        objectives=_rebuild_objectives(tuning["objective_config"]),
-        evaluation_config=_rebuild_eval_config(tuning["evaluation_config"]),
-        resolved_scales=scales,  # type: ignore[arg-type]
-    )
+    try:
+        summary = rank_pid_candidates(
+            baseline_simulation=base_sim,
+            candidate_simulations=tuple(cand_pairs_list),
+            constraints=_rebuild_constraints(tuning["hard_constraints"]),
+            objectives=_rebuild_objectives(tuning["objective_config"]),
+            evaluation_config=_rebuild_eval_config(tuning["evaluation_config"]),
+            resolved_scales=None,
+        )
+    except ValueError as exc:
+        fail_check(
+            checks,
+            mismatches,
+            "pid.rank_candidates.invalid",
+            "ranking",
+            f"离线候选同条件复算失败（疑似篡改同条件上下文或约束）：{exc}",
+        )
+        return (False, False)
 
-    ranking_ok = True
+    ranking_ok = _verify_resolved_scales(
+        tuning.get("resolved_objective_scales"),
+        summary.resolved_objective_scales,
+        tol,
+        checks,
+        mismatches,
+    )
     if payload.get("recommendation_status") != summary.recommendation_status:
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             "pid.recommendation_status",
@@ -1788,7 +1267,7 @@ def _verify_pid_tuning_and_ranking(
             f"复算={summary.recommendation_status}）。",
         )
     if payload.get("recommended_candidate_id") != summary.recommended_candidate_id:
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             "pid.recommended_candidate",
@@ -1797,7 +1276,7 @@ def _verify_pid_tuning_and_ranking(
             f"复算={summary.recommended_candidate_id}）。",
         )
     if payload.get("best_feasible_candidate_id") != summary.best_feasible_candidate_id:
-        ranking_ok = _fail_check(
+        ranking_ok = fail_check(
             checks,
             mismatches,
             "pid.best_feasible_candidate",
@@ -1813,7 +1292,7 @@ def _verify_pid_tuning_and_ranking(
     table_rows = payload.get("candidate_table")
     row_count = len(table_rows) if isinstance(table_rows, Sequence) else 0
     if not isinstance(table_rows, Sequence) or row_count != len(recomp_by_id):
-        _fail_check(
+        fail_check(
             checks,
             mismatches,
             "pid.candidate_table.count",
@@ -1827,7 +1306,7 @@ def _verify_pid_tuning_and_ranking(
             continue
         cid = str(row.get("candidate_id") or "")
         if cid not in recomp_by_id:
-            ranking_ok = _fail_check(
+            ranking_ok = fail_check(
                 checks, mismatches, f"pid.{cid}.exists", "ranking", f"候选表包含未知 ID：{cid}"
             )
             continue
@@ -1841,8 +1320,8 @@ def _verify_pid_tuning_and_ranking(
                 "pid.ranking_order",
                 "ranking",
                 True,
-                f"全部 {len(recomp_by_id)} 组方案（基线+候选）控制器参数、轨迹、可行性、"
-                "排名与推荐结论复算完全一致。",
+                f"全部 {len(recomp_by_id)} 组方案（基线+候选）时间网格、控制器参数、全轨迹、"
+                "可行性、排名与推荐结论复算完全一致。",
             )
         )
     return (metrics_ok, ranking_ok)
@@ -1965,7 +1444,7 @@ def _compare_parent_child_ranking(
 ) -> bool:
     """比对父运行与 T21 重放子运行产出的报告类型、推荐结论与候选排名序列。"""
     if parent_payload.get("report_kind") != child_payload.get("report_kind"):
-        return _fail_check(
+        return fail_check(
             checks, mismatches, "replay.report_kind", "replay", "重放报告类型与父运行不一致。"
         )
 
@@ -1993,7 +1472,7 @@ def _compare_parent_child_ranking(
         == child_payload.get("recommended_candidate_id")
     )
     if p_order != c_order or not same_rec:
-        return _fail_check(
+        return fail_check(
             checks,
             mismatches,
             "replay.candidate_ranking",
@@ -2194,7 +1673,7 @@ def _run_t21_replay_check(
         )
 
     if not replay_ok:
-        _fail_check(
+        fail_check(
             checks,
             mismatches,
             "replay.t21_verdict",
@@ -2276,7 +1755,7 @@ def _verify_payload_core(
     pre_checks: Sequence[ReportVerificationCheck] = (),
     pre_mismatches: Sequence[str] = (),
 ) -> ReportReplayVerificationResult:
-    """对单份阻尼或一阶 PID 报告字典执行全套离线数值、排序、图表与防伪装核验。"""
+    """对单份阻尼或一阶 PID 报告字典执行全套离线数值、排序、图表、链路与防伪装核验。"""
     kind_raw = payload.get("report_kind")
     if kind_raw not in ("damping_analysis", "first_order_pid_comparison"):
         raise ValueError(f"不支持或缺失的 report_kind：{kind_raw!r}")
@@ -2285,7 +1764,9 @@ def _verify_payload_core(
 
     checks: list[ReportVerificationCheck] = list(pre_checks)
     mismatches: list[str] = list(pre_mismatches)
-    origin, hw_measured = _check_evidence_anti_spoofing(payload, checks, mismatches)
+    origin, hw_measured = check_evidence_anti_spoofing(payload, checks, mismatches)
+    check_evidence_layers_consistency(payload, checks, mismatches)
+    verify_config_snapshot_consistency(payload, checks, mismatches)
 
     ranking_ok: bool | None = None
     if report_kind == "damping_analysis":
@@ -2367,7 +1848,7 @@ def verify_first_order_pid_report(
     *,
     tolerance: ReplayToleranceConfig | None = None,
 ) -> ReportReplayVerificationResult:
-    """纯离线复核一阶模型与 PID 对照报告（独立复算轨迹、指标与候选排序，零硬件调用）。"""
+    """纯离线复核一阶模型与 PID 对照报告（独立复算网格、轨迹、指标与候选排序，零硬件调用）。"""
     payload, report_dir = _load_report_payload(report_or_path)
     if payload.get("report_kind") != "first_order_pid_comparison":
         actual = payload.get("report_kind")

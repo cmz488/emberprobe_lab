@@ -122,6 +122,7 @@ from emberlab.damping import (
     IntervalSensitivityStatus,
     PhysicalConstraints,
     PhysicalDampingEstimate,
+    evaluate_physical_damping,
 )
 from emberlab.data import (
     Batch,
@@ -328,6 +329,8 @@ from emberlab.pid import (
     SimulationStatus,
     StabilityStatus,
     evaluate_pid_response,
+    resimulate_pid_closed_loop,
+    resolve_pid_time_grid,
 )
 from emberlab.pid_tuning import (
     CandidateGenerationStage,
@@ -911,6 +914,7 @@ __all__ = [
     "dispatch_lab_bridge_call",
     "evaluate_bridge_capabilities",
     "evaluate_compute_bridge_capabilities",
+    "evaluate_physical_damping",
     "evaluate_pid_constraints",
     "evaluate_pid_response",
     "execute_project_script",
@@ -974,6 +978,8 @@ __all__ = [
     "render_report_verification_markdown",
     "replay_run",
     "report_from_dict",
+    "resimulate_pid_closed_loop",
+    "resolve_pid_time_grid",
     "restart_kernel",
     "resume_background_task",
     "run_standard_rehearsal_suite",

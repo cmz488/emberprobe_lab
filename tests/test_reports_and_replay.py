@@ -1269,3 +1269,101 @@ def test_review_round1_nine_tamper_and_boundary_defects(tmp_path: Path) -> None:
     d9_pid = json.loads(json.dumps(pid_doc))
     d9_pid["identification"]["model"] = None
     assert emberlab.verify_first_order_pid_report(d9_pid).passed is False
+
+
+def test_review_round2_five_adversarial_defects(tmp_path: Path) -> None:
+    """回归覆盖第二轮独立审查全部 5 类对抗篡改缺口与参数删除绕过。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=10)
+    pid_report = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    )
+    pid_doc = pid_report.to_dict()
+
+    # 1a) 篡改 simulation.setpoint（即使保持其余轨迹不变）必须被闭环复算拦截。
+    d1a = json.loads(json.dumps(pid_doc))
+    base_sim = d1a["pid_tuning"]["baseline"]["simulation"]
+    base_sim["setpoint"] = [base_sim["predicted_output"][-1]] * len(base_sim["setpoint"])
+    assert emberlab.verify_first_order_pid_report(d1a).passed is False
+
+    # 1b) 篡改 simulation.timestamps 缩放 0.1 必须被时间网格核对拦截。
+    d1b = json.loads(json.dumps(pid_doc))
+    d1b["pid_tuning"]["baseline"]["simulation"]["timestamps"] = [
+        t * 0.1 for t in d1b["pid_tuning"]["baseline"]["simulation"]["timestamps"]
+    ]
+    assert emberlab.verify_first_order_pid_report(d1b).passed is False
+
+    # 2) 留出阈值缺项、删除 threshold_checks / overlap / dynamic_evidence 或篡改 observed 均拦截。
+    d2a = json.loads(json.dumps(pid_doc))
+    del d2a["holdout_validation"]["thresholds"]["max_rmse"]
+    assert emberlab.verify_first_order_pid_report(d2a).passed is False
+
+    d2b = json.loads(json.dumps(pid_doc))
+    d2b["holdout_validation"]["threshold_checks"] = []
+    assert emberlab.verify_first_order_pid_report(d2b).passed is False
+
+    d2c = json.loads(json.dumps(pid_doc))
+    d2c["holdout_validation"]["threshold_checks"][0]["observed"] = 0.0
+    assert emberlab.verify_first_order_pid_report(d2c).passed is False
+
+    d2d = json.loads(json.dumps(pid_doc))
+    d2d["holdout_validation"]["overlap"] = None
+    assert emberlab.verify_first_order_pid_report(d2d).passed is False
+
+    d2e = json.loads(json.dumps(pid_doc))
+    d2e["holdout_validation"]["dynamic_evidence"] = None
+    assert emberlab.verify_first_order_pid_report(d2e).passed is False
+
+    d2f = json.loads(json.dumps(pid_doc))
+    d2f["holdout_validation"]["dynamic_evidence"]["passed"] = False
+    assert emberlab.verify_first_order_pid_report(d2f).passed is False
+
+    # 3) 跨链路伪造 identification_id / model_validation_id / simulation.model 必须拦截。
+    d3a = json.loads(json.dumps(pid_doc))
+    d3a["holdout_validation"]["identification_id"] = "id1-forged-000"
+    assert emberlab.verify_first_order_pid_report(d3a).passed is False
+
+    d3b = json.loads(json.dumps(pid_doc))
+    d3b["pid_tuning"]["candidates"][0]["simulation"]["model_validation_id"] = "val-forged-000"
+    assert emberlab.verify_first_order_pid_report(d3b).passed is False
+
+    d3c = json.loads(json.dumps(pid_doc))
+    d3c["pid_tuning"]["candidates"][0]["simulation"]["model"]["gain"] = 99.0
+    assert emberlab.verify_first_order_pid_report(d3c).passed is False
+
+    # 4) 真机实测缺少 hardware_evidence_ref、抹掉表面字段但深层仍有 sim、或未知 origin 均拦截。
+    d4a = json.loads(json.dumps(pid_doc))
+    d4a["evidence"]["evidence_origin"] = "real_hardware_measurement"
+    d4a["evidence"]["hardware_measured"] = True
+    d4a["evidence"]["hardware_evidence_ref"] = None
+    d4a["input_summary"]["fit_dataset_id"] = "opaque"
+    d4a["input_summary"]["fit_firmware"] = "opaque"
+    d4a["reproducibility"]["input_refs"] = []
+    assert emberlab.verify_first_order_pid_report(d4a).passed is False
+
+    d4b = json.loads(json.dumps(pid_doc))
+    d4b["evidence"]["evidence_origin"] = "real_hardware_measurement"
+    d4b["evidence"]["hardware_measured"] = True
+    d4b["evidence"]["hardware_evidence_ref"] = "hw-ref-001"
+    d4b["input_summary"]["fit_dataset_id"] = "opaque"
+    d4b["input_summary"]["fit_firmware"] = "opaque"
+    d4b["reproducibility"]["input_refs"] = []
+    # 深层 identification.session.firmware 仍含 -sim@，递归扫描必须拦截。
+    assert emberlab.verify_first_order_pid_report(d4b).passed is False
+
+    d4c = json.loads(json.dumps(pid_doc))
+    d4c["evidence"]["evidence_origin"] = "unknown_origin_value"
+    assert emberlab.verify_first_order_pid_report(d4c).passed is False
+
+    # 5) 改写硬约束与 config_snapshot 不一致、删 parameters.kp 或改 resolved_scales 均拦截。
+    d5a = json.loads(json.dumps(pid_doc))
+    d5a["pid_tuning"]["hard_constraints"]["require_settled"] = False
+    d5a["pid_tuning"]["hard_constraints"]["max_overshoot_percent"] = None
+    assert emberlab.verify_first_order_pid_report(d5a).passed is False
+
+    d5b = json.loads(json.dumps(pid_doc))
+    del d5b["pid_tuning"]["candidates"][0]["parameters"]["kp"]
+    assert emberlab.verify_first_order_pid_report(d5b).passed is False
+
+    d5c = json.loads(json.dumps(pid_doc))
+    d5c["pid_tuning"]["resolved_objective_scales"]["iae"] = 99999.0
+    assert emberlab.verify_first_order_pid_report(d5c).passed is False

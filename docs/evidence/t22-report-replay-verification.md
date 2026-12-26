@@ -9,13 +9,13 @@
 - 合并基线：`origin/main`（`ff77c6a`，已包含 T01–T21 全部能力，保留 T20 接管与导出路径 `inspect-vars` / `export`）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
 - 核心实现模块：
-  - [src/emberlab/report_models.py](../../src/emberlab/report_models.py)（报告数据结构、证据来源分级、防模拟伪装校验、确定性可重放归一化与补测需求模型）
+  - [src/emberlab/report_models.py](../../src/emberlab/report_models.py)（报告数据结构、证据来源分级、防模拟伪装校验、保值规范化可重放映射与补测需求模型）
   - [src/emberlab/report_plots.py](../../src/emberlab/report_plots.py)（Matplotlib Agg 无 GUI 静态图生成，按需懒导入并将 `MPLCONFIGDIR` 定向至系统临时目录，零 HOME 目录污染）
   - [src/emberlab/report_render.py](../../src/emberlab/report_render.py)（独立阻尼报告、一阶模型 PID 对照报告及离线复核结果中文 Markdown 渲染）
-  - [src/emberlab/report_verify.py](../../src/emberlab/report_verify.py)（零硬件离线指标/曲线复算、调用公开 `rank_pid_candidates` / `evaluate_pid_response` 复核候选排序、静态图 SHA-256 核验与 T21 `run_store`/`replay` 父子重放对照）
+  - [src/emberlab/report_verify.py](../../src/emberlab/report_verify.py) 与 [src/emberlab/_report_verify_checks.py](../../src/emberlab/_report_verify_checks.py)（零硬件离线指标/曲线复算、调用公开 `evaluate_free_decay` / `evaluate_physical_damping` / `simulate_first_order_zoh` / `resolve_pid_time_grid` / `resimulate_pid_closed_loop` / `evaluate_pid_response` / `rank_pid_candidates` 复核时间网格、设定值、闭环轨迹、候选排序、配置快照与同链路溯源一致性、静态图 SHA-256 核验及 T21 `run_store`/`replay` 父子重放对照）
   - [src/emberlab/reports.py](../../src/emberlab/reports.py)（独立阻尼与一阶 PID 报告构建、固化记录助手 `record_report_in_run`、报告包导出及 T21 联动导出）
   - [src/emberlab/cli.py](../../src/emberlab/cli.py)（新增 `emberlab report export` 与 `emberlab report verify` 子命令）
-- 自动化测试入口：[tests/test_reports_and_replay.py](../../tests/test_reports_and_replay.py)（11 项单元与真实独立子进程 CLI 集成测试，含第一轮独立审查全部 9 项离线复核篡改与路径穿越反例）
+- 自动化测试入口：[tests/test_reports_and_replay.py](../../tests/test_reports_and_replay.py)（12 项单元与真实独立子进程 CLI 集成测试，覆盖第一轮 9 项与第二轮 5 类离线复核防篡改与边界反例）
 - 独立验证脚本：[scripts/verify_reports_t22.py](../../scripts/verify_reports_t22.py)
 - 脱敏结构化证据：[docs/evidence/t22-report-replay-verification.json](./t22-report-replay-verification.json)
 
@@ -23,9 +23,9 @@
 
 | 验收维度 | 实现与验证点 | 本地实测结果（隔离工程） |
 | --- | --- | --- |
-| 独立阻尼分析报告（A6 / A11） | 基于 T05 `DampingEstimationResult`（及可选 T06 自由衰减留出验证）生成独立 `DampingReport`；强制 `ready_for_tuning = false` 禁止直接进入 PID 整定；区分 `measured`/`fitted`/`holdout_prediction` 层；输出无量纲阻尼比、阻尼振荡频率、固有频率、不确定性、区间敏感性与静态图；缺少校准物理约束时显式拒绝推算有量纲阻尼系数并列出补测需求；闭环/不可辨识失败路径保留原因、静态图与补测项 | 通过：正常估计、带校准物理约束+留出验证、闭环不可辨识失败路径全部覆盖，离线调用 `evaluate_free_decay` 复算拟合/留出曲线及误差全绿 |
-| 独立一阶模型 PID 对照报告（A6 / A12 / A13） | 基于 T04 一阶辨识、T06 独立留出验证与 T07/T08 PID 基线/自动候选整定生成独立 `FirstOrderPIDReport`；严格校验同链路 `identification_id`/`model_validation_id`；区分 `measured`/`fitted`/`holdout_prediction`/`control_simulation` 四层证据；完整输出候选对照表（参数与单位、可行性、排名、超调、调节时间及未稳定原因、稳态误差、IAE、峰值控制量、饱和占比与淘汰/违约原因）及 2 张静态图；保留常值不可辨识、缺少留出验证、区间重叠泄漏、无可行候选、仅基线仿真等全部失败/阻断路径 | 通过：全链路导出、失败/阻断/无可行/仅基线路径全覆盖，离线调用 `simulate_first_order_zoh`、`evaluate_pid_response`、`rank_pid_candidates` 独立复算五项指标与候选排名顺序全绿 |
-| 反伪装与防篡改边界（禁止模拟伪装为实测） | 自动识别仿真源、内置样例与夹具特征；拒绝在仿真/样例数据上声明 `evidence_origin="real_hardware_measurement"`；声明真机实测必须附可追溯 `hardware_evidence_ref`；离线复核全面校验 `identifiable`/`model` 自洽、`holdout_validation` 存在性/预测曲线/残差/预登记阈值/重叠门禁自洽、阻尼 `physical_damping` 独立复算、PID 控制器参数三方一致+闭环轨迹重算+候选排序、导出 JSON `figures` 非空与 SHA-256 校验；导出路径禁止 `.runtime`、不可变固化运行目录内部及 `json_name`/`markdown_name` 路径穿越；`--from-json` 拒绝与 `--with-replay`/`--replay-run-id` 混用 | 通过：全部 9 类离线复核篡改反例、路径穿越拦截、无图导出拒检与参数冲突拒绝验证通过 |
+| 独立阻尼分析报告（A6 / A11） | 基于 T05 `DampingEstimationResult`（及可选 T06 自由衰减留出验证）生成独立 `DampingReport`；强制 `ready_for_tuning = false` 禁止直接进入 PID 整定；区分 `measured`/`fitted`/`holdout_prediction` 层；输出无量纲阻尼比、阻尼振荡频率、固有频率、不确定性、区间敏感性与静态图；缺少校准物理约束时显式拒绝推算有量纲阻尼系数并列出补测需求；闭环/不可辨识失败路径保留原因、静态图与补测项 | 通过：正常估计、带校准物理约束+留出验证、闭环不可辨识失败路径全部覆盖，离线调用公开 `evaluate_free_decay` / `evaluate_physical_damping` 复算拟合/留出曲线、误差与物理阻尼系数全绿 |
+| 独立一阶模型 PID 对照报告（A6 / A12 / A13） | 基于 T04 一阶辨识、T06 独立留出验证与 T07/T08 PID 基线/自动候选整定生成独立 `FirstOrderPIDReport`；严格校验同链路 `identification_id`/`model_validation_id`/`model`；区分 `measured`/`fitted`/`holdout_prediction`/`control_simulation` 四层证据；完整输出候选对照表（参数与单位、可行性、排名、超调、调节时间及未稳定原因、稳态误差、IAE、峰值控制量、饱和占比与淘汰/违约原因）及 2 张静态图；保留常值不可辨识、缺少留出验证、区间重叠泄漏、无可行候选、仅基线仿真等全部失败/阻断路径 | 通过：全链路导出、失败/阻断/无可行/仅基线路径全覆盖，离线调用公开 `simulate_first_order_zoh`、`resolve_pid_time_grid`、`resimulate_pid_closed_loop`、`evaluate_pid_response`、`rank_pid_candidates` 独立复算时间网格、设定值、闭环轨迹、五项指标、归一化尺度与候选排名顺序全绿 |
+| 反伪装与防篡改边界（禁止模拟伪装为实测） | 全报告显式栈递归扫描仿真/内置样例/夹具特征；拒绝未知 `evidence_origin`、拒绝 `evidence_origin` 与 `hardware_measured` 矛盾、拒绝在仿真/样例数据上声明真机实测；声明真机实测强制要求非空 `hardware_evidence_ref`；核验 `evidence_layers_present` 与实际数据块严格一致；离线复核全面校验 `identifiable`/`model` 自洽、`holdout_validation` 必含完整预登记阈值/`threshold_checks` 逐条 `observed`/`threshold`/`passed`/重叠门禁/`dynamic_evidence` 动态标准差复算、同链路 `identification ↔ holdout ↔ baseline/tuning ↔ 各候选` ID 与模型一致、PID 仿真时间网格与 `setpoint` 曲线复算、`parameters`/`controller` 必含 `kp/ki/kd` 且三方一致、`reproducibility.config_snapshot` 与实际阈值/约束/配置块交叉核验、`resolved_objective_scales` 独立复算以及导出 JSON `figures` 非空与 SHA-256 核验；导出路径禁止 `.runtime`、不可变固化运行目录内部及 `json_name`/`markdown_name` 路径穿越；`--from-json` 拒绝与 `--with-replay`/`--replay-run-id` 混用 | 通过：第一轮 9 项与第二轮 5 类离线复核对抗反例、路径穿越拦截、无图导出拒检与参数冲突拒绝全部拦截通过 |
 | CLI 导出与 T21 离线重放闭环（A7 / A11 / A13） | 新增 `emberlab report export` 与 `emberlab report verify` 子命令；复用 `run_store.get_run_record`、`replay.replay_run`、`replay.inspect_replay_materials`、`replay.compare_run_records` 零重复实现；多输入场景（拟合 + 独立留出）将留出录制另行固化为独立只读 T15 运行记录后，停机清空 `.runtime` 并删除原始脚本、原始拟合与原始留出文件仍可离线重放通过，父运行目录全部文件 SHA-256 零变动；缺失持久化材料时返回 `replay_failed` 并列明 `replay_missing_materials` 补测需求 | 通过：双报告 CLI 停机清缓存删全量源文件重放 `verdict = "matched"`、父运行 SHA-256 零变动、缺失材料阻断列缺与未授权工程 `PROJECT_NOT_AUTHORIZED` 拒绝全绿 |
 
 > **多输入固化边界说明**：单次 T15 固化运行仅自动保存其主 `input_path` 副本；当分析脚本同时依赖拟合段与独立留出段两份数据时，须将留出录制另行固化为独立只读运行（通过 `run_store.get_run_record` 引用其不可变 `input/recording.json`）或工程内不可变资产，否则删除外部留出文件后离线重放将因缺少留出输入而失败并记录异常。
@@ -35,10 +35,8 @@
 - `uv run --locked ruff check .`：全部通过；
 - 新增与修改文件控制流嵌套深度 AST 核查：全部 `<= 2`（零违规）；
 - `uv run --locked python scripts/verify_reports_t22.py --output docs/evidence/t22-report-replay-verification.json`：通过（`passed = true`、`hardware_executed = false`、`hardware_accessed = false`、`parent_runs_sha256_unchanged = true`、`anti_spoofing_blocked = true`）；
-- `uv run --locked python scripts/smoke_install_and_doctor.py --output /tmp/t22-smoke.json`：通过（`passed = true`）；
-- `uv run --locked pytest -q tests/test_execution_isolation.py tests/test_persistent_kernel_cli.py tests/test_reports_and_replay.py`：`27 passed`（含 T22 10 项测试及 T18/T14 隔离与 HOME 零污染回归测试）；
-- `uv run --locked pytest -v tests/test_reports_and_replay.py`：`11 passed`（覆盖阻尼与一阶 PID 两套报告、第一轮独立审查全部 9 项离线复核篡改/路径穿越反例、双固化留出输入删源文件 T21 重放闭环）；
-- 合入 `origin/main`（`ff77c6a`，含 T20）后 `uv run --locked pytest -q tests/test_analysis_skill_takeover.py tests/test_reports_and_replay.py tests/test_cli.py`：`17 passed, 1 skipped`（确认 T20 接管与导出路径完整保留，与 T22 报告导出/重放路径零冲突）；
+- `uv run --locked pytest -v tests/test_reports_and_replay.py`：`12 passed`（覆盖阻尼与一阶 PID 两套报告、第一轮 9 项与第二轮 5 类离线复核防篡改反例、双固化留出输入删源文件 T21 重放闭环）；
+- `uv run --locked pytest -q tests/test_analysis_skill_takeover.py tests/test_cli.py tests/test_damping_estimation.py tests/test_pid_baseline.py tests/test_pid_tuning.py`：`49 passed, 1 skipped`（确认 T20 接管导出路径及 T05/T07/T08/CLI 行为零回归）；
 - 全量跨平台回归测试结果以第 5 节 GitHub Actions `ubuntu-latest` 与 `windows-latest` CI 为准。
 
 ## 4. 明确列出的未验证证据（模拟不等于实测）

@@ -2617,3 +2617,31 @@ def simulate_pid_baseline(
         effective_duration=effective_duration,
         base_diagnostics=diagnostics,
     )
+
+
+def resolve_pid_time_grid(
+    scenario: PIDScenario,
+    controller: PIDControllerDefinition,
+) -> tuple[np.ndarray, int, float, list[str]]:
+    """公开离散 PID 仿真时间网格解析入口。"""
+    return _resolve_time_grid(scenario, controller)
+
+
+def resimulate_pid_closed_loop(
+    *,
+    model: FirstOrderModel,
+    controller: PIDControllerDefinition,
+    scenario: PIDScenario,
+    initial_state: PIDInitialState,
+    timestamps: np.ndarray,
+    step_index: int,
+) -> tuple[dict[str, np.ndarray], ResolvedPIDInitialState, int, int | None, list[str]]:
+    """公开离散并联 PID 闭环轨迹独立复算入口（仅离线控制仿真，零硬件访问）。"""
+    return _run_closed_loop_simulation(
+        model=model,
+        controller=controller,
+        scenario=scenario,
+        initial_state=initial_state,
+        timestamps=timestamps,
+        step_index=step_index,
+    )
