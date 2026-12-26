@@ -1634,6 +1634,7 @@ def _normalize_run_text(text: str, run: SolidifiedRunResult) -> str:
             continue
         normalized = normalized.replace(raw_val, token)
         normalized = normalized.replace(raw_val.replace("\\", "\\\\"), token)
+        normalized = normalized.replace(raw_val.replace("\\", "/"), token)
     if normalized.startswith(("PosixPath(", "WindowsPath(")) and "<RUN_ID>" in normalized:
         normalized = normalized.replace("PosixPath(", "Path(").replace("WindowsPath(", "Path(")
         normalized = normalized.replace("\\\\", "/").replace("\\", "/")

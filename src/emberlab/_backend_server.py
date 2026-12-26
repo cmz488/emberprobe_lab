@@ -1754,6 +1754,7 @@ class ProjectKernelBackend:
         policy: ExecutionPolicy,
         payload_file: Path,
         result_file: Path,
+        guard_log_file: Path,
         stdout_fp: BinaryIO,
         stderr_fp: BinaryIO,
     ) -> tuple[subprocess.Popen[bytes], Any]:
@@ -1770,6 +1771,8 @@ class ProjectKernelBackend:
             str(payload_file),
             "--result-file",
             str(result_file),
+            "--guard-log-file",
+            str(guard_log_file),
             "--parent-pid",
             str(os.getpid()),
             "--max-output-chars",
@@ -1809,6 +1812,8 @@ class ProjectKernelBackend:
                 timed_out = True
                 break
             time.sleep(0.02)
+        if not timed_out and (self._stopping or self._replay_interrupted):
+            interrupted = True
         if proc.poll() is None:
             with contextlib.suppress(OSError):
                 proc.terminate()
@@ -1836,6 +1841,58 @@ class ProjectKernelBackend:
             return (sanitized[:max_chars], True)
         return (sanitized, False)
 
+    def _read_guard_log_attempts(self, path: Path) -> list[dict[str, str]]:
+        """读取并清理 .runtime 内受保护的离线重放拦截日志 JSONL。"""
+        if not path.is_file() or path.is_symlink():
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        finally:
+            _unlink_regular_file(path)
+        items: list[dict[str, str]] = []
+        for line in lines:
+            parsed = self._parse_guard_log_line(line)
+            if parsed is not None:
+                items.append(parsed)
+        return items
+
+    def _parse_guard_log_line(self, line: str) -> dict[str, str] | None:
+        """解析单条拦截日志 JSONL 并执行凭据脱敏。"""
+        if not line.strip():
+            return None
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return {
+            "operation": str(raw.get("operation") or ""),
+            "target": redact_text(str(raw.get("target") or ""), extra_secrets=(self.token,)),
+        }
+
+    def _merge_blocked_attempts(
+        self,
+        worker_attempts: object,
+        sink_attempts: list[dict[str, str]],
+    ) -> tuple[dict[str, str], ...]:
+        """合并子进程返回与受保护日志通道记录的拦截尝试，去重保序。"""
+        merged: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        raw_list = worker_attempts if isinstance(worker_attempts, list) else []
+        for item in (*sink_attempts, *raw_list):
+            if not isinstance(item, dict):
+                continue
+            op = str(item.get("operation") or "")
+            tgt = redact_text(str(item.get("target") or ""), extra_secrets=(self.token,))
+            key = (op, tgt)
+            if key not in seen:
+                seen.add(key)
+                merged.append({"operation": op, "target": tgt})
+        return tuple(merged)
+
     def _build_worker_exec_dict(
         self,
         *,
@@ -1843,14 +1900,17 @@ class ProjectKernelBackend:
         exec_id: str,
         start_ts: float,
         worker_data: dict[str, Any] | None,
+        sink_attempts: list[dict[str, str]],
         stdout_text: str,
         stderr_text: str,
         cut_stream: bool,
         timed_out: bool,
         interrupted: bool,
     ) -> tuple[dict[str, object], tuple[dict[str, str], ...]]:
-        """将独立重放子进程结果、输出流与拦截记录组装为统一终态落盘字典。"""
+        """将独立重放子进程结果、输出流与受保护拦截日志组装为统一终态落盘字典。"""
         duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
+        data = worker_data or {}
+        attempts = self._merge_blocked_attempts(data.get("blocked_attempts"), sink_attempts)
         if timed_out:
             return (
                 {
@@ -1871,7 +1931,7 @@ class ProjectKernelBackend:
                     "truncated": cut_stream,
                     "summary": "离线重放子进程执行超时。",
                 },
-                (),
+                attempts,
             )
         if interrupted:
             return (
@@ -1893,26 +1953,9 @@ class ProjectKernelBackend:
                     "truncated": cut_stream,
                     "summary": "离线重放子进程已被中断。",
                 },
-                (),
+                attempts,
             )
 
-        data = worker_data or {}
-        raw_attempts = data.get("blocked_attempts")
-        attempts = (
-            tuple(
-                {
-                    "operation": str(item.get("operation") or ""),
-                    "target": redact_text(
-                        str(item.get("target") or ""),
-                        extra_secrets=(self.token,),
-                    ),
-                }
-                for item in raw_attempts
-                if isinstance(item, dict)
-            )
-            if isinstance(raw_attempts, list)
-            else ()
-        )
         status = str(data.get("status") or "error")
         err_obj = data.get("error") if isinstance(data.get("error"), dict) else None
         if worker_data is None and err_obj is None:
@@ -1955,6 +1998,7 @@ class ProjectKernelBackend:
         policy: ExecutionPolicy,
         payload_file: Path,
         result_file: Path,
+        guard_log_file: Path,
         stdout_file: Path,
         stderr_file: Path,
         timeout_s: float,
@@ -1967,6 +2011,7 @@ class ProjectKernelBackend:
                     policy,
                     payload_file,
                     result_file,
+                    guard_log_file,
                     out_fp,
                     err_fp,
                 )
@@ -1999,6 +2044,7 @@ class ProjectKernelBackend:
         )
         payload_file = prepared.run_dir / REPLAY_WORKER_PAYLOAD_FILENAME
         result_file = prepared.run_dir / REPLAY_WORKER_RESULT_FILENAME
+        guard_log_file = self.runtime_dir / f"replay-guard-{exec_id}.jsonl"
         stdout_file = prepared.run_dir / REPLAY_WORKER_STDOUT_FILENAME
         stderr_file = prepared.run_dir / REPLAY_WORKER_STDERR_FILENAME
         payload_file.write_text(
@@ -2009,6 +2055,7 @@ class ProjectKernelBackend:
             policy,
             payload_file,
             result_file,
+            guard_log_file,
             stdout_file,
             stderr_file,
             timeout_s,
@@ -2016,6 +2063,7 @@ class ProjectKernelBackend:
 
         worker_data = _read_optional_json_dict(result_file)
         _unlink_regular_file(result_file)
+        sink_attempts = self._read_guard_log_attempts(guard_log_file)
         stdout_text, cut_out = self._read_bounded_worker_stream(
             stdout_file,
             policy.limits.max_output_chars,
@@ -2029,6 +2077,7 @@ class ProjectKernelBackend:
             exec_id=exec_id,
             start_ts=start_ts,
             worker_data=worker_data,
+            sink_attempts=sink_attempts,
             stdout_text=stdout_text,
             stderr_text=stderr_text,
             cut_stream=cut_out or cut_err,

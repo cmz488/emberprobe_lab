@@ -8,13 +8,13 @@
 
 - 合并基线：`origin/main`（`a098220`，已包含 T15 / T17 / T18 / T19）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
-- 自动化测试入口：[tests/test_offline_replay.py](../../tests/test_offline_replay.py)（11 项真实独立子进程 CLI 与 SDK 集成/单元测试）
+- 自动化测试入口：[tests/test_offline_replay.py](../../tests/test_offline_replay.py)（13 项真实独立子进程 CLI 与 SDK 集成/单元测试）
 - 独立验证脚本：[scripts/verify_replay_t21.py](../../scripts/verify_replay_t21.py)
 - 脱敏结构化证据：[docs/evidence/t21-replay-verification.json](./t21-replay-verification.json)
-- 本地全量验证结果（含全部 7 项复审修复后重测）：
+- 本地全量验证结果（含全部复审加固修复后重测）：
   - `uv run --locked ruff check .`：全部通过；
   - 新增与修改文件控制流嵌套深度 AST 核查：全部 `<= 2`；
-  - `uv run --locked pytest -q`：全量 `352 passed, 5 skipped`（未配置本地上游 T19 开发副本环境变量时与 CI 跳过条件一致，含 T21 11 项测试及 T01–T19 全部既有测试）；
+  - `uv run --locked pytest -q`：全量 `354 passed, 5 skipped`（未配置本地上游 T19 开发副本环境变量时与 CI 跳过条件一致，含 T21 13 项测试及 T01–T19 全部既有测试）；
   - `uv run --locked python scripts/smoke_install_and_doctor.py --output /tmp/t21-smoke.json`：通过（`passed = true`）；
   - `uv run --locked python scripts/verify_replay_t21.py --output docs/evidence/t21-replay-verification.json`：通过（`passed = true`）。
 
@@ -26,12 +26,12 @@
 | 独立进程上下文隔离 | 离线重放由独立子进程 `emberlab._replay_worker` 执行，不共享前台持久化 Kernel 的 `user_ns`、`sys.modules`、`os.environ` 与已建 HTTP 客户端 | 通过：前台修改 `math.floor` / `front_secret` / `_el_json` / `_el_rt` 不影响重放结果；重放内修改 `os.environ` 与 `math.floor` 不污染前台及后续提交 |
 | 父子标识、不可变旧记录、非有限值与容差比对 | 新运行分配新 `run_id` 并记录 `parent_run_id`；重放前后父目录全部文件 SHA-256 逐字节零变动；支持全局 `--abs-tol`/`--rel-tol` 与 `--tolerance` 单字段覆盖，输出数据区间、配置、版本、数值与图表差异；`inf`/`-inf`/`nan` 明确标记 `non_finite_value` 禁止静默 `matched`；默认路径解析并按容差比对 `stdout` 数值（超容差或非数值文本漂移判 `tolerance_exceeded`） | 通过：父目录全部文件 SHA-256 零变动；容差内通过、超容差拒判、非有限值拒判与默认 `stdout` 数值漂移检测均通过 |
 | 缺项列明、防篡改阻断与旧运行完整性边界 | 删除持久化 `recording.json`/`data.parquet`/`code.py`/`config.json`/`uv.lock` 或无输入加 `--require-input` 返回 `missing_materials` 且不以当前目录数据顶替；篡改代码、输入 JSON/Parquet/Manifest、`results.json`、`metadata.json`、删除 `integrity.json` 或将 `artifacts.integrity_file` 指向绝对路径/`..`/越界文件均返回 `tampered` 且 `code_executed = false`；缺少 `integrity.json` 的旧版 T15 运行明确标记 `integrity_manifest_present = false` 并输出结构化告警（`--require-integrity` 可强制拒放）；`failed` 复现失败证据、`interrupted`/`timeout` 默认保留未完成终态证据不标为完成 | 通过：全部缺项、篡改、`integrity_file` 越界与旧运行告警用例均通过；`--inspect-only` 纯只读不启动后端 |
-| Python 层不可撤销离线硬件/网络守卫 | 在独立重放子进程内永久锁定 `emberlab._offline_guard` 并安装不可撤销的 PEP 578 `sys.addaudithook`，拦截 `socket.__new__`/`socket.connect`/`socket.getaddrinfo`/`http.client`/`urllib.Request`/`httpx`/串口与硬件设备节点访问、`EmberProbeBridgeProbe`/`HttpBridgeRpcClient`/`BridgeLiveSource` 以及运行时调用 `deactivate_offline_replay_guard()` 的关闭尝试 | 通过：`urllib.request.urlopen`、`build_opener().open`、`http.client.HTTPConnection`、`socket.create_connection` 与调用 `deactivate_offline_replay_guard()` 均被拦截，本地计数服务端收到 `0` 次请求，审计写入 `OFFLINE_REPLAY_HARDWARE_BLOCKED` |
+| Python 层闭包固化离线硬件/网络守卫 | 在独立重放子进程内安装完全闭包固化的 PEP 578 `sys.addaudithook`（不依赖可被用户代码改写的模块全局开关或列表），拦截 `socket.__new__`/`socket.connect`/`socket.getaddrinfo`/`http.client`/`urllib.Request`/`httpx`/串口与硬件设备节点访问及 `EmberProbeBridgeProbe`/`HttpBridgeRpcClient`/`BridgeLiveSource`；每次拦截立即经预打开句柄追加写入 `.runtime` 受保护日志通道，用户代码无法访问或清空 | 通过：`urllib.request.urlopen`、`build_opener().open`、`http.client.HTTPConnection`、`socket.create_connection`、调用 `deactivate_offline_replay_guard()`、覆写 `is_offline_replay_active`/`assert_hardware_allowed` 以及捕获异常后清空 `_BLOCKED_ATTEMPTS` 与 `get_blocked_hardware_attempts` 共 7 类绕过向量均被拦截，本地计数服务端收到 `0` 次请求，审计写入 `OFFLINE_REPLAY_HARDWARE_BLOCKED`；连续 5 次中断运行中重放稳定落盘 `interrupted`（退出码 `130`） |
 | T18 权限隔离、CLI 兼容与跨目录可移植性 | 核验未初始化工程（`PROJECT_NOT_AUTHORIZED`）、跨工程 `run_id`、路径穿越、符号链接运行目录（`RUN_DIR_SYMLINK_REJECTED`）、`runs_dir` 越界/`.runtime`、超 `[limits]` 超时上限（`RESOURCE_LIMIT_EXCEEDED`）、金丝雀凭据脱敏与跨工作区复制重放；新增 `emberlab replay` 子命令不与既有 14 个子命令冲突 | 通过：全部已测试边界拒绝、脱敏、跨工作区可移植与 CLI 兼容性核对通过 |
 
 ## 3. 安全与完整性边界说明
 
-1. **运行期离线守卫边界**：`emberlab._replay_worker` 采用独立子进程 + PEP 578 `sys.addaudithook` + 锁定态 `emberlab._offline_guard` 阻断 Python 层套接字、HTTP/URL 客户端、Bridge/实时流 API、子进程派生及工作区外文件访问；与 T18 一致，该机制运行于同用户 Python 解释器进程内，**不等同于操作系统级容器/seccomp/独立网络命名空间强沙箱**，无法拦截预先加载的恶意原生 C 扩展直接发起内核系统调用。
+1. **运行期离线守卫边界**：`emberlab._replay_worker` 采用独立子进程 + 闭包固化的 PEP 578 `sys.addaudithook` + `.runtime` 受保护追加日志句柄，阻断 Python 层套接字、HTTP/URL 客户端、Bridge/实时流 API、子进程派生、工作区外文件访问及同进程模块全局改写/证据清空尝试；与 T18 一致，该机制运行于同用户 Python 解释器进程内，**不等同于操作系统级容器/seccomp/独立网络命名空间强沙箱**，无法拦截预先加载的恶意原生 C 扩展直接发起内核系统调用。
 2. **旧版 T15 运行记录防篡改边界**：T21 起新固化的运行目录均写出 `integrity.json` 覆盖 `metadata.json`、`results.json`、`logs/*`、`snapshot/*`、`input/*` 与 `figures/*`；而早期 T15 产生的、未包含 `integrity.json` 且未声明 `artifacts.integrity_file` 的旧运行虽可继续核对 `snapshot/*`、`input/recording.json`、`input/data.parquet` 与 `figures/*` 的哈希以及状态交叉一致性，**但无法检测事后对 `results.json` 数值字段或 `metadata.json` 文本字段的篡改**。系统会对此类旧运行设置 `integrity_manifest_present = false`、`integrity_verified = false` 并输出明确结构化告警，调用方可通过 `--require-integrity` / `require_integrity_manifest=True` 强制拒绝。
 
 ## 4. 明确列出的未验证证据（模拟不等于实测）

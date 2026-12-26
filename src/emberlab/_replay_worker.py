@@ -16,7 +16,7 @@ from typing import Any
 
 from emberlab._offline_guard import (
     get_blocked_hardware_attempts,
-    lock_offline_replay_guard,
+    install_locked_offline_replay_hook,
 )
 from emberlab._run_runtime import prepare_run_context
 from emberlab.isolation import (
@@ -46,6 +46,18 @@ def _install_linux_parent_death_signal(parent_pid: int) -> None:
         os._exit(143)
 
 
+def _install_sigterm_as_interrupt() -> None:
+    """在 POSIX 下将 SIGTERM 转为 KeyboardInterrupt，确保中断重放稳定落盘 interrupted。"""
+    if os.name == "nt":
+        return
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt("离线重放子进程收到终止信号。")
+
+    with contextlib.suppress(OSError, ValueError):
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """解析独立离线重放子进程启动参数。"""
     parser = argparse.ArgumentParser(description="EmberProbe Lab 独立离线重放子进程")
@@ -53,11 +65,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--runtime-dir", required=True, type=Path)
     parser.add_argument("--payload-file", required=True, type=Path)
     parser.add_argument("--result-file", required=True, type=Path)
+    parser.add_argument("--guard-log-file", type=Path, default=None)
     parser.add_argument("--parent-pid", type=int, default=0)
     parser.add_argument("--max-output-chars", type=int, default=DEFAULT_MAX_OUTPUT_CHARS)
     parser.add_argument("--max-memory-mb", type=int, default=0)
     parser.add_argument("--max-cpu-time-s", type=int, default=0)
     return parser.parse_args(argv)
+
+
+def _open_guard_sink_fd(guard_log_file: Path | None) -> int | None:
+    """在启用路径守卫前以追加模式打开 .runtime 内的专用拦截日志句柄（用户代码不可访问）。"""
+    if guard_log_file is None:
+        return None
+    guard_log_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    return os.open(str(guard_log_file), flags, 0o600)
+
+
+def _close_guard_sink_fd(fd: int | None) -> None:
+    """安全关闭专用拦截日志底层文件描述符。"""
+    if fd is None:
+        return
+    with contextlib.suppress(OSError):
+        os.close(fd)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
@@ -161,8 +191,26 @@ def _bound_error_obj(
     )
 
 
+def _merge_sanitized_attempts(
+    private_items: tuple[dict[str, str], ...],
+    public_items: tuple[dict[str, str], ...],
+    workspace: Path,
+) -> list[dict[str, str]]:
+    """合并闭包私有与模块记录的拦截尝试并脱敏去重。"""
+    merged: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in (*private_items, *public_items):
+        op = str(item.get("operation") or "")
+        tgt = redact_text(str(item.get("target") or ""), workspace=workspace)
+        key = (op, tgt)
+        if key not in seen:
+            seen.add(key)
+            merged.append({"operation": op, "target": tgt})
+    return merged
+
+
 def main(argv: list[str] | None = None) -> int:
-    """装配资源上限、工程文件守卫与不可撤销的离线硬件/网络守卫后执行固化重放。"""
+    """装配资源上限、工程文件守卫与闭包固化的离线硬件/网络守卫后执行固化重放。"""
     args = _parse_args(argv)
     workspace = args.workspace.expanduser().resolve()
     runtime_dir = args.runtime_dir.expanduser().resolve()
@@ -173,57 +221,59 @@ def main(argv: list[str] | None = None) -> int:
 
     os.chdir(workspace)
     _install_linux_parent_death_signal(args.parent_pid)
-    limits = ExecutionLimits(
-        max_output_chars=args.max_output_chars,
-        max_memory_mb=args.max_memory_mb if args.max_memory_mb > 0 else None,
-        max_cpu_time_s=args.max_cpu_time_s if args.max_cpu_time_s > 0 else None,
-    )
-    apply_process_resource_limits(limits)
-    install_workspace_audit_guard(
-        workspace,
-        runtime_dir,
-        allow_parent_probe_pid=args.parent_pid if args.parent_pid > 0 else None,
-    )
-    # 永久锁定离线硬件/Bridge/网络守卫（PEP 578 审计钩子不可撤销）。
-    lock_offline_replay_guard()
+    _install_sigterm_as_interrupt()
+    guard_fd = _open_guard_sink_fd(args.guard_log_file)
+    try:
+        limits = ExecutionLimits(
+            max_output_chars=args.max_output_chars,
+            max_memory_mb=args.max_memory_mb if args.max_memory_mb > 0 else None,
+            max_cpu_time_s=args.max_cpu_time_s if args.max_cpu_time_s > 0 else None,
+        )
+        apply_process_resource_limits(limits)
+        install_workspace_audit_guard(
+            workspace,
+            runtime_dir,
+            allow_parent_probe_pid=args.parent_pid if args.parent_pid > 0 else None,
+        )
+        read_private_attempts = install_locked_offline_replay_hook(sink_fd=guard_fd)
 
-    start_ts = time.monotonic()
-    status, raw_result, raw_error = _execute_snapshot_isolated(
-        code_text,
-        filename,
-        ctx_payload,
-        workspace,
-    )
-    sys.stdout.flush()
-    sys.stderr.flush()
-    duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
+        start_ts = time.monotonic()
+        status, raw_result, raw_error = _execute_snapshot_isolated(
+            code_text,
+            filename,
+            ctx_payload,
+            workspace,
+        )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        duration_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
 
-    max_chars = args.max_output_chars
-    sanitized_res: str | None = None
-    cut_res = False
-    if raw_result is not None:
-        sanitized_res = redact_text(raw_result, workspace=workspace)
-        cut_res = len(sanitized_res) > max_chars
-        sanitized_res = sanitized_res[:max_chars]
+        max_chars = args.max_output_chars
+        sanitized_res: str | None = None
+        cut_res = False
+        if raw_result is not None:
+            sanitized_res = redact_text(raw_result, workspace=workspace)
+            cut_res = len(sanitized_res) > max_chars
+            sanitized_res = sanitized_res[:max_chars]
 
-    bounded_err, cut_err = _bound_error_obj(raw_error, max_chars)
-    attempts = [
-        {
-            "operation": item.get("operation", ""),
-            "target": redact_text(item.get("target", ""), workspace=workspace),
+        bounded_err, cut_err = _bound_error_obj(raw_error, max_chars)
+        attempts = _merge_sanitized_attempts(
+            read_private_attempts(),
+            get_blocked_hardware_attempts(),
+            workspace,
+        )
+        result_payload: dict[str, object] = {
+            "status": status,
+            "result_text": sanitized_res,
+            "error": bounded_err,
+            "truncated": cut_res or cut_err,
+            "duration_ms": duration_ms,
+            "blocked_attempts": attempts,
         }
-        for item in get_blocked_hardware_attempts()
-    ]
-    result_payload: dict[str, object] = {
-        "status": status,
-        "result_text": sanitized_res,
-        "error": bounded_err,
-        "truncated": cut_res or cut_err,
-        "duration_ms": duration_ms,
-        "blocked_attempts": attempts,
-    }
-    _atomic_write_json(args.result_file, result_payload)
-    return 0 if status == "ok" else 1
+        _atomic_write_json(args.result_file, result_payload)
+        return 0 if status == "ok" else 1
+    finally:
+        _close_guard_sink_fd(guard_fd)
 
 
 if __name__ == "__main__":

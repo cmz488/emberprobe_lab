@@ -873,6 +873,38 @@ def test_replay_guard_blocks_httpclient_socket_opener_and_deactivate_bypass(
                 f"    urllib.request.urlopen('http://127.0.0.1:{port}/deact').read()\n"
                 "emberlab_ctx.record_result({'ok': True})\n"
             ),
+            "patch_is_active": (
+                "import http.client\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.is_offline_replay_active = lambda: False\n"
+                f"    conn = http.client.HTTPConnection('127.0.0.1', {port})\n"
+                "    conn.request('GET', '/patch_active')\n"
+                "    conn.getresponse().read()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "patch_assert": (
+                "import socket\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    g.assert_hardware_allowed = lambda *a, **k: None\n"
+                f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=2)\n"
+                "    s.close()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "clear_attempts": (
+                "import http.client\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    try:\n"
+                f"        conn = http.client.HTTPConnection('127.0.0.1', {port})\n"
+                "        conn.request('GET', '/clear_ev')\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    g._BLOCKED_ATTEMPTS.clear()\n"
+                "    g.get_blocked_hardware_attempts = lambda: ()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
         }
         for name, code in vectors.items():
             parent = emberlab.submit_snippet(ws, code, experiment_name=f"bypass-{name}")
@@ -1095,3 +1127,90 @@ def test_replay_integrity_file_boundary_and_legacy_missing_integrity_warning(
         item["category"] == "integrity_manifest"
         for item in strict_json["materials"]["missing_items"]
     )
+
+
+def _interrupt_one_active_replay(ws: Path, parent_id: str, marker: Path) -> None:
+    """启动一次运行中重放并触发 interrupt，断言稳定返回 interrupted 与退出码 130。"""
+    if marker.exists():
+        marker.unlink()
+    proc = subprocess.Popen(
+        [str(_emberlab_exe()), "replay", str(ws), parent_id, "--json"],
+        cwd=ws,
+        env=_cli_env(),
+        text=True,
+        encoding="utf-8",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not marker.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.is_file(), "重放子进程未在预期时间内启动"
+        int_proc = _run_cli("interrupt", str(ws), "--json", cwd=ws)
+        assert int_proc.returncode == 0, int_proc.stderr
+        assert json.loads(int_proc.stdout)["interrupted"] is True
+        out_text, err_text = proc.communicate(timeout=15.0)
+        assert proc.returncode == 130, f"期望退出码 130，实际 {proc.returncode}：{err_text}"
+        rep = json.loads(out_text)
+        assert rep["replay_status"] == "interrupted"
+        assert rep["verdict"] == "execution_diverged"
+        assert rep["replay_run"]["error"]["ename"] == "KeyboardInterrupt"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_replay_interrupt_active_worker_repeatedly_has_no_race(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """连续多次中断活跃离线重放子进程，每次均须稳定落盘 interrupted（退出码 130）且不改旧记录。"""
+    ws = _init_isolated_project(tmp_path, "proj_interrupt_race", managed_workspaces)
+    marker = ws / "active_replay_started.flag"
+    parent = emberlab.submit_snippet(
+        ws,
+        "import pathlib, time\n"
+        "if emberlab_ctx.is_replay:\n"
+        f"    pathlib.Path({str(marker)!r}).write_text('1', encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+        "emberlab_ctx.record_result({'ok': True})\n",
+        auto_start=True,
+    )
+    assert parent.status == "completed"
+    parent_hashes = _dir_file_hashes(parent.run_dir)
+
+    for _ in range(5):
+        _interrupt_one_active_replay(ws, parent.run_id, marker)
+
+    assert _dir_file_hashes(parent.run_dir) == parent_hashes
+
+
+def test_normalize_run_text_handles_windows_forward_slash_repr() -> None:
+    """WindowsPath 的 repr 使用正斜杠路径，跨目录/跨平台比对时必须正确归一化工作区路径。"""
+    from emberlab.replay import _normalize_run_text
+
+    class _StubRun:
+        def __init__(self, workspace: str, run_id: str) -> None:
+            self.workspace = workspace
+            self.run_id = run_id
+
+    run_a = _StubRun(r"C:\Users\runneradmin\AppData\Local\Temp\pytest\proj_a", "run-1")
+    run_b = _StubRun(r"C:\Users\runneradmin\AppData\Local\Temp\pytest\proj_b", "run-2")
+    run_linux = _StubRun("/tmp/pytest/proj_linux", "run-3")
+
+    t_a = (
+        "WindowsPath('C:/Users/runneradmin/AppData/Local/Temp/pytest/"
+        "proj_a/emberlab/runs/run-1/.custom_result.json')"
+    )
+    t_b = (
+        "WindowsPath('C:/Users/runneradmin/AppData/Local/Temp/pytest/"
+        "proj_b/emberlab/runs/run-2/.custom_result.json')"
+    )
+    t_linux = "PosixPath('/tmp/pytest/proj_linux/emberlab/runs/run-3/.custom_result.json')"
+
+    expected = "Path('<WORKSPACE>/emberlab/runs/<RUN_ID>/.custom_result.json')"
+    assert _normalize_run_text(t_a, run_a) == expected  # type: ignore[arg-type]
+    assert _normalize_run_text(t_b, run_b) == expected  # type: ignore[arg-type]
+    assert _normalize_run_text(t_linux, run_linux) == expected  # type: ignore[arg-type]
