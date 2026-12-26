@@ -19,6 +19,7 @@ from pathlib import Path
 from emberlab.kernel_backend import write_private_json_atomic
 
 INTERRUPT_FILE_ENV = "EMBERLAB_INTERRUPT_FILE"
+LAUNCHER_ACTIVE_ENV = "EMBERLAB_KERNEL_LAUNCHER"
 
 _WAKE_EVENT = threading.Event()
 _ORIG_SLEEP: Callable[[float], None] = time.sleep
@@ -134,6 +135,7 @@ def start_local_interrupt_listener(
 
 def main() -> None:
     """对齐 ipykernel_launcher 路径清理规则，按需安装中断桥与本地中断监听后启动内核。"""
+    os.environ[LAUNCHER_ACTIVE_ENV] = "1"
     if sys.path and (sys.path[0] == "" or Path(sys.path[0]) == Path.cwd()):
         del sys.path[0]
     if sys.platform == "win32":

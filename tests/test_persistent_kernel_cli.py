@@ -156,6 +156,28 @@ def test_cli_manual_start_status_stop_lifecycle_and_idempotency(
     assert start_json["backend_id"] in status_text.stdout
     assert secret_token not in status_text.stdout
 
+    launcher_check = _run_cli(
+        "connect",
+        str(ws),
+        "-c",
+        (
+            "import os, sys, time; "
+            "print(os.environ.get('EMBERLAB_KERNEL_LAUNCHER'), "
+            "time.sleep.__module__, "
+            "any('HistoryManager.enabled=False' in a for a in sys.argv))"
+        ),
+        "--json",
+        cwd=ws,
+    )
+    assert launcher_check.returncode == 0, launcher_check.stderr
+    launcher_out = json.loads(launcher_check.stdout)["stdout"].strip().split()
+    assert launcher_out[0] == "1"
+    if sys.platform == "win32":
+        assert launcher_out[1] == "emberlab._kernel_launcher"
+    assert launcher_out[2] == "True"
+    interrupt_file = runtime_dir_path(ws) / f"interrupt-{start_json['kernel_id']}.json"
+    assert interrupt_file.is_file()
+
     doctor_proc = _run_cli("doctor", str(ws), "--json", cwd=ws)
     assert doctor_proc.returncode == 0
     assert json.loads(doctor_proc.stdout)["offline_ready"] is True
@@ -169,6 +191,7 @@ def test_cli_manual_start_status_stop_lifecycle_and_idempotency(
     assert stop_json["previous_backend_id"] == start_json["backend_id"]
     assert "交互变量不再保留" in stop_json["impact_summary"]
     assert not state_file.exists()
+    assert not interrupt_file.exists()
 
     stopped_again = _run_cli("stop", str(ws), "--json", cwd=ws)
     assert stopped_again.returncode == 0

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from jupyter_client import BlockingKernelClient, KernelManager
+from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
 
 from emberlab._kernel_launcher import INTERRUPT_FILE_ENV
 from emberlab.kernel_backend import (
@@ -46,6 +47,23 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 class KernelBusyTimeoutError(RuntimeError):
     """排队等待前台执行锁超出本次请求期限时抛出，确保过期请求不被执行。"""
+
+
+class _EmberLabKernelSpecManager(KernelSpecManager):
+    """返回内置受控 KernelSpec，确保 KernelManager 始终通过 emberlab._kernel_launcher 启动。"""
+
+    def __init__(self, argv: list[str]) -> None:
+        super().__init__()
+        self._emberlab_argv = list(argv)
+
+    def get_kernel_spec(self, kernel_name: str) -> KernelSpec:
+        """忽略宿主全局 kernelspec，固定返回指向当前解释器与受控启动器的规格。"""
+        return KernelSpec(
+            argv=list(self._emberlab_argv),
+            display_name="EmberProbe Lab Python",
+            language="python",
+            interrupt_mode="signal",
+        )
 
 
 def _utc_now_iso() -> str:
@@ -351,8 +369,7 @@ class ProjectKernelBackend:
         env = _build_isolated_kernel_env(self.runtime_dir)
         env[INTERRUPT_FILE_ENV] = str(interrupt_file)
 
-        km = KernelManager(connection_file=str(conn_file))
-        km.kernel_cmd = [
+        kernel_argv = [
             sys.executable,
             "-m",
             "emberlab._kernel_launcher",
@@ -361,6 +378,10 @@ class ProjectKernelBackend:
             "--HistoryManager.enabled=False",
             "--HistoryManager.hist_file=:memory:",
         ]
+        km = KernelManager(
+            connection_file=str(conn_file),
+            kernel_spec_manager=_EmberLabKernelSpecManager(kernel_argv),
+        )
         log_fp = open(self.runtime_dir / KERNEL_LOG_FILENAME, "ab")
         try:
             km.start_kernel(cwd=str(self.workspace), env=env, stdout=log_fp, stderr=log_fp)
