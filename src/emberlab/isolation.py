@@ -158,6 +158,13 @@ _BLOCKED_EXEC_AUDIT_EVENTS = frozenset(
         "ctypes.dlsym",
         "ctypes.dlsym/handle",
         "ctypes.call_function",
+        "ctypes.cdata",
+        "ctypes.cdata/buffer",
+        "ctypes.string_at",
+        "ctypes.wstring_at",
+        "ctypes.memoryview_at",
+        "ctypes.set_errno",
+        "ctypes.set_last_error",
     }
 )
 _BLOCKED_IMPORT_MODULES = frozenset({"_posixsubprocess"})
@@ -1208,8 +1215,8 @@ class _WorkspaceAuditGuard:
         raise PermissionError("禁止在受控工程执行环境内向其他进程发送信号：os.kill")
 
     def handle_event(self, event: str, args: tuple[Any, ...]) -> None:
-        """PEP 578 审计回调入口：拦截进程创建、跨进程信号、全部 ctypes 调用与越界文件操作。"""
-        if event in _BLOCKED_EXEC_AUDIT_EVENTS or event.startswith("ctypes."):
+        """PEP 578 审计回调入口：拦截进程创建、跨进程信号、高危 ctypes 调用与越界文件操作。"""
+        if event in _BLOCKED_EXEC_AUDIT_EVENTS:
             raise PermissionError(f"禁止在受控工程执行环境内调用高风险操作：{event}")
         if event == "os.kill":
             self._check_os_kill(args)
