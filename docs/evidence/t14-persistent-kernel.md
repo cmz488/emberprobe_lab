@@ -7,7 +7,9 @@
 - 本地实测环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `ipykernel 7.4.0` / `jupyter-client 8.10.0` / `uv` 锁定环境
 - 跨平台 CI 验证：GitHub Actions `.github/workflows/ci.yml`
   - `ubuntu-latest` 与 `windows-latest` 实跑全量 `ruff check .`、`pytest`（合并 T13 后共 `295 passed, 3 skipped`，含 `tests/test_persistent_kernel_cli.py` 全部 10 项测试）与 `scripts/smoke_install_and_doctor.py`；
-  - Windows + Linux 双平台实测通过记录：Run [`51881914209`](https://github.com/cmz488/emberprobe_lab/actions/runs/51881914209)（`windows-latest` Job [`160403000790`](https://github.com/cmz488/emberprobe_lab/actions/runs/51881914209/job/160403000790)、`ubuntu-latest` Job [`160403000999`](https://github.com/cmz488/emberprobe_lab/actions/runs/51881914209/job/160403000999)，commit `0e0ce8c04e1ddcfb4ad29e2514765afc457a414b`）。
+  - Windows + Linux 双平台实测通过记录（commit `994b87262500fb1b5b450fb64f543040c58f0095`，4/4 全部通过）：
+    - `push` Run [`51882727282`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882727282)（`ubuntu-latest` Job [`160405654567`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882727282/job/160405654567)、`windows-latest` Job [`160405654939`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882727282/job/160405654939)）；
+    - `pull_request` Run [`51882731711`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882731711)（`windows-latest` Job [`160405668149`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882731711/job/160405668149)、`ubuntu-latest` Job [`160405668410`](https://github.com/cmz488/emberprobe_lab/actions/runs/51882731711/job/160405668410)）。
 - 测试入口：`tests/test_persistent_kernel_cli.py`（全部通过真实独立 `emberlab` 子进程与隔离测试工程执行，非进程内 mock 替代）
 
 | 验收条目 | 真实 CLI 实测覆盖内容 | 平台与结果 |

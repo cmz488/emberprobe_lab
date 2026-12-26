@@ -1,4 +1,4 @@
-"""EmberProbe Lab 持久化 Kernel 启动入口（含跨平台本地回环中断通道与 Windows 休眠唤醒）。"""
+"""EmberProbe Lab 持久化 Kernel 启动入口（含仅在 Windows 启用的本地回环中断通道与休眠唤醒）。"""
 
 from __future__ import annotations
 
