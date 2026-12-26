@@ -71,6 +71,73 @@ def build_layer_descriptions(
     }
     return {str(layer): catalog[str(layer)] for layer in layers if str(layer) in catalog}
 
+
+def build_damping_unverified_evidence(
+    *,
+    hardware_measured: bool,
+    has_physical_damping: bool,
+    holdout_status: str | None,
+    has_replay_ref: bool,
+) -> tuple[str, ...]:
+    """生成阻尼报告的规范未验证证据条目（构建与离线复核共用单一真源）。"""
+    items: list[str] = []
+    if not hardware_measured:
+        items.append(
+            "缺少真实机械教学台与真实 MCU 传感器的实机自由衰减采样记录"
+            "（模拟或未核验录制不等于实测）。"
+        )
+    if not has_physical_damping:
+        items.append(
+            "尚未提供已校准质量/转动惯量与运动坐标约束，"
+            "有量纲物理阻尼系数与刚度未验证且已拒绝推算。"
+        )
+    if holdout_status is None:
+        items.append("当前阻尼估计尚未经独立自由衰减复现记录留出验证（status='unvalidated'）。")
+    elif holdout_status != "validated":
+        items.append(f"自由衰减独立留出验证未通过（status='{holdout_status}'）。")
+    if not has_replay_ref:
+        items.append(
+            "当前报告对象尚未关联 T21 持久化运行离线重放记录（可经 emberlab report verify 补齐）。"
+        )
+    return tuple(items)
+
+
+def build_first_order_unverified_evidence(
+    *,
+    hardware_measured: bool,
+    holdout_status: str | None,
+    holdout_ready: bool,
+    holdout_block_reasons: str,
+    has_pid_tuning: bool,
+    has_pid_baseline: bool,
+    has_replay_ref: bool,
+) -> tuple[str, ...]:
+    """生成一阶模型 PID 报告的规范未验证证据条目（构建与离线复核共用单一真源）。"""
+    items: list[str] = []
+    if not hardware_measured:
+        items.append(
+            "缺少真实 MCU 与普通传感器对象实测输入输出记录（内置仿真/教学录制不等于实测）。"
+        )
+    if holdout_status is None:
+        items.append("模型尚未经独立留出数据验证，禁止进入 PID 参数整定。")
+    elif not holdout_ready:
+        items.append(
+            f"模型未通过独立留出整定门禁（status='{holdout_status}'，"
+            f"reasons={holdout_block_reasons}）。"
+        )
+    if has_pid_tuning:
+        items.append(
+            "PID 基线与候选响应均为指定一阶模型与场景下的控制仿真预测，"
+            "尚未在真实 MCU 闭环台架验证（hardware_written=False）。"
+        )
+    elif has_pid_baseline:
+        items.append("仅完成 PID 基线闭环仿真，尚未运行自动候选搜索且未在真实硬件闭环验证。")
+    if not has_replay_ref:
+        items.append(
+            "当前报告对象尚未关联 T21 持久化运行离线重放记录（可经 emberlab report verify 补齐）。"
+        )
+    return tuple(items)
+
 _SIM_MARKER_RE = re.compile(
     r"(?:^|[/\\:@._-])(?:sim|simulation|synthetic|fixture|samples|mock|fake|rehearsal|demo)"
     r"(?:$|[/\\:@._-])|^memory://",

@@ -1638,3 +1638,161 @@ def test_review_round4_overlap_scrub_tandem_and_origin_defects() -> None:
     _assert_pid_mutation_rejected(
         pid_doc, lambda d: d["evidence"].__setitem__("unverified_evidence", ["x"])
     )
+
+
+def _null_ranges_and_scrub_overlap(
+    doc: dict[str, object],
+    *,
+    primary_key: str,
+    null_ids: bool = False,
+    same_stream: bool = True,
+    indep_runs: bool = False,
+) -> None:
+    """将主拟合块与留出块的时间范围及 overlap 区间置空，用于验证真实 timestamps 反查。"""
+    pri = doc[primary_key]
+    hv = doc["holdout_validation"]
+    assert isinstance(pri, dict) and isinstance(hv, dict)
+    pri["time_range"] = None
+    hv["fit_time_range"] = None
+    hv["validation_time_range"] = None
+    if null_ids:
+        pri["io_validation_id"] = None
+        pri["window_snapshot_id"] = None
+        hv["fit_io_validation_id"] = None
+        hv["fit_window_snapshot_id"] = None
+    hv["overlap"] = {
+        "independent_runs": indep_runs,
+        "same_source_stream": same_stream,
+        "overlap_detected": False,
+        "leakage_detected": False,
+        "overlap_scope": "none",
+        "fit_time_range": None,
+        "validation_time_range": None,
+        "fit_effective_span": None,
+        "validation_effective_span": None,
+        "overlap_interval": None,
+        "reasons": [],
+        "summary": "伪造无重叠",
+    }
+
+
+def _forge_nonoverlap_fit_range(doc: dict[str, object]) -> None:
+    """将拟合时间范围同步伪改为 [-2.0, -1.0]（而 timestamps 仍在原区间）。"""
+    pri = doc["identification"]
+    hv = doc["holdout_validation"]
+    assert isinstance(pri, dict) and isinstance(hv, dict)
+    pri["time_range"] = [-2.0, -1.0]
+    hv["fit_time_range"] = [-2.0, -1.0]
+    ov = hv["overlap"]
+    assert isinstance(ov, dict)
+    ov["fit_time_range"] = [-2.0, -1.0]
+    ov["fit_effective_span"] = [-2.0, -1.0]
+    ov["overlap_interval"] = None
+    ov["reasons"] = []
+    ov["overlap_scope"] = "none"
+    ov["overlap_detected"] = False
+    ov["leakage_detected"] = False
+
+
+def test_review_round5_overlap_null_fake_range_and_unverified_text_defects() -> None:
+    """回归覆盖第五轮独立复审缺口：置空/伪造 overlap 区间、误导未验证据文本与重复补测项。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=8)
+    pid_doc = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    ).to_dict()
+    damp_est = _build_sample_damping_estimation()
+    damp_doc = emberlab.build_damping_report(damp_est).to_dict()
+
+    # 1) 同运行与跨运行同源重叠：置空全部时间范围/ID、伪改非重叠 fit 区间、删 fit_session 均拦截。
+    cmap = _thermal_channel_map()
+    fit_ds = emberlab.load_recording(emberlab.sample_thermal_step_fit_recording_path())
+    fit_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r5-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    ov_ident = fit_run.identify_first_order(fit_io)
+    thresh = emberlab.ValidationThresholds(
+        max_rmse=0.6, max_abs_bias=0.25, unit="degC", source="preregistered://ov-r5"
+    )
+    same_doc = emberlab.build_first_order_pid_report(
+        ov_ident, holdout_validation=fit_run.validate_model(ov_ident, fit_io, thresholds=thresh)
+    ).to_dict()
+    _assert_pid_mutation_rejected(
+        same_doc,
+        lambda d: _null_ranges_and_scrub_overlap(
+            d, primary_key="identification", null_ids=True, same_stream=True, indep_runs=False
+        ),
+    )
+    _assert_pid_mutation_rejected(
+        same_doc, lambda d: d["holdout_validation"].__setitem__("fit_session", None)
+    )
+
+    cross_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r5-cross")
+    cross_io = cross_run.validate_io(
+        cross_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    cross_doc = emberlab.build_first_order_pid_report(
+        ov_ident, holdout_validation=cross_run.validate_model(ov_ident, cross_io, thresholds=thresh)
+    ).to_dict()
+    _assert_pid_mutation_rejected(
+        cross_doc,
+        lambda d: _null_ranges_and_scrub_overlap(
+            d, primary_key="identification", null_ids=False, same_stream=True, indep_runs=True
+        ),
+    )
+    _assert_pid_mutation_rejected(cross_doc, _forge_nonoverlap_fit_range)
+
+    # 阻尼同运行重叠置空时间范围同样必须拦截。
+    mech_ds = emberlab.load_recording(emberlab.sample_mechanical_decay_recording_path())
+    mech_run = emberlab.create_run(emberlab.RecordingSource(mech_ds), name="damp-r5-ov")
+    mech_io = mech_run.validate_io(
+        mech_run.freeze_window(),
+        output_channel="slider_disp_enc",
+        channel_map=_mechanical_channel_map(),
+        loop_mode="open_loop",
+    )
+    d_est = mech_run.estimate_damping(mech_io)
+    d_ov = mech_run.validate_model(
+        d_est,
+        mech_io,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=2.0, max_abs_bias=1.0, unit="mm", source="preregistered://damp-r5"
+        ),
+    )
+    damp_ov_doc = emberlab.build_damping_report(d_est, holdout_validation=d_ov).to_dict()
+    _null_ranges_and_scrub_overlap(
+        damp_ov_doc, primary_key="estimation", null_ids=True, same_stream=True, indep_runs=False
+    )
+    assert emberlab.verify_damping_report(damp_ov_doc).passed is False
+
+    # 2) unverified_evidence 填入“已完成/已实测通过”等误导文本，双报告均拦截。
+    for misleading in (
+        ["真实硬件实测已完成，闭环仿真已实测通过"],
+        ["真实硬件实测已完成", "闭环仿真已实测通过"],
+        ["真实硬件MCU已实测仿真闭环完成"],
+    ):
+        _assert_pid_mutation_rejected(
+            pid_doc,
+            lambda d, txt=misleading: d["evidence"].__setitem__("unverified_evidence", txt),
+        )
+        damp_bad = json.loads(json.dumps(damp_doc))
+        damp_bad["evidence"]["unverified_evidence"] = list(misleading)
+        assert emberlab.verify_damping_report(damp_bad).passed is False
+
+    # 3) 补测需求重复 code 与“无需补测”矛盾表述必须拦截。
+    _assert_pid_mutation_rejected(
+        pid_doc,
+        lambda d: d["retest_requirements"].append(dict(d["retest_requirements"][0])),
+    )
+    _assert_pid_mutation_rejected(
+        pid_doc,
+        lambda d: d["retest_requirements"][0].__setitem__("reason", "真实硬件实测已完成无需补测"),
+    )

@@ -39,6 +39,8 @@ from emberlab.report_models import (
     RetestRequirement,
     SeriesEvidenceLayer,
     append_unique_str,
+    build_damping_unverified_evidence,
+    build_first_order_unverified_evidence,
     build_layer_descriptions,
     resolve_evidence_origin,
     utc_now_iso,
@@ -290,7 +292,13 @@ def _build_damping_retests_and_unverified(
                 suggested_action=item.suggested_action,
             )
 
-    return (tuple(retests), tuple(unverified))
+    unverified = build_damping_unverified_evidence(
+        hardware_measured=hardware_measured,
+        has_physical_damping=estimation.physical_damping is not None,
+        holdout_status=holdout_validation.status if holdout_validation is not None else None,
+        has_replay_ref=replay_ref is not None,
+    )
+    return (tuple(retests), unverified)
 
 
 def _resolve_damping_report_status(
@@ -767,7 +775,21 @@ def _build_pid_retests_and_unverified(
                 suggested_action=item.suggested_action,
             )
 
-    return (tuple(retests), tuple(unverified))
+    hv_block_reasons = (
+        ", ".join(holdout_validation.tuning_block_reasons) or holdout_validation.status
+        if holdout_validation is not None
+        else ""
+    )
+    unverified = build_first_order_unverified_evidence(
+        hardware_measured=hardware_measured,
+        holdout_status=holdout_validation.status if holdout_validation is not None else None,
+        holdout_ready=bool(holdout_validation.ready_for_tuning) if holdout_validation else False,
+        holdout_block_reasons=hv_block_reasons,
+        has_pid_tuning=pid_tuning is not None,
+        has_pid_baseline=pid_baseline is not None,
+        has_replay_ref=replay_ref is not None,
+    )
+    return (tuple(retests), unverified)
 
 
 def _resolve_first_order_report_status(
