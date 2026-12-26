@@ -18,6 +18,16 @@ from typing import Any, Literal
 
 from emberlab.bridge import _is_pid_alive
 from emberlab.doctor import _check_project
+from emberlab.isolation import (
+    AuditEvent,
+    BoundaryViolationError,
+    KernelBackendError,
+    ProjectAuthorizationError,
+    ResourceLimitError,
+    build_sanitized_kernel_env,
+    load_execution_policy,
+    read_audit_events,
+)
 from emberlab.project import PROJECT_DIR_NAME
 
 BACKEND_STATE_SCHEMA_VERSION = 1
@@ -42,25 +52,32 @@ BACKEND_ID_HEADER = "X-EmberLab-Backend-Id"
 BackendState = Literal["running", "stopped", "stale"]
 KernelState = Literal["idle", "busy", "restarting", "stopped", "dead"]
 ExecutionStatus = Literal["ok", "error", "interrupted", "timeout"]
+TaskAction = Literal["pause", "resume", "stop"]
 
-
-class KernelBackendError(RuntimeError):
-    """工程后端与持久化 Kernel 操作异常基类。"""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str = "BACKEND_ERROR",
-        details: Mapping[str, object] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details: dict[str, object] = dict(details) if details is not None else {}
-
-
-class ProjectAuthorizationError(KernelBackendError):
-    """目标目录未初始化、配置非法或存在跨工程越界时抛出。"""
+_BOUNDARY_ERROR_CODES = frozenset(
+    {
+        "SCRIPT_OUTSIDE_WORKSPACE",
+        "SCRIPT_OUTSIDE_ALLOWED_DIR",
+        "SCRIPT_INVALID_TARGET",
+        "SYMLINK_ESCAPE_REJECTED",
+        "RESTRICTED_PATH_REJECTED",
+        "ARTIFACT_OUTSIDE_RUNS_DIR",
+        "ARTIFACT_NOT_FOUND",
+        "PATH_OUTSIDE_WORKSPACE",
+        "PATH_CONFIG_OUTSIDE_PROJECT",
+        "INVALID_PATH",
+        "INVALID_PATH_CONFIG",
+        "PROJECT_SYMLINK_REJECTED",
+        "FILE_NOT_FOUND",
+    }
+)
+_RESOURCE_ERROR_CODES = frozenset(
+    {
+        "RESOURCE_LIMIT_EXCEEDED",
+        "BODY_TOO_LARGE",
+        "INVALID_LIMIT_CONFIG",
+    }
+)
 
 
 class BackendNotRunningError(KernelBackendError):
@@ -112,6 +129,8 @@ class BackendStatus:
     kernel_generation: int = 0
     execution_count: int = 0
     active_execution_id: str | None = None
+    active_task_count: int = 0
+    policy_summary: dict[str, object] = field(default_factory=dict)
     started_at: str | None = None
     kernel_started_at: str | None = None
     already_running: bool = False
@@ -134,6 +153,8 @@ class BackendStatus:
             "kernel_generation": self.kernel_generation,
             "execution_count": self.execution_count,
             "active_execution_id": self.active_execution_id,
+            "active_task_count": self.active_task_count,
+            "policy_summary": dict(self.policy_summary),
             "started_at": self.started_at,
             "kernel_started_at": self.kernel_started_at,
             "already_running": self.already_running,
@@ -175,6 +196,8 @@ class KernelExecutionResult:
     kernel_generation: int
     duration_ms: float
     truncated: bool = False
+    script_path: str | None = None
+    artifact_path: str | None = None
     summary: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -191,7 +214,71 @@ class KernelExecutionResult:
             "kernel_generation": self.kernel_generation,
             "duration_ms": self.duration_ms,
             "truncated": self.truncated,
+            "script_path": self.script_path,
+            "artifact_path": self.artifact_path,
             "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class IsolatedTaskInfo:
+    """归属单个授权工程的隔离后台任务状态与脱敏结果快照。"""
+
+    task_id: str
+    backend_id: str
+    workspace: Path
+    project_name: str
+    kind: str
+    script_path: str | None
+    artifact_path: str
+    pid: int
+    status: str
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    exit_code: int | None = None
+    result: dict[str, object] | None = None
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的字典。"""
+        return {
+            "task_id": self.task_id,
+            "backend_id": self.backend_id,
+            "workspace": str(self.workspace),
+            "project_name": self.project_name,
+            "kind": self.kind,
+            "script_path": self.script_path,
+            "artifact_path": self.artifact_path,
+            "pid": self.pid,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+            "exit_code": self.exit_code,
+            "result": dict(self.result) if self.result is not None else None,
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class ArtifactReadResult:
+    """只读获取的工程受控产物内容。"""
+
+    workspace: Path
+    backend_id: str
+    artifact_path: str
+    size_bytes: int
+    content: str
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为可 JSON 序列化的字典。"""
+        return {
+            "workspace": str(self.workspace),
+            "backend_id": self.backend_id,
+            "artifact_path": self.artifact_path,
+            "size_bytes": self.size_bytes,
+            "content": self.content,
         }
 
 
@@ -346,8 +433,9 @@ def validate_authorized_project(workspace: Path | str) -> tuple[Path, str]:
 
     lab_toml = project_dir / "lab.toml"
     data = tomllib.loads(lab_toml.read_text(encoding="utf-8"))
+    policy = load_execution_policy(resolved)
     project_sec = data.get("project", {})
-    name = str(project_sec.get("name") or resolved.name)
+    name = str(project_sec.get("name") or policy.project_name or resolved.name)
     return (resolved, name)
 
 
@@ -619,6 +707,10 @@ def _request_backend(
     code = str(err.get("code") or default_code) if isinstance(err, dict) else default_code
     default_msg = "工程后端返回错误"
     msg = str(err.get("message") or default_msg) if isinstance(err, dict) else default_msg
+    if code in _BOUNDARY_ERROR_CODES:
+        raise BoundaryViolationError(msg, code=code)
+    if code in _RESOURCE_ERROR_CODES or response.status_code == 413:
+        raise ResourceLimitError(msg, code=code)
     if response.status_code in (401, 403):
         raise ProjectAuthorizationError(msg, code=code)
     raise BackendOperationError(msg, code=code)
@@ -655,6 +747,10 @@ def _status_from_payload(
         execution_count=int(data.get("execution_count") or 0),
         active_execution_id=(
             str(data["active_execution_id"]) if data.get("active_execution_id") else None
+        ),
+        active_task_count=int(data.get("active_task_count") or 0),
+        policy_summary=(
+            dict(data["policy_summary"]) if isinstance(data.get("policy_summary"), dict) else {}
         ),
         started_at=str(data.get("started_at") or "") or None,
         kernel_started_at=str(data.get("kernel_started_at") or "") or None,
@@ -710,13 +806,7 @@ def _spawn_detached_backend(
         "--backend-id",
         backend_id,
     ]
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["JUPYTER_RUNTIME_DIR"] = str(runtime_dir / "jupyter_runtime")
-    env["JUPYTER_DATA_DIR"] = str(runtime_dir / "jupyter_data")
-    env["JUPYTER_CONFIG_DIR"] = str(runtime_dir / "jupyter_config")
-    env["IPYTHONDIR"] = str(runtime_dir / "ipython")
+    env = build_sanitized_kernel_env(runtime_dir)
 
     popen_kwargs: dict[str, Any] = {
         "cwd": str(workspace),
@@ -1080,6 +1170,80 @@ def restart_kernel(
     )
 
 
+def _execution_result_from_payload(data: Mapping[str, Any]) -> KernelExecutionResult:
+    """将后端执行响应字典组装为不可变 KernelExecutionResult 对象。"""
+    raw_err = data.get("error")
+    exec_error: KernelExecutionError | None = None
+    if isinstance(raw_err, dict):
+        tb_raw = raw_err.get("traceback")
+        tb_tuple = tuple(str(line) for line in tb_raw) if isinstance(tb_raw, list) else ()
+        exec_error = KernelExecutionError(
+            ename=str(raw_err.get("ename") or "Exception"),
+            evalue=str(raw_err.get("evalue") or ""),
+            traceback=tb_tuple,
+        )
+    raw_ec = data.get("execution_count")
+    return KernelExecutionResult(
+        execution_id=str(data["execution_id"]),
+        status=data["status"],
+        execution_count=int(raw_ec) if _is_strict_int(raw_ec) else None,
+        stdout=str(data.get("stdout") or ""),
+        stderr=str(data.get("stderr") or ""),
+        result_text=(str(data["result_text"]) if data.get("result_text") is not None else None),
+        error=exec_error,
+        kernel_id=str(data["kernel_id"]),
+        kernel_generation=int(data["kernel_generation"]),
+        duration_ms=float(data.get("duration_ms") or 0.0),
+        truncated=bool(data.get("truncated", False)),
+        script_path=str(data["script_path"]) if data.get("script_path") else None,
+        artifact_path=str(data["artifact_path"]) if data.get("artifact_path") else None,
+        summary=str(data.get("summary") or ""),
+    )
+
+
+def _task_info_from_payload(data: Mapping[str, Any]) -> IsolatedTaskInfo:
+    """将后端任务响应字典组装为不可变 IsolatedTaskInfo 对象。"""
+    raw_exit = data.get("exit_code")
+    raw_res = data.get("result")
+    return IsolatedTaskInfo(
+        task_id=str(data["task_id"]),
+        backend_id=str(data["backend_id"]),
+        workspace=Path(str(data["workspace"])),
+        project_name=str(data["project_name"]),
+        kind=str(data["kind"]),
+        script_path=str(data["script_path"]) if data.get("script_path") else None,
+        artifact_path=str(data["artifact_path"]),
+        pid=int(data["pid"]),
+        status=str(data["status"]),
+        created_at=str(data["created_at"]),
+        updated_at=str(data["updated_at"]),
+        finished_at=str(data["finished_at"]) if data.get("finished_at") else None,
+        exit_code=int(raw_exit) if _is_strict_int(raw_exit) else None,
+        result=dict(raw_res) if isinstance(raw_res, dict) else None,
+        summary=str(data.get("summary") or ""),
+    )
+
+
+def _audit_event_from_payload(data: Mapping[str, Any]) -> AuditEvent:
+    """将后端审计响应条目组装为不可变 AuditEvent 对象。"""
+    raw_outcome = str(data.get("outcome") or "lifecycle")
+    outcome = (
+        raw_outcome if raw_outcome in ("allowed", "rejected", "error", "lifecycle") else "lifecycle"
+    )
+    raw_details = data.get("details")
+    return AuditEvent(
+        timestamp=str(data.get("timestamp") or ""),
+        event_type=str(data.get("event_type") or ""),
+        outcome=outcome,  # type: ignore[arg-type]
+        code=str(data.get("code") or ""),
+        backend_id=str(data.get("backend_id") or ""),
+        project_name=str(data.get("project_name") or ""),
+        target=str(data.get("target") or ""),
+        summary=str(data.get("summary") or ""),
+        details=dict(raw_details) if isinstance(raw_details, dict) else {},
+    )
+
+
 class PersistentKernelClient:
     """面向单个授权工程的持久化 Kernel 客户端会话（断开不影响后端与 Kernel）。"""
 
@@ -1127,47 +1291,167 @@ class PersistentKernelClient:
         self,
         code: str,
         *,
-        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+        timeout_s: float | None = None,
+        artifact_path: Path | str | None = None,
     ) -> KernelExecutionResult:
         """在工程持久化 Kernel 中执行 Python 代码并返回结构化输出与异常。"""
         self._ensure_open()
         if not isinstance(code, str):
             raise ValueError("code 必须为字符串")
-        if timeout_s <= 0:
+        if timeout_s is not None and timeout_s <= 0:
             raise ValueError("timeout_s 必须为正数")
 
+        body: dict[str, object] = {"code": code}
+        if timeout_s is not None:
+            body["timeout_s"] = timeout_s
+        if artifact_path is not None:
+            body["artifact_path"] = str(artifact_path)
+        http_timeout = (timeout_s if timeout_s is not None else DEFAULT_EXECUTE_TIMEOUT_S) + 10.0
         data = _request_backend(
             self._record,
             "POST",
             "/v1/kernel/execute",
-            json_body={"code": code, "timeout_s": timeout_s},
-            timeout_s=timeout_s + 10.0,
+            json_body=body,
+            timeout_s=http_timeout,
         )
-        raw_err = data.get("error")
-        exec_error: KernelExecutionError | None = None
-        if isinstance(raw_err, dict):
-            tb_raw = raw_err.get("traceback")
-            tb_tuple = tuple(str(line) for line in tb_raw) if isinstance(tb_raw, list) else ()
-            exec_error = KernelExecutionError(
-                ename=str(raw_err.get("ename") or "Exception"),
-                evalue=str(raw_err.get("evalue") or ""),
-                traceback=tb_tuple,
-            )
+        return _execution_result_from_payload(data)
 
-        raw_ec = data.get("execution_count")
-        return KernelExecutionResult(
-            execution_id=str(data["execution_id"]),
-            status=data["status"],
-            execution_count=int(raw_ec) if _is_strict_int(raw_ec) else None,
-            stdout=str(data.get("stdout") or ""),
-            stderr=str(data.get("stderr") or ""),
-            result_text=(str(data["result_text"]) if data.get("result_text") is not None else None),
-            error=exec_error,
-            kernel_id=str(data["kernel_id"]),
-            kernel_generation=int(data["kernel_generation"]),
-            duration_ms=float(data.get("duration_ms") or 0.0),
-            truncated=bool(data.get("truncated", False)),
-            summary=str(data.get("summary") or ""),
+    def execute_script(
+        self,
+        script_path: Path | str,
+        *,
+        timeout_s: float | None = None,
+        artifact_path: Path | str | None = None,
+    ) -> KernelExecutionResult:
+        """校验脚本归属后在工程持久化 Kernel 中执行受控脚本文件。"""
+        self._ensure_open()
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("timeout_s 必须为正数")
+        body: dict[str, object] = {"script_path": str(script_path)}
+        if timeout_s is not None:
+            body["timeout_s"] = timeout_s
+        if artifact_path is not None:
+            body["artifact_path"] = str(artifact_path)
+        http_timeout = (timeout_s if timeout_s is not None else DEFAULT_EXECUTE_TIMEOUT_S) + 10.0
+        data = _request_backend(
+            self._record,
+            "POST",
+            "/v1/kernel/execute-script",
+            json_body=body,
+            timeout_s=http_timeout,
+        )
+        return _execution_result_from_payload(data)
+
+    def submit_task(
+        self,
+        *,
+        code: str | None = None,
+        script_path: Path | str | None = None,
+        artifact_path: Path | str | None = None,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> IsolatedTaskInfo:
+        """向当前工程提交独立隔离后台任务并返回任务快照。"""
+        self._ensure_open()
+        body: dict[str, object] = {}
+        if code is not None:
+            body["code"] = code
+        if script_path is not None:
+            body["script_path"] = str(script_path)
+        if artifact_path is not None:
+            body["artifact_path"] = str(artifact_path)
+        data = _request_backend(
+            self._record,
+            "POST",
+            "/v1/tasks",
+            json_body=body,
+            timeout_s=timeout_s,
+        )
+        return _task_info_from_payload(data)
+
+    def list_tasks(
+        self,
+        *,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> tuple[IsolatedTaskInfo, ...]:
+        """列出归属当前工程的全部隔离后台任务。"""
+        self._ensure_open()
+        data = _request_backend(self._record, "GET", "/v1/tasks", timeout_s=timeout_s)
+        raw_tasks = data.get("tasks")
+        if not isinstance(raw_tasks, list):
+            return ()
+        return tuple(_task_info_from_payload(item) for item in raw_tasks if isinstance(item, dict))
+
+    def get_task(
+        self,
+        task_id: str,
+        *,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> IsolatedTaskInfo:
+        """查询当前工程指定隔离后台任务的最新状态与结果。"""
+        self._ensure_open()
+        data = _request_backend(self._record, "GET", f"/v1/tasks/{task_id}", timeout_s=timeout_s)
+        return _task_info_from_payload(data)
+
+    def control_task(
+        self,
+        task_id: str,
+        action: TaskAction,
+        *,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> IsolatedTaskInfo:
+        """对当前工程指定任务执行暂停、恢复或停止控制。"""
+        self._ensure_open()
+        data = _request_backend(
+            self._record,
+            "POST",
+            f"/v1/tasks/{task_id}/control",
+            json_body={"action": action},
+            timeout_s=timeout_s,
+        )
+        return _task_info_from_payload(data)
+
+    def read_artifact(
+        self,
+        artifact_path: Path | str,
+        *,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> ArtifactReadResult:
+        """只读获取当前工程 runs_dir 内受控产物的脱敏内容。"""
+        self._ensure_open()
+        data = _request_backend(
+            self._record,
+            "POST",
+            "/v1/artifacts/read",
+            json_body={"artifact_path": str(artifact_path)},
+            timeout_s=timeout_s,
+        )
+        return ArtifactReadResult(
+            workspace=Path(str(data["workspace"])),
+            backend_id=str(data["backend_id"]),
+            artifact_path=str(data["artifact_path"]),
+            size_bytes=int(data["size_bytes"]),
+            content=str(data["content"]),
+        )
+
+    def audit_log(
+        self,
+        *,
+        limit: int = 100,
+        timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> tuple[AuditEvent, ...]:
+        """读取当前工程后端最近 limit 条脱敏审计事件。"""
+        self._ensure_open()
+        data = _request_backend(
+            self._record,
+            "GET",
+            f"/v1/audit?limit={int(limit)}",
+            timeout_s=timeout_s,
+        )
+        raw_events = data.get("events")
+        if not isinstance(raw_events, list):
+            return ()
+        return tuple(
+            _audit_event_from_payload(item) for item in raw_events if isinstance(item, dict)
         )
 
     def interrupt(self, *, timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> KernelInterruptResult:
@@ -1209,3 +1493,70 @@ def connect_kernel(
         start_backend(resolved, timeout_s=timeout_s)
     _ws, _name, record = _require_live_record(resolved)
     return PersistentKernelClient(resolved, project_name, record)
+
+
+def execute_project_script(
+    workspace: Path | str,
+    script_path: Path | str,
+    *,
+    timeout_s: float | None = None,
+    artifact_path: Path | str | None = None,
+    auto_start: bool = False,
+) -> KernelExecutionResult:
+    """在指定授权工程的持久化 Kernel 中校验并执行受控脚本。"""
+    with connect_kernel(workspace, auto_start=auto_start) as client:
+        return client.execute_script(script_path, timeout_s=timeout_s, artifact_path=artifact_path)
+
+
+def submit_project_task(
+    workspace: Path | str,
+    *,
+    code: str | None = None,
+    script_path: Path | str | None = None,
+    artifact_path: Path | str | None = None,
+    auto_start: bool = False,
+) -> IsolatedTaskInfo:
+    """在指定授权工程中提交隔离后台任务。"""
+    with connect_kernel(workspace, auto_start=auto_start) as client:
+        return client.submit_task(code=code, script_path=script_path, artifact_path=artifact_path)
+
+
+def list_project_tasks(workspace: Path | str) -> tuple[IsolatedTaskInfo, ...]:
+    """列出指定授权工程所属的隔离后台任务。"""
+    with connect_kernel(workspace) as client:
+        return client.list_tasks()
+
+
+def get_project_task(workspace: Path | str, task_id: str) -> IsolatedTaskInfo:
+    """查询指定授权工程的单个任务状态与结果。"""
+    with connect_kernel(workspace) as client:
+        return client.get_task(task_id)
+
+
+def control_project_task(
+    workspace: Path | str,
+    task_id: str,
+    action: TaskAction,
+) -> IsolatedTaskInfo:
+    """对指定授权工程的任务执行暂停、恢复或停止。"""
+    with connect_kernel(workspace) as client:
+        return client.control_task(task_id, action)
+
+
+def read_project_artifact(
+    workspace: Path | str,
+    artifact_path: Path | str,
+) -> ArtifactReadResult:
+    """通过工程后端只读获取受控 runs_dir 内的脱敏产物。"""
+    with connect_kernel(workspace) as client:
+        return client.read_artifact(artifact_path)
+
+
+def get_audit_log(workspace: Path | str, *, limit: int = 100) -> tuple[AuditEvent, ...]:
+    """读取指定授权工程最近 limit 条脱敏审计事件（后端离线时直接只读工程 audit.jsonl）。"""
+    resolved, project_name = validate_authorized_project(workspace)
+    record, _err = _read_backend_record(resolved)
+    if record is not None and _probe_live_backend(resolved, project_name, record) is not None:
+        with PersistentKernelClient(resolved, project_name, record) as client:
+            return client.audit_log(limit=limit)
+    return read_audit_events(resolved, limit=limit)

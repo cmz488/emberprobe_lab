@@ -16,10 +16,19 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from emberlab.isolation import (
+    ExecutionLimits,
+    apply_process_resource_limits,
+    install_workspace_audit_guard,
+)
 from emberlab.kernel_backend import write_private_json_atomic
 
 INTERRUPT_FILE_ENV = "EMBERLAB_INTERRUPT_FILE"
 LAUNCHER_ACTIVE_ENV = "EMBERLAB_KERNEL_LAUNCHER"
+WORKSPACE_BOUNDARY_ENV = "EMBERLAB_KERNEL_WORKSPACE"
+RUNTIME_BOUNDARY_ENV = "EMBERLAB_KERNEL_RUNTIME_DIR"
+LIMIT_MEMORY_MB_ENV = "EMBERLAB_LIMIT_MEMORY_MB"
+LIMIT_CPU_TIME_S_ENV = "EMBERLAB_LIMIT_CPU_TIME_S"
 
 _WAKE_EVENT = threading.Event()
 _ORIG_SLEEP: Callable[[float], None] = time.sleep
@@ -134,20 +143,54 @@ def start_local_interrupt_listener(
     return (server_sock, stop_event, port, token)
 
 
+def _parse_optional_positive_int_env(name: str) -> int | None:
+    """读取并消费正整数资源上限环境变量，无效时返回 None。"""
+    raw = os.environ.pop(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _arm_kernel_isolation(app: object) -> None:
+    """在内核初始化完成后安装路径守卫，并在事件循环启动就绪后施加进程资源上限。"""
+    ws_raw = os.environ.pop(WORKSPACE_BOUNDARY_ENV, "").strip()
+    rt_raw = os.environ.pop(RUNTIME_BOUNDARY_ENV, "").strip()
+    max_mem_mb = _parse_optional_positive_int_env(LIMIT_MEMORY_MB_ENV)
+    max_cpu_s = _parse_optional_positive_int_env(LIMIT_CPU_TIME_S_ENV)
+
+    if ws_raw and rt_raw:
+        install_workspace_audit_guard(Path(ws_raw), Path(rt_raw))
+    if max_mem_mb is None and max_cpu_s is None:
+        return
+    limits = ExecutionLimits(max_memory_mb=max_mem_mb, max_cpu_time_s=max_cpu_s)
+    io_loop = getattr(app, "io_loop", None)
+    if io_loop is not None and hasattr(io_loop, "call_later"):
+        io_loop.call_later(0.0, apply_process_resource_limits, limits)
+        return
+    apply_process_resource_limits(limits)
+
+
 def main() -> None:
-    """对齐 ipykernel_launcher 路径清理规则，在 Windows 下安装中断桥与本地中断监听后启动内核。"""
+    """对齐 ipykernel_launcher 路径清理规则，安装中断通道与工程边界守卫后启动内核。"""
     os.environ[LAUNCHER_ACTIVE_ENV] = "1"
     if sys.path and (sys.path[0] == "" or Path(sys.path[0]) == Path.cwd()):
         del sys.path[0]
     if sys.platform == "win32":
         install_windows_interrupt_bridge()
-        interrupt_file = os.environ.get(INTERRUPT_FILE_ENV, "").strip()
+        interrupt_file = os.environ.pop(INTERRUPT_FILE_ENV, "").strip()
         if interrupt_file:
             start_local_interrupt_listener(Path(interrupt_file))
 
-    from ipykernel import kernelapp as app
+    from ipykernel.kernelapp import IPKernelApp
 
-    app.launch_new_instance()
+    app = IPKernelApp.instance()
+    app.initialize()
+    _arm_kernel_isolation(app)
+    app.start()
 
 
 if __name__ == "__main__":

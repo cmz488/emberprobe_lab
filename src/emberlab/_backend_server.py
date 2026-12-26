@@ -13,10 +13,13 @@ import re
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,14 +29,32 @@ from typing import Any, BinaryIO
 from jupyter_client import BlockingKernelClient, KernelManager
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
 
-from emberlab._kernel_launcher import INTERRUPT_FILE_ENV
+from emberlab._kernel_launcher import (
+    INTERRUPT_FILE_ENV,
+    LIMIT_CPU_TIME_S_ENV,
+    LIMIT_MEMORY_MB_ENV,
+    RUNTIME_BOUNDARY_ENV,
+    WORKSPACE_BOUNDARY_ENV,
+)
+from emberlab.isolation import (
+    BoundaryViolationError,
+    ExecutionPolicy,
+    ResourceLimitError,
+    SanitizedAuditLogger,
+    apply_windows_job_memory_limit,
+    build_sanitized_kernel_env,
+    load_execution_policy,
+    redact_external_path,
+    redact_text,
+    validate_artifact_path,
+    validate_script_path,
+)
 from emberlab.kernel_backend import (
     BACKEND_ID_HEADER,
     BACKEND_STATE_SCHEMA_VERSION,
     DEFAULT_EXECUTE_TIMEOUT_S,
     DEFAULT_START_TIMEOUT_S,
     KERNEL_LOG_FILENAME,
-    MAX_OUTPUT_CHARS,
     WORKSPACE_HEADER,
     KernelState,
     canonical_workspace_path,
@@ -43,10 +64,18 @@ from emberlab.kernel_backend import (
 
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TASK_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)$")
+TASK_CONTROL_PATH_RE = re.compile(r"^/v1/tasks/([A-Za-z0-9_-]+)/control$")
+VALID_TASK_ACTIONS = frozenset({"pause", "resume", "stop"})
+TERMINAL_TASK_STATES = frozenset({"completed", "stopped", "failed"})
 
 
 class KernelBusyTimeoutError(RuntimeError):
     """排队等待前台执行锁超出本次请求期限时抛出，确保过期请求不被执行。"""
+
+
+class TaskNotFoundError(KeyError):
+    """请求查询或控制的任务不属于当前工程或不存在时抛出。"""
 
 
 class _EmberLabKernelSpecManager(KernelSpecManager):
@@ -101,16 +130,21 @@ def _parse_positive_timeout(raw: object, default: float) -> float:
     return val
 
 
-def _append_bounded(chunks: list[str], current_len: int, text: str) -> tuple[int, bool]:
+def _append_bounded(
+    chunks: list[str],
+    current_len: int,
+    text: str,
+    max_chars: int,
+) -> tuple[int, bool]:
     """按字符预算上限追加输出片段，返回更新后长度与是否发生截断。"""
-    remaining = MAX_OUTPUT_CHARS - current_len
+    remaining = max_chars - current_len
     if remaining <= 0:
         return (current_len, True)
     if len(text) <= remaining:
         chunks.append(text)
         return (current_len + len(text), False)
     chunks.append(text[:remaining])
-    return (MAX_OUTPUT_CHARS, True)
+    return (max_chars, True)
 
 
 def _drain_channel(getter: Any, max_messages: int = 256) -> None:
@@ -120,27 +154,6 @@ def _drain_channel(getter: Any, max_messages: int = 256) -> None:
             getter(timeout=0)
         except Exception:
             return
-
-
-def _build_isolated_kernel_env(runtime_dir: Path) -> dict[str, str]:
-    """构造工程内隔离的 Jupyter 与 IPython 环境变量，并同步写入当前后端进程环境。"""
-    env = os.environ.copy()
-    subdirs = {
-        "JUPYTER_RUNTIME_DIR": runtime_dir / "jupyter_runtime",
-        "JUPYTER_DATA_DIR": runtime_dir / "jupyter_data",
-        "JUPYTER_CONFIG_DIR": runtime_dir / "jupyter_config",
-        "IPYTHONDIR": runtime_dir / "ipython",
-    }
-    for key, path in subdirs.items():
-        path.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            os.chmod(path, 0o700)
-        env[key] = str(path)
-        os.environ[key] = str(path)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["MPLBACKEND"] = "Agg"
-    return env
 
 
 def _try_interrupt_km(km: KernelManager) -> None:
@@ -179,6 +192,16 @@ def _unlink_regular_file(path: Path) -> None:
         return
     with contextlib.suppress(OSError):
         path.unlink()
+
+
+def _close_windows_handle(handle: Any) -> None:
+    """在 Windows 下释放 Job Object 内核句柄。"""
+    if os.name != "nt" or not handle:
+        return
+    import ctypes
+
+    with contextlib.suppress(Exception):
+        ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
 
 
 def _try_wait_ready_step(client: BlockingKernelClient, step: float) -> bool:
@@ -221,11 +244,329 @@ def _safe_cleanup_launch_failure(
         conn_file.unlink()
 
 
+def _read_optional_json_dict(path: Path) -> dict[str, object] | None:
+    """尽力读取普通 JSON 文件，不可用或损坏时返回 None。"""
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _send_pipe_command(proc: subprocess.Popen[str], command: str) -> bool:
+    """向任务工作进程标准输入发送单行控制指令。"""
+    if proc.stdin is None or proc.poll() is not None:
+        return False
+    try:
+        proc.stdin.write(command + "\n")
+        proc.stdin.flush()
+    except OSError:
+        return False
+    return True
+
+
+@dataclass
+class _ManagedTask:
+    """单工程后端托管的隔离后台任务内部状态。"""
+
+    task_id: str
+    backend_id: str
+    workspace: str
+    project_name: str
+    kind: str
+    script_path: str | None
+    artifact_file: Path
+    artifact_rel: str
+    payload_file: Path
+    proc: subprocess.Popen[str]
+    job_handle: Any
+    pid: int
+    status: str
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    exit_code: int | None = None
+    result: dict[str, object] | None = None
+    summary: str = "后台任务正在工程隔离进程中运行。"
+
+    def to_dict(self) -> dict[str, object]:
+        """转换为不含凭据的公开任务状态字典。"""
+        return {
+            "task_id": self.task_id,
+            "backend_id": self.backend_id,
+            "workspace": self.workspace,
+            "project_name": self.project_name,
+            "kind": self.kind,
+            "script_path": self.script_path,
+            "artifact_path": self.artifact_rel,
+            "pid": self.pid,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+            "exit_code": self.exit_code,
+            "result": self.result,
+            "summary": self.summary,
+        }
+
+
+class _IsolatedTaskManager:
+    """管理单个授权工程的隔离后台任务子进程（互不串扰、支持暂停/恢复/停止）。"""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        runtime_dir: Path,
+        backend_id: str,
+        project_name: str,
+    ) -> None:
+        self._workspace = workspace
+        self._runtime_dir = runtime_dir
+        self._tasks_runtime_dir = runtime_dir / "tasks"
+        self._backend_id = backend_id
+        self._project_name = project_name
+        self._lock = threading.Lock()
+        self._tasks: dict[str, _ManagedTask] = {}
+
+    def _refresh_one_unlocked(self, task: _ManagedTask) -> None:
+        """同步检查单个任务子进程退出状态并回填结果产物。"""
+        if task.status in TERMINAL_TASK_STATES:
+            return
+        code = task.proc.poll()
+        if code is None:
+            return
+        task.exit_code = int(code)
+        task.finished_at = _utc_now_iso()
+        task.updated_at = task.finished_at
+        loaded = _read_optional_json_dict(task.artifact_file)
+        task.result = loaded
+        reported = str(loaded.get("status") or "") if loaded else ""
+        if reported in TERMINAL_TASK_STATES:
+            task.status = reported
+        else:
+            task.status = "completed" if code == 0 else "failed"
+        task.summary = f"后台任务已结束（状态 {task.status}，退出码 {code}）。"
+        _unlink_regular_file(task.payload_file)
+        _close_windows_handle(task.job_handle)
+        task.job_handle = None
+
+    def _refresh_all_unlocked(self) -> None:
+        """刷新当前工程全部任务状态。"""
+        for task in self._tasks.values():
+            self._refresh_one_unlocked(task)
+
+    def active_count(self) -> int:
+        """返回当前工程处于运行或暂停态的后台任务数量。"""
+        with self._lock:
+            self._refresh_all_unlocked()
+            return sum(1 for t in self._tasks.values() if t.status not in TERMINAL_TASK_STATES)
+
+    def _spawn_worker_process(
+        self,
+        *,
+        policy: ExecutionPolicy,
+        task_id: str,
+        payload_file: Path,
+        artifact_file: Path,
+    ) -> tuple[subprocess.Popen[str], Any]:
+        """以脱敏隔离环境变量和配置资源限额拉起单工程任务子进程。"""
+        env = build_sanitized_kernel_env(self._runtime_dir, limits=policy.limits)
+        cmd = [
+            sys.executable,
+            "-m",
+            "emberlab._task_worker",
+            "--workspace",
+            str(self._workspace),
+            "--runtime-dir",
+            str(self._runtime_dir),
+            "--task-id",
+            task_id,
+            "--result-file",
+            str(artifact_file),
+            "--payload-file",
+            str(payload_file),
+            "--max-output-chars",
+            str(policy.limits.max_output_chars),
+            "--max-artifact-bytes",
+            str(policy.limits.max_artifact_bytes),
+            "--max-memory-mb",
+            str(policy.limits.max_memory_mb or 0),
+            "--max-cpu-time-s",
+            str(policy.limits.max_cpu_time_s or 0),
+        ]
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self._workspace),
+            "env": env,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        job_handle, _applied = apply_windows_job_memory_limit(
+            proc.pid,
+            policy.limits.max_memory_mb,
+        )
+        return (proc, job_handle)
+
+    def submit(
+        self,
+        *,
+        policy: ExecutionPolicy,
+        code: str,
+        filename: str,
+        kind: str,
+        script_rel: str | None,
+        artifact_file: Path,
+    ) -> dict[str, object]:
+        """在并发配额内启动新的隔离后台任务并登记至当前工程任务表。"""
+        with self._lock:
+            self._refresh_all_unlocked()
+            active = sum(1 for t in self._tasks.values() if t.status not in TERMINAL_TASK_STATES)
+            if active >= policy.limits.max_concurrent_tasks:
+                raise ResourceLimitError(
+                    f"工程并发后台任务数已达上限 {policy.limits.max_concurrent_tasks}。",
+                    code="RESOURCE_LIMIT_EXCEEDED",
+                    details={
+                        "limit_name": "max_concurrent_tasks",
+                        "observed": active,
+                        "limit": policy.limits.max_concurrent_tasks,
+                    },
+                )
+
+            task_id = f"task-{uuid.uuid4().hex[:12]}"
+            self._tasks_runtime_dir.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(self._tasks_runtime_dir, 0o700)
+            payload_file = self._tasks_runtime_dir / f"{task_id}.payload.json"
+            write_private_json_atomic(payload_file, {"code": code, "filename": filename})
+
+            proc, job_handle = self._spawn_worker_process(
+                policy=policy,
+                task_id=task_id,
+                payload_file=payload_file,
+                artifact_file=artifact_file,
+            )
+            now = _utc_now_iso()
+            artifact_rel = Path(
+                os.path.relpath(str(artifact_file), str(self._workspace))
+            ).as_posix()
+            managed = _ManagedTask(
+                task_id=task_id,
+                backend_id=self._backend_id,
+                workspace=str(self._workspace),
+                project_name=self._project_name,
+                kind=kind,
+                script_path=script_rel,
+                artifact_file=artifact_file,
+                artifact_rel=artifact_rel,
+                payload_file=payload_file,
+                proc=proc,
+                job_handle=job_handle,
+                pid=proc.pid,
+                status="running",
+                created_at=now,
+                updated_at=now,
+            )
+            self._tasks[task_id] = managed
+            return managed.to_dict()
+
+    def list_tasks(self) -> list[dict[str, object]]:
+        """返回仅归属当前工程的任务列表。"""
+        with self._lock:
+            self._refresh_all_unlocked()
+            return [task.to_dict() for task in self._tasks.values()]
+
+    def get_task(self, task_id: str) -> dict[str, object]:
+        """查询当前工程指定任务详情，不存在或跨工程时抛出 TaskNotFoundError。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise TaskNotFoundError(f"任务 {task_id} 不存在于当前工程。")
+            self._refresh_one_unlocked(task)
+            return task.to_dict()
+
+    def _stop_task_unlocked(self, task: _ManagedTask) -> None:
+        """优雅停止或强杀指定后台任务子进程并清理临时载荷。"""
+        _send_pipe_command(task.proc, "STOP")
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            task.proc.wait(timeout=1.5)
+        if task.proc.poll() is None:
+            with contextlib.suppress(OSError):
+                task.proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                task.proc.wait(timeout=1.5)
+        if task.proc.poll() is None:
+            with contextlib.suppress(OSError):
+                task.proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                task.proc.wait(timeout=1.0)
+        task.exit_code = task.proc.returncode
+        task.status = "stopped"
+        task.finished_at = _utc_now_iso()
+        task.updated_at = task.finished_at
+        task.result = _read_optional_json_dict(task.artifact_file)
+        task.summary = "已停止指定后台任务，其他工程及当前工程其余任务不受影响。"
+        _unlink_regular_file(task.payload_file)
+        _close_windows_handle(task.job_handle)
+        task.job_handle = None
+
+    def control_task(self, task_id: str, action: str) -> dict[str, object]:
+        """对当前工程指定任务执行 pause、resume 或 stop 控制。"""
+        if action not in VALID_TASK_ACTIONS:
+            raise ValueError(f"不支持的任务控制动作：{action}。")
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise TaskNotFoundError(f"任务 {task_id} 不存在于当前工程。")
+            self._refresh_one_unlocked(task)
+            if task.status in TERMINAL_TASK_STATES:
+                raise ValueError(f"任务 {task_id} 已处于终态（{task.status}），禁止再次控制。")
+
+            if action == "pause":
+                _send_pipe_command(task.proc, "PAUSE")
+                task.status = "paused"
+                task.updated_at = _utc_now_iso()
+                task.summary = "已暂停指定后台任务，不影响其他任务与工程。"
+                return task.to_dict()
+            if action == "resume":
+                _send_pipe_command(task.proc, "RESUME")
+                task.status = "running"
+                task.updated_at = _utc_now_iso()
+                task.summary = "已恢复指定后台任务继续运行。"
+                return task.to_dict()
+            self._stop_task_unlocked(task)
+            return task.to_dict()
+
+    def _cleanup_one_task_unlocked(self, task: _ManagedTask) -> None:
+        """停止单个未终结任务或回收已终结任务的临时载荷与句柄。"""
+        if task.status not in TERMINAL_TASK_STATES:
+            self._stop_task_unlocked(task)
+            return
+        _unlink_regular_file(task.payload_file)
+        _close_windows_handle(task.job_handle)
+        task.job_handle = None
+
+    def shutdown_all(self) -> None:
+        """后端停机时停止当前工程所有活跃任务并清理句柄。"""
+        with self._lock:
+            for task in self._tasks.values():
+                self._cleanup_one_task_unlocked(task)
+
+
 class _ExecutionCollector:
     """收集单次 Kernel 执行期间的 stdout/stderr、返回值与异常消息。"""
 
-    def __init__(self, msg_id: str) -> None:
+    def __init__(self, msg_id: str, *, max_output_chars: int) -> None:
         self.msg_id = msg_id
+        self.max_output_chars = max_output_chars
         self.stdout_chunks: list[str] = []
         self.stderr_chunks: list[str] = []
         self.stdout_len = 0
@@ -261,9 +602,19 @@ class _ExecutionCollector:
         """追加标准输出或标准错误流文本并强制执行容量上限。"""
         text = str(content.get("text") or "")
         if content.get("name") == "stderr":
-            self.stderr_len, cut = _append_bounded(self.stderr_chunks, self.stderr_len, text)
+            self.stderr_len, cut = _append_bounded(
+                self.stderr_chunks,
+                self.stderr_len,
+                text,
+                self.max_output_chars,
+            )
         else:
-            self.stdout_len, cut = _append_bounded(self.stdout_chunks, self.stdout_len, text)
+            self.stdout_len, cut = _append_bounded(
+                self.stdout_chunks,
+                self.stdout_len,
+                text,
+                self.max_output_chars,
+            )
         self.truncated = self.truncated or cut
 
     def _handle_display(self, content: dict[str, Any]) -> None:
@@ -298,7 +649,7 @@ class _ExecutionCollector:
 
 
 class ProjectKernelBackend:
-    """管理单个工程后端的唯一持久化 Jupyter Kernel 及状态落盘。"""
+    """管理单个工程后端的唯一持久化 Jupyter Kernel、权限策略、隔离任务与脱敏审计。"""
 
     def __init__(
         self,
@@ -321,6 +672,21 @@ class ProjectKernelBackend:
         self.pid = os.getpid()
         self.started_at = _utc_now_iso()
 
+        self.policy: ExecutionPolicy = load_execution_policy(self.workspace)
+        self.audit = SanitizedAuditLogger(
+            runtime_dir=self.runtime_dir,
+            workspace=self.workspace,
+            backend_id=self.backend_id,
+            project_name=self.project_name,
+            extra_secrets=(self.token,),
+        )
+        self.tasks = _IsolatedTaskManager(
+            workspace=self.workspace,
+            runtime_dir=self.runtime_dir,
+            backend_id=self.backend_id,
+            project_name=self.project_name,
+        )
+
         self._state_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._execute_lock = threading.Lock()
@@ -330,6 +696,7 @@ class ProjectKernelBackend:
         self._kernel_log_fp: BinaryIO | None = None
         self._connection_file: Path | None = None
         self._interrupt_file: Path | None = None
+        self._kernel_job_handle: Any = None
 
         self._kernel_id = ""
         self._kernel_pid: int | None = None
@@ -354,26 +721,74 @@ class ProjectKernelBackend:
         """标记 HTTP 服务已进入主事件循环。"""
         self._serving = True
 
+    def _refresh_policy(self) -> ExecutionPolicy:
+        """重新读取并校验工程 lab.toml 策略，拒绝运行期篡改路径或资源配置。"""
+        try:
+            policy = load_execution_policy(self.workspace)
+        except (BoundaryViolationError, ResourceLimitError) as exc:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target="emberlab/lab.toml",
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+        self.policy = policy
+        return policy
+
     def verify_auth(
         self,
         auth_header: str,
         ws_header: str,
         backend_id_header: str,
+        *,
+        endpoint: str = "",
     ) -> tuple[int, str, str] | None:
-        """校验 Bearer Token、目标工作区与后端标识，失败返回 (状态码, 错误码, 说明)。"""
+        """三重校验 Bearer Token、目标工作区与后端标识，失败写入脱敏审计并返回错误。"""
         prefix = "Bearer "
         if not auth_header.startswith(prefix):
+            self.audit.record(
+                "auth_rejected",
+                outcome="rejected",
+                code="UNAUTHORIZED",
+                target=endpoint,
+                summary="请求缺少 Bearer 凭据，已拒绝。",
+            )
             return (HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "缺少 Bearer 凭据。")
         candidate = auth_header[len(prefix) :].strip()
         if not hmac.compare_digest(candidate, self.token):
+            self.audit.record(
+                "auth_rejected",
+                outcome="rejected",
+                code="UNAUTHORIZED",
+                target=endpoint,
+                summary="请求提供的 Bearer 凭据无效，已拒绝。",
+            )
             return (HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "后端访问凭据无效。")
         if not ws_header.strip() or workspace_key(ws_header) != self.workspace_cmp_key:
+            self.audit.record(
+                "auth_rejected",
+                outcome="rejected",
+                code="PROJECT_MISMATCH",
+                target=redact_external_path(ws_header, self.workspace),
+                summary="请求工作区与当前工程后端不匹配，已拒绝跨工程访问。",
+                details={"endpoint": endpoint},
+            )
             return (
                 HTTPStatus.FORBIDDEN,
                 "PROJECT_MISMATCH",
                 "请求工作区与当前工程后端不匹配，已拒绝跨工程访问。",
             )
-        if backend_id_header.strip() and backend_id_header.strip() != self.backend_id:
+        if backend_id_header.strip() != self.backend_id:
+            self.audit.record(
+                "auth_rejected",
+                outcome="rejected",
+                code="BACKEND_MISMATCH",
+                target=endpoint,
+                summary="请求的后端实例标识缺失或不匹配，已拒绝。",
+            )
             return (
                 HTTPStatus.FORBIDDEN,
                 "BACKEND_MISMATCH",
@@ -388,7 +803,7 @@ class ProjectKernelBackend:
             self._persist_state_unlocked()
 
     def _launch_fresh_kernel(self, *, timeout_s: float) -> None:
-        """在工程隔离运行目录下创建新的 KernelManager 与连接文件。"""
+        """在工程隔离运行目录下创建新的 KernelManager、路径守卫与资源限额。"""
         kernel_id = f"kern-{uuid.uuid4().hex[:12]}"
         conn_file = self.runtime_dir / f"kernel-{kernel_id}.json"
         interrupt_file = (
@@ -396,7 +811,17 @@ class ProjectKernelBackend:
             if sys.platform == "win32"
             else None
         )
-        env = _build_isolated_kernel_env(self.runtime_dir)
+        env = build_sanitized_kernel_env(
+            self.runtime_dir,
+            limits=self.policy.limits,
+            sync_current_process=True,
+        )
+        env[WORKSPACE_BOUNDARY_ENV] = str(self.workspace)
+        env[RUNTIME_BOUNDARY_ENV] = str(self.runtime_dir)
+        if self.policy.limits.max_memory_mb is not None:
+            env[LIMIT_MEMORY_MB_ENV] = str(self.policy.limits.max_memory_mb)
+        if self.policy.limits.max_cpu_time_s is not None:
+            env[LIMIT_CPU_TIME_S_ENV] = str(self.policy.limits.max_cpu_time_s)
         if interrupt_file is not None:
             env[INTERRUPT_FILE_ENV] = str(interrupt_file)
 
@@ -427,7 +852,20 @@ class ProjectKernelBackend:
                 _unlink_regular_file(interrupt_file)
             raise
 
-        self._commit_launched_kernel(km, client, log_fp, conn_file, interrupt_file, kernel_id)
+        kpid = _extract_kernel_pid(km)
+        job_handle, _applied = apply_windows_job_memory_limit(
+            kpid or 0,
+            self.policy.limits.max_memory_mb,
+        )
+        self._commit_launched_kernel(
+            km,
+            client,
+            log_fp,
+            conn_file,
+            interrupt_file,
+            job_handle,
+            kernel_id,
+        )
 
     def _commit_launched_kernel(
         self,
@@ -436,15 +874,17 @@ class ProjectKernelBackend:
         log_fp: BinaryIO,
         conn_file: Path,
         interrupt_file: Path | None,
+        job_handle: Any,
         kernel_id: str,
     ) -> None:
-        """登记新启动的持久化 Kernel 实例与元数据。"""
+        """登记新启动的持久化 Kernel 实例与元数据并写入生命周期审计记录。"""
         with self._state_lock:
             self._km = km
             self._client = client
             self._kernel_log_fp = log_fp
             self._connection_file = conn_file
             self._interrupt_file = interrupt_file
+            self._kernel_job_handle = job_handle
             self._kernel_id = kernel_id
             self._kernel_pid = _extract_kernel_pid(km)
             self._kernel_generation += 1
@@ -453,9 +893,18 @@ class ProjectKernelBackend:
             self._execution_count = 0
             self._active_execution_id = None
             self._interrupt_exec_id = None
-            self._last_state_change = (
-                f"持久化 Kernel 已就绪（代次 {self._kernel_generation}，ID {kernel_id}）。"
-            )
+            gen = self._kernel_generation
+            kpid = self._kernel_pid
+            self._last_state_change = f"持久化 Kernel 已就绪（代次 {gen}，ID {kernel_id}）。"
+
+        self.audit.record(
+            "kernel_started",
+            outcome="lifecycle",
+            code="OK",
+            target=kernel_id,
+            summary=f"工程持久化 Kernel 启动就绪（代次 {gen}）。",
+            details={"kernel_id": kernel_id, "kernel_generation": gen, "kernel_pid": kpid},
+        )
 
     def _signal_kernel_interrupt(
         self,
@@ -471,18 +920,20 @@ class ProjectKernelBackend:
         _try_interrupt_km(km)
 
     def _shutdown_current_kernel_unlocked(self) -> None:
-        """关闭当前托管的 KernelManager 与客户端通道并清理旧连接与中断描述文件。"""
+        """关闭当前托管的 KernelManager 与客户端通道并清理旧连接、句柄与中断描述文件。"""
         with self._state_lock:
             km = self._km
             client = self._client
             log_fp = self._kernel_log_fp
             conn_file = self._connection_file
             interrupt_file = self._interrupt_file
+            job_handle = self._kernel_job_handle
             self._km = None
             self._client = None
             self._kernel_log_fp = None
             self._connection_file = None
             self._interrupt_file = None
+            self._kernel_job_handle = None
 
         if client is not None:
             with contextlib.suppress(Exception):
@@ -493,6 +944,7 @@ class ProjectKernelBackend:
         if log_fp is not None:
             with contextlib.suppress(OSError):
                 log_fp.close()
+        _close_windows_handle(job_handle)
         if conn_file is not None:
             _unlink_regular_file(conn_file)
         if interrupt_file is not None:
@@ -519,22 +971,38 @@ class ProjectKernelBackend:
             }
         write_private_json_atomic(self.state_file, payload)
 
+    def _mark_kernel_dead_if_needed(self) -> bool:
+        """原子将 Kernel 状态标记为 dead，仅首次切换时返回 True。"""
+        with self._state_lock:
+            if self._kernel_state == "dead":
+                return False
+            self._kernel_state = "dead"
+            return True
+
     def _refresh_kernel_liveness(self) -> KernelState:
         """检查底层 Kernel 进程是否存活并返回当前实时状态。"""
         with self._state_lock:
             km = self._km
             state = self._kernel_state
+            kernel_id = self._kernel_id
         if state in ("restarting", "stopped"):
             return state
-        if km is None or not km.is_alive():
-            with self._state_lock:
-                self._kernel_state = "dead"
-            return "dead"
-        return state
+        if km is not None and km.is_alive():
+            return state
+        if self._mark_kernel_dead_if_needed():
+            self.audit.record(
+                "kernel_dead",
+                outcome="error",
+                code="KERNEL_DEAD",
+                target=kernel_id,
+                summary="检测到持久化 Kernel 进程已意外退出，可通过 restart 恢复。",
+            )
+        return "dead"
 
     def status_dict(self) -> dict[str, object]:
-        """构建无凭据的后端与 Kernel 实时状态字典。"""
+        """构建无凭据的后端、策略与 Kernel 实时状态字典。"""
         kstate = self._refresh_kernel_liveness()
+        active_tasks = self.tasks.active_count()
         summary_map = {
             "idle": "工程后端与持久化 Kernel 正在运行（空闲，可立即连接执行）。",
             "busy": "工程后端正在运行，持久化 Kernel 正在执行前台计算。",
@@ -554,6 +1022,8 @@ class ProjectKernelBackend:
                 "kernel_state": kstate,
                 "execution_count": self._execution_count,
                 "active_execution_id": self._active_execution_id,
+                "active_task_count": active_tasks,
+                "policy_summary": self.policy.to_summary_dict(),
                 "started_at": self.started_at,
                 "kernel_started_at": self._kernel_started_at,
                 "last_state_change": self._last_state_change,
@@ -655,21 +1125,122 @@ class ProjectKernelBackend:
             return ("error", f"代码执行抛出异常：{ename or 'Error'}。")
         return ("ok", "代码已在持久化 Kernel 中执行完成。")
 
+    def _sanitize_error_obj(self, err: dict[str, object] | None) -> dict[str, object] | None:
+        """对执行异常与回溯内容执行凭据脱敏。"""
+        if err is None:
+            return None
+        secrets_tuple = (self.token,)
+        tb_raw = err.get("traceback")
+        tb_clean = (
+            [redact_text(str(line), extra_secrets=secrets_tuple) for line in tb_raw]
+            if isinstance(tb_raw, list)
+            else []
+        )
+        return {
+            "ename": str(err.get("ename") or "Exception"),
+            "evalue": redact_text(str(err.get("evalue") or ""), extra_secrets=secrets_tuple),
+            "traceback": tb_clean,
+        }
+
+    def _validate_execute_limits(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        code: str,
+        timeout_s: float,
+        is_script: bool,
+    ) -> None:
+        """校验代码体积与超时上限是否符合工程配额，越界写入脱敏审计并拒绝。"""
+        max_bytes = policy.limits.max_script_bytes if is_script else policy.limits.max_code_bytes
+        limit_key = "max_script_bytes" if is_script else "max_code_bytes"
+        code_bytes = len(code.encode("utf-8"))
+        if code_bytes > max_bytes:
+            self.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code="RESOURCE_LIMIT_EXCEEDED",
+                target=limit_key,
+                summary=f"提交代码体积 {code_bytes} 字节超出上限 {max_bytes} 字节。",
+                details={"limit_name": limit_key, "observed": code_bytes, "limit": max_bytes},
+            )
+            raise ResourceLimitError(
+                f"提交代码体积 {code_bytes} 字节超出工程上限 {max_bytes} 字节。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+            )
+        if timeout_s > policy.limits.max_execute_timeout_s:
+            self.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code="RESOURCE_LIMIT_EXCEEDED",
+                target="max_execute_timeout_s",
+                summary=(
+                    f"请求超时 {timeout_s:.2f}s 超出工程上限 "
+                    f"{policy.limits.max_execute_timeout_s:.2f}s。"
+                ),
+                details={
+                    "limit_name": "max_execute_timeout_s",
+                    "observed": timeout_s,
+                    "limit": policy.limits.max_execute_timeout_s,
+                },
+            )
+            raise ResourceLimitError(
+                f"请求超时 {timeout_s:.2f}s 超出工程允许上限 "
+                f"{policy.limits.max_execute_timeout_s:.2f}s。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+            )
+
+    def _write_execution_artifact(
+        self,
+        policy: ExecutionPolicy,
+        artifact_file: Path,
+        result_payload: dict[str, object],
+    ) -> str:
+        """将脱敏执行结果写入已校验的工程 runs_dir 产物文件并检查体积上限。"""
+        encoded = (json.dumps(result_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(encoded) > policy.limits.max_artifact_bytes:
+            self.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code="RESOURCE_LIMIT_EXCEEDED",
+                target=redact_external_path(artifact_file, self.workspace),
+                summary="执行产物大小超出工程上限，已拒绝写入。",
+                details={
+                    "limit_name": "max_artifact_bytes",
+                    "observed": len(encoded),
+                    "limit": policy.limits.max_artifact_bytes,
+                },
+            )
+            raise ResourceLimitError(
+                f"执行产物大小 {len(encoded)} 字节超出上限 "
+                f"{policy.limits.max_artifact_bytes} 字节。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+            )
+        artifact_file.parent.mkdir(parents=True, exist_ok=True)
+        artifact_file.write_bytes(encoded)
+        return Path(os.path.relpath(str(artifact_file), str(self.workspace))).as_posix()
+
     def _execute_locked(
         self,
+        policy: ExecutionPolicy,
         code: str,
         exec_id: str,
         timeout_s: float,
         start_ts: float,
+        *,
+        script_rel: str | None = None,
+        artifact_file: Path | None = None,
     ) -> dict[str, object]:
-        """在持有执行锁的情况下向 Kernel 发送代码并汇总结果。"""
+        """在持有执行锁的情况下向 Kernel 发送代码、脱敏输出并按需落盘受控产物。"""
         km, client, kernel_id, kernel_gen = self._begin_execution(exec_id)
         collector: _ExecutionCollector | None = None
         try:
             _drain_channel(client.get_iopub_msg)
             _drain_channel(client.get_shell_msg)
             msg_id = client.execute(code, store_history=True, allow_stdin=False)
-            collector = _ExecutionCollector(msg_id)
+            collector = _ExecutionCollector(
+                msg_id,
+                max_output_chars=policy.limits.max_output_chars,
+            )
             timed_out, aborted = self._poll_execution(
                 client,
                 km,
@@ -686,46 +1257,336 @@ class ProjectKernelBackend:
             timed_out=timed_out,
             aborted_by_lifecycle=aborted,
         )
-        return {
+        secrets_tuple = (self.token,)
+        result_payload: dict[str, object] = {
             "execution_id": exec_id,
             "status": status,
             "execution_count": collector.execution_count,
-            "stdout": "".join(collector.stdout_chunks),
-            "stderr": "".join(collector.stderr_chunks),
-            "result_text": collector.result_text,
-            "error": collector.error,
+            "stdout": redact_text("".join(collector.stdout_chunks), extra_secrets=secrets_tuple),
+            "stderr": redact_text("".join(collector.stderr_chunks), extra_secrets=secrets_tuple),
+            "result_text": (
+                redact_text(collector.result_text, extra_secrets=secrets_tuple)
+                if collector.result_text is not None
+                else None
+            ),
+            "error": self._sanitize_error_obj(collector.error),
             "kernel_id": kernel_id,
             "kernel_generation": kernel_gen,
             "duration_ms": round((time.monotonic() - start_ts) * 1000.0, 2),
             "truncated": collector.truncated,
+            "script_path": script_rel,
+            "artifact_path": None,
             "summary": summary,
         }
+        if artifact_file is not None:
+            result_payload["artifact_path"] = self._write_execution_artifact(
+                policy,
+                artifact_file,
+                result_payload,
+            )
+
+        event_name = "script_executed" if script_rel else "kernel_executed"
+        self.audit.record(
+            event_name,
+            outcome="allowed" if status == "ok" else "error",
+            code=status.upper(),
+            target=script_rel or "<snippet>",
+            summary=summary,
+            details={
+                "execution_id": exec_id,
+                "kernel_generation": kernel_gen,
+                "artifact_path": result_payload["artifact_path"],
+            },
+        )
+        return result_payload
+
+    def _validate_optional_artifact(
+        self,
+        policy: ExecutionPolicy,
+        raw_artifact: object,
+    ) -> Path | None:
+        """校验可选产物路径，越界时写入脱敏审计并抛出异常。"""
+        if raw_artifact is None or raw_artifact == "":
+            return None
+        if not isinstance(raw_artifact, str):
+            raise ValueError("artifact_path 必须为字符串。")
+        try:
+            return validate_artifact_path(policy, raw_artifact)
+        except BoundaryViolationError as exc:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target=redact_external_path(raw_artifact, self.workspace),
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
 
     def execute(
         self,
         code: str,
         *,
-        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+        timeout_s: float | None = None,
+        artifact_path: str | None = None,
+        script_rel: str | None = None,
+        is_script: bool = False,
     ) -> dict[str, object]:
-        """在持久化 Kernel 中按总期限排队并串行执行代码，超时未获锁直接拒收。"""
+        """在持久化 Kernel 中校验配额与产物边界并按总期限排队执行代码。"""
+        policy = self._refresh_policy()
+        effective_timeout = (
+            min(DEFAULT_EXECUTE_TIMEOUT_S, policy.limits.max_execute_timeout_s)
+            if timeout_s is None
+            else timeout_s
+        )
+        self._validate_execute_limits(
+            policy,
+            code=code,
+            timeout_s=effective_timeout,
+            is_script=is_script,
+        )
+        artifact_file = self._validate_optional_artifact(policy, artifact_path)
+
         start_ts = time.monotonic()
-        deadline = start_ts + timeout_s
+        deadline = start_ts + effective_timeout
         exec_id = f"exec-{uuid.uuid4().hex[:12]}"
-        if not self._execute_lock.acquire(timeout=timeout_s):
+        if not self._execute_lock.acquire(timeout=effective_timeout):
+            self.audit.record(
+                "kernel_busy_rejected",
+                outcome="rejected",
+                code="KERNEL_BUSY",
+                target=script_rel or "<snippet>",
+                summary=f"前台计算排队等待超过 {effective_timeout:.2f}s，已拒收。",
+            )
             raise KernelBusyTimeoutError(
-                f"持久化 Kernel 正忙于其他前台计算，排队等待超过 {timeout_s:.2f}s，"
+                f"持久化 Kernel 正忙于其他前台计算，排队等待超过 {effective_timeout:.2f}s，"
                 "已取消本次请求且未执行代码。"
             )
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise KernelBusyTimeoutError(
-                    f"持久化 Kernel 排队耗尽请求期限（{timeout_s:.2f}s），"
+                    f"持久化 Kernel 排队耗尽请求期限（{effective_timeout:.2f}s），"
                     "已取消本次请求且未执行代码。"
                 )
-            return self._execute_locked(code, exec_id, remaining, start_ts)
+            return self._execute_locked(
+                policy,
+                code,
+                exec_id,
+                remaining,
+                start_ts,
+                script_rel=script_rel,
+                artifact_file=artifact_file,
+            )
         finally:
             self._execute_lock.release()
+
+    def execute_script(
+        self,
+        script_path: str,
+        *,
+        timeout_s: float | None = None,
+        artifact_path: str | None = None,
+    ) -> dict[str, object]:
+        """校验脚本归属与工程边界后，在持久化 Kernel 中以对应 __file__ 执行脚本。"""
+        policy = self._refresh_policy()
+        try:
+            resolved_script = validate_script_path(policy, script_path)
+        except (BoundaryViolationError, ResourceLimitError) as exc:
+            event_type = (
+                "resource_limit_rejected"
+                if isinstance(exc, ResourceLimitError)
+                else "boundary_rejected"
+            )
+            self.audit.record(
+                event_type,
+                outcome="rejected",
+                code=exc.code,
+                target=redact_external_path(script_path, self.workspace),
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+
+        try:
+            source = resolved_script.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise BoundaryViolationError(
+                f"脚本无法以 UTF-8 读取：{redact_external_path(resolved_script, self.workspace)}",
+                code="SCRIPT_INVALID_TARGET",
+            ) from exc
+
+        script_rel = Path(os.path.relpath(str(resolved_script), str(self.workspace))).as_posix()
+        wrapped = (
+            f"__file__ = {str(resolved_script)!r}\n"
+            f"exec(compile({source!r}, {str(resolved_script)!r}, 'exec'), globals())\n"
+        )
+        return self.execute(
+            wrapped,
+            timeout_s=timeout_s,
+            artifact_path=artifact_path,
+            script_rel=script_rel,
+            is_script=True,
+        )
+
+    def submit_task(
+        self,
+        *,
+        code: str | None = None,
+        script_path: str | None = None,
+        artifact_path: str | None = None,
+    ) -> dict[str, object]:
+        """校验脚本/代码与产物边界后，为当前工程启动独立隔离后台任务。"""
+        policy = self._refresh_policy()
+        if bool(code is not None) == bool(script_path is not None):
+            raise ValueError("必须且仅能指定 code 或 script_path 其中之一。")
+
+        script_rel: str | None = None
+        if script_path is not None:
+            try:
+                resolved_script = validate_script_path(policy, script_path)
+            except (BoundaryViolationError, ResourceLimitError) as exc:
+                ev_type = (
+                    "boundary_rejected"
+                    if isinstance(exc, BoundaryViolationError)
+                    else "resource_limit_rejected"
+                )
+                self.audit.record(
+                    ev_type,
+                    outcome="rejected",
+                    code=exc.code,
+                    target=redact_external_path(script_path, self.workspace),
+                    summary=str(exc),
+                    details=exc.details,
+                )
+                raise
+            task_code = resolved_script.read_text(encoding="utf-8")
+            filename = str(resolved_script)
+            script_rel = Path(os.path.relpath(str(resolved_script), str(self.workspace))).as_posix()
+            kind = "script"
+        else:
+            assert code is not None
+            self._validate_execute_limits(policy, code=code, timeout_s=1.0, is_script=False)
+            task_code = code
+            filename = "<emberlab_task_snippet>"
+            kind = "snippet"
+
+        target_artifact = self._validate_optional_artifact(policy, artifact_path)
+        if target_artifact is None:
+            default_rel = f"tasks/task-{uuid.uuid4().hex[:12]}.json"
+            target_artifact = validate_artifact_path(policy, default_rel)
+
+        try:
+            task_info = self.tasks.submit(
+                policy=policy,
+                code=task_code,
+                filename=filename,
+                kind=kind,
+                script_rel=script_rel,
+                artifact_file=target_artifact,
+            )
+        except ResourceLimitError as exc:
+            self.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target="max_concurrent_tasks",
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+
+        self.audit.record(
+            "task_submitted",
+            outcome="allowed",
+            code="OK",
+            target=script_rel or "<task_snippet>",
+            summary=f"已启动工程隔离后台任务 {task_info['task_id']}。",
+            details={"task_id": task_info["task_id"], "artifact_path": task_info["artifact_path"]},
+        )
+        return task_info
+
+    def list_tasks(self) -> dict[str, object]:
+        """列出当前工程所属的隔离后台任务。"""
+        return {"tasks": self.tasks.list_tasks()}
+
+    def get_task(self, task_id: str) -> dict[str, object]:
+        """获取当前工程指定任务详情，跨工程或不存在时记录脱敏拒绝并报错。"""
+        try:
+            return self.tasks.get_task(task_id)
+        except TaskNotFoundError:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code="TASK_NOT_FOUND",
+                target=task_id,
+                summary="请求查询的任务不属于当前工程或不存在。",
+            )
+            raise
+
+    def control_task(self, task_id: str, action: str) -> dict[str, object]:
+        """控制当前工程指定任务（pause/resume/stop），越界任务 ID 拒绝并审计。"""
+        try:
+            info = self.tasks.control_task(task_id, action)
+        except TaskNotFoundError:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code="TASK_NOT_FOUND",
+                target=task_id,
+                summary=f"拒绝控制不属于当前工程的任务（动作 {action}）。",
+            )
+            raise
+        self.audit.record(
+            "task_controlled",
+            outcome="lifecycle",
+            code="OK",
+            target=task_id,
+            summary=f"已对任务 {task_id} 执行 {action}，当前状态 {info['status']}。",
+            details={"task_id": task_id, "action": action, "status": info["status"]},
+        )
+        return info
+
+    def read_artifact(self, artifact_path: str) -> dict[str, object]:
+        """只读获取当前工程 runs_dir 内的脱敏产物内容，越界读取拒绝并写入审计。"""
+        policy = self._refresh_policy()
+        try:
+            resolved = validate_artifact_path(policy, artifact_path, must_exist=True)
+        except BoundaryViolationError as exc:
+            self.audit.record(
+                "boundary_rejected",
+                outcome="rejected",
+                code=exc.code,
+                target=redact_external_path(artifact_path, self.workspace),
+                summary=str(exc),
+                details=exc.details,
+            )
+            raise
+
+        size = resolved.stat().st_size
+        if size > policy.limits.max_artifact_bytes:
+            raise ResourceLimitError(
+                f"产物文件体积 {size} 字节超出读取上限 {policy.limits.max_artifact_bytes} 字节。",
+                code="RESOURCE_LIMIT_EXCEEDED",
+            )
+        raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+        rel = Path(os.path.relpath(str(resolved), str(self.workspace))).as_posix()
+        return {
+            "workspace": str(self.workspace),
+            "backend_id": self.backend_id,
+            "artifact_path": rel,
+            "size_bytes": size,
+            "content": redact_text(raw_text, extra_secrets=(self.token,)),
+        }
+
+    def get_audit_log(self, *, limit: int = 100) -> dict[str, object]:
+        """返回当前工程最近 limit 条脱敏审计事件。"""
+        bounded = max(1, min(limit, 500))
+        return {
+            "workspace": str(self.workspace),
+            "backend_id": self.backend_id,
+            "events": self.audit.read_recent(limit=bounded),
+        }
 
     def _wait_briefly_for_idle(self, timeout_s: float = 0.5) -> KernelState:
         """发送中断信号后短暂等待前台计算落回 idle，超时则如实返回当前状态。"""
@@ -740,7 +1601,7 @@ class ProjectKernelBackend:
             return self._kernel_state
 
     def interrupt(self) -> dict[str, object]:
-        """无阻塞地中断当前前台计算，保留持久化 Kernel 与交互变量。"""
+        """无阻塞地中断当前前台计算，保留持久化 Kernel、交互变量与后台任务。"""
         with self._state_lock:
             km = self._km
             interrupt_file = self._interrupt_file
@@ -778,6 +1639,14 @@ class ProjectKernelBackend:
         )
         with self._state_lock:
             self._last_state_change = impact
+        self.audit.record(
+            "kernel_interrupted",
+            outcome="lifecycle",
+            code="OK",
+            target=kernel_id,
+            summary=impact,
+            details={"execution_id": active_exec_id, "kernel_generation": kernel_gen},
+        )
         return {
             "backend_id": self.backend_id,
             "kernel_id": kernel_id,
@@ -805,7 +1674,8 @@ class ProjectKernelBackend:
             return prev
 
     def _restart_locked(self, timeout_s: float) -> dict[str, object]:
-        """在持有生命周期锁下安全替换持久化 Kernel 并落盘新状态。"""
+        """在持有生命周期锁下安全替换持久化 Kernel 并保留独立后台任务。"""
+        self._refresh_policy()
         prev_id, prev_pid, prev_gen, prev_state, old_km = self._prepare_restart()
         if old_km is not None and old_km.is_alive():
             self._signal_kernel_interrupt(old_km, self._interrupt_file)
@@ -833,7 +1703,7 @@ class ProjectKernelBackend:
         prev_gen: int,
         prev_state: KernelState,
     ) -> dict[str, object]:
-        """组装 Kernel 重置后的代次与影响范围响应。"""
+        """组装 Kernel 重置后的代次与影响范围响应并写入脱敏审计记录。"""
         with self._state_lock:
             impact = (
                 f"已重置工程持久化 Kernel（代次 {prev_gen} -> {self._kernel_generation}，"
@@ -841,7 +1711,7 @@ class ProjectKernelBackend:
                 "已清空；工程后端保持运行，工程文件、配置及独立后台任务边界不受影响。"
             )
             self._last_state_change = impact
-            return {
+            resp: dict[str, object] = {
                 "backend_id": self.backend_id,
                 "previous_kernel_id": prev_id,
                 "kernel_id": self._kernel_id,
@@ -855,6 +1725,20 @@ class ProjectKernelBackend:
                 "backend_preserved": True,
                 "impact_summary": impact,
             }
+        self.audit.record(
+            "kernel_restarted",
+            outcome="lifecycle",
+            code="OK",
+            target=str(resp["kernel_id"]),
+            summary=impact,
+            details={
+                "previous_kernel_id": prev_id,
+                "kernel_id": resp["kernel_id"],
+                "previous_kernel_generation": prev_gen,
+                "kernel_generation": resp["kernel_generation"],
+            },
+        )
+        return resp
 
     def restart(self, *, timeout_s: float = DEFAULT_START_TIMEOUT_S) -> dict[str, object]:
         """关闭旧 Kernel 并启动全新代次 Kernel，明确返回状态变化与影响范围。"""
@@ -874,6 +1758,13 @@ class ProjectKernelBackend:
             )
             self._last_state_change = impact
 
+        self.audit.record(
+            "backend_stopped",
+            outcome="lifecycle",
+            code="OK",
+            target=self.backend_id,
+            summary=impact,
+        )
         if km is not None and km.is_alive():
             self._signal_kernel_interrupt(km, self._interrupt_file)
 
@@ -898,9 +1789,10 @@ class ProjectKernelBackend:
         server.shutdown()
 
     def cleanup(self) -> None:
-        """停止托管 Kernel 并删除当前工程的状态与连接文件。"""
+        """停止托管 Kernel、清理工程任务子进程并删除状态与连接文件。"""
         with self._lifecycle_lock:
             self._stopping = True
+            self.tasks.shutdown_all()
             self._shutdown_current_kernel_unlocked()
             _unlink_regular_file(self.state_file)
 
@@ -934,10 +1826,11 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def _send_error_json(self, status_code: int, code: str, message: str) -> None:
-        """返回统一格式的结构化错误 JSON。"""
+        """返回统一格式且经过凭据脱敏的结构化错误 JSON。"""
+        safe_msg = redact_text(message, extra_secrets=(self.server.backend.token,))
         self._send_json(
             status_code,
-            {"ok": False, "error": {"code": code, "message": message}},
+            {"ok": False, "error": {"code": code, "message": safe_msg}},
         )
 
     def _authorize(self) -> bool:
@@ -946,6 +1839,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self.headers.get("Authorization", ""),
             self.headers.get(WORKSPACE_HEADER, ""),
             self.headers.get(BACKEND_ID_HEADER, ""),
+            endpoint=urllib.parse.urlsplit(self.path).path,
         )
         if err is None:
             return True
@@ -953,7 +1847,7 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _read_json_body(self) -> dict[str, Any] | None:
-        """按大小上限读取并解析请求 JSON 对象，失败时直接响应 400。"""
+        """按大小上限读取并解析请求 JSON 对象，超限记录脱敏审计并响应 413/400。"""
         raw_len = self.headers.get("Content-Length", "0")
         try:
             content_len = int(raw_len)
@@ -961,6 +1855,14 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "无效的 Content-Length。")
             return None
         if content_len < 0 or content_len > MAX_REQUEST_BODY_BYTES:
+            self.server.backend.audit.record(
+                "resource_limit_rejected",
+                outcome="rejected",
+                code="BODY_TOO_LARGE",
+                target=urllib.parse.urlsplit(self.path).path,
+                summary="请求体大小超出工程上限，已拒绝。",
+                details={"observed": content_len, "limit": MAX_REQUEST_BODY_BYTES},
+            )
             self._send_error_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 "BODY_TOO_LARGE",
@@ -984,26 +1886,61 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return None
         return parsed
 
+    def _dispatch_get(self, path: str, query: dict[str, list[str]]) -> dict[str, object]:
+        """按路径分发 GET 查询请求并返回响应 data 对象。"""
+        backend = self.server.backend
+        if path == "/v1/status":
+            return backend.status_dict()
+        if path == "/v1/tasks":
+            return backend.list_tasks()
+        if path == "/v1/audit":
+            raw_limit = (query.get("limit") or ["100"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError as exc:
+                raise ValueError("limit 必须为整数。") from exc
+            return backend.get_audit_log(limit=limit)
+        task_match = TASK_PATH_RE.match(path)
+        if task_match is not None:
+            return backend.get_task(task_match.group(1))
+        raise KeyError(path)
+
     def do_GET(self) -> None:
-        """处理 GET /v1/status 健康与状态查询。"""
+        """处理状态、任务与脱敏审计日志 GET 查询请求。"""
         if not self._authorize():
             return
-        if self.path != "/v1/status":
+        parsed = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            data = self._dispatch_get(parsed.path, query)
+        except TaskNotFoundError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "TASK_NOT_FOUND", str(exc))
+            return
+        except KeyError:
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
             return
-        self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.backend.status_dict()})
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
 
     def do_POST(self) -> None:
-        """分发执行、中断、重置与停机 POST 控制请求。"""
+        """分发执行、脚本、任务、产物读取、中断、重置与停机 POST 控制请求。"""
         if not self._authorize():
             return
         body = self._read_json_body()
         if body is None:
             return
         try:
-            data = self._dispatch_post(body)
+            data = self._dispatch_post(urllib.parse.urlsplit(self.path).path, body)
+        except TaskNotFoundError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "TASK_NOT_FOUND", str(exc))
+            return
         except KeyError:
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
+            return
+        except (BoundaryViolationError, ResourceLimitError) as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
             return
         except KernelBusyTimeoutError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))
@@ -1016,23 +1953,64 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
 
-    def _dispatch_post(self, body: dict[str, Any]) -> dict[str, object]:
+    def _dispatch_post(self, path: str, body: dict[str, Any]) -> dict[str, object]:
         """按路径调用后端对应控制方法并返回响应 data 对象。"""
         backend = self.server.backend
-        if self.path == "/v1/kernel/execute":
+        if path == "/v1/kernel/execute":
             code = body.get("code")
             if not isinstance(code, str):
                 raise ValueError("code 必须为字符串。")
-            timeout = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_EXECUTE_TIMEOUT_S)
-            return backend.execute(code, timeout_s=timeout)
-        if self.path == "/v1/kernel/interrupt":
+            raw_timeout = body.get("timeout_s")
+            timeout = (
+                None
+                if raw_timeout is None
+                else _parse_positive_timeout(raw_timeout, DEFAULT_EXECUTE_TIMEOUT_S)
+            )
+            return backend.execute(
+                code,
+                timeout_s=timeout,
+                artifact_path=body.get("artifact_path"),
+            )
+        if path == "/v1/kernel/execute-script":
+            script_path = body.get("script_path")
+            if not isinstance(script_path, str):
+                raise ValueError("script_path 必须为字符串。")
+            raw_timeout = body.get("timeout_s")
+            timeout = (
+                None
+                if raw_timeout is None
+                else _parse_positive_timeout(raw_timeout, DEFAULT_EXECUTE_TIMEOUT_S)
+            )
+            return backend.execute_script(
+                script_path,
+                timeout_s=timeout,
+                artifact_path=body.get("artifact_path"),
+            )
+        if path == "/v1/tasks":
+            return backend.submit_task(
+                code=body.get("code"),
+                script_path=body.get("script_path"),
+                artifact_path=body.get("artifact_path"),
+            )
+        ctrl_match = TASK_CONTROL_PATH_RE.match(path)
+        if ctrl_match is not None:
+            action = body.get("action")
+            if not isinstance(action, str):
+                raise ValueError("action 必须为字符串。")
+            return backend.control_task(ctrl_match.group(1), action)
+        if path == "/v1/artifacts/read":
+            artifact_path = body.get("artifact_path")
+            if not isinstance(artifact_path, str):
+                raise ValueError("artifact_path 必须为字符串。")
+            return backend.read_artifact(artifact_path)
+        if path == "/v1/kernel/interrupt":
             return backend.interrupt()
-        if self.path == "/v1/kernel/restart":
+        if path == "/v1/kernel/restart":
             timeout = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_START_TIMEOUT_S)
             return backend.restart(timeout_s=timeout)
-        if self.path == "/v1/backend/stop":
+        if path == "/v1/backend/stop":
             return backend.request_stop()
-        raise KeyError(self.path)
+        raise KeyError(path)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
