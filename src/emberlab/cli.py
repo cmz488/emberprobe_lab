@@ -10,12 +10,44 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from emberlab.doctor import CheckResult, DiagnosticReport, diagnose
+from emberlab.kernel_backend import (
+    DEFAULT_EXECUTE_TIMEOUT_S,
+    DEFAULT_START_TIMEOUT_S,
+    DEFAULT_STOP_TIMEOUT_S,
+    BackendStatus,
+    BackendStopResult,
+    KernelBackendError,
+    KernelExecutionResult,
+    KernelInterruptResult,
+    KernelRestartResult,
+    PersistentKernelClient,
+    connect_kernel,
+    get_backend_status,
+    interrupt_kernel,
+    restart_kernel,
+    start_backend,
+    stop_backend,
+)
 from emberlab.project import InitResult, init_project
 
 STATUS_LABELS = {
     "ok": "OK",
     "warn": "WARN",
     "error": "ERROR",
+}
+
+BACKEND_STATE_LABELS = {
+    "running": "运行中",
+    "stopped": "已停止",
+    "stale": "状态文件已失效",
+}
+
+KERNEL_STATE_LABELS = {
+    "idle": "空闲 (idle)",
+    "busy": "计算中 (busy)",
+    "restarting": "重置中 (restarting)",
+    "stopped": "已停止 (stopped)",
+    "dead": "已异常退出 (dead)",
 }
 
 
@@ -35,11 +67,22 @@ def _package_version() -> str:
         return "0.1.0"
 
 
+def _add_workspace_and_json_args(parser: argparse.ArgumentParser, help_text: str) -> None:
+    """为子命令统一添加可选工作区位置参数与 --json 输出开关。"""
+    parser.add_argument("workspace", nargs="?", default=".", help=help_text)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以 JSON 格式输出结构化结果",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    """构建 emberlab 顶层与子命令解析器。"""
+    """构建 emberlab 顶层与全部子命令解析器。"""
     parser = argparse.ArgumentParser(
         prog="emberlab",
-        description="EmberProbe Lab 工程初始化与环境诊断工具",
+        description="EmberProbe Lab 工程初始化、环境诊断与持久化 Kernel 管理工具",
     )
     parser.add_argument(
         "--version",
@@ -50,41 +93,92 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init_parser = subparsers.add_parser("init", help="在指定工作区初始化 emberlab 工程目录")
-    init_parser.add_argument(
-        "workspace",
-        nargs="?",
-        default=".",
-        help="嵌入式工程或实验工作区目录（默认当前目录）",
-    )
+    _add_workspace_and_json_args(init_parser, "嵌入式工程或实验工作区目录（默认当前目录）")
     init_parser.add_argument(
         "--force",
         action="store_true",
         help="覆盖已有的 lab.toml 与 channels.toml 默认配置",
-    )
-    init_parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="以 JSON 格式输出初始化结果",
     )
 
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="检查 Python、依赖、工程配置及 EmberProbe 连接",
     )
-    doctor_parser.add_argument(
-        "workspace",
-        nargs="?",
-        default=".",
-        help="要诊断的工作区目录（默认当前目录）",
+    _add_workspace_and_json_args(doctor_parser, "要诊断的工作区目录（默认当前目录）")
+
+    start_parser = subparsers.add_parser("start", help="启动或复用当前工程的后端与持久化 Kernel")
+    _add_workspace_and_json_args(start_parser, "已初始化的工程工作区目录（默认当前目录）")
+    start_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_START_TIMEOUT_S,
+        help="等待后端与持久化 Kernel 启动就绪的超时秒数",
     )
-    doctor_parser.add_argument(
-        "--json",
+
+    status_parser = subparsers.add_parser("status", help="查询当前工程后端与持久化 Kernel 状态")
+    _add_workspace_and_json_args(status_parser, "已初始化的工程工作区目录（默认当前目录）")
+
+    stop_parser = subparsers.add_parser("stop", help="停止当前工程后端与持久化 Kernel")
+    _add_workspace_and_json_args(stop_parser, "已初始化的工程工作区目录（默认当前目录）")
+    stop_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_STOP_TIMEOUT_S,
+        help="等待后端进程退出的超时秒数",
+    )
+
+    connect_parser = subparsers.add_parser(
+        "connect",
+        help="连接当前工程的持久化 Kernel 执行代码片段或进入交互会话",
+    )
+    _add_workspace_and_json_args(connect_parser, "已初始化的工程工作区目录（默认当前目录）")
+    connect_parser.add_argument(
+        "-c",
+        "--code",
+        default=None,
+        help="执行单段 Python 代码（传 '-' 从标准输入读取整段代码）；省略则进入交互会话",
+    )
+    connect_parser.add_argument(
+        "--auto-start",
         action="store_true",
-        dest="as_json",
-        help="以 JSON 格式输出诊断报告",
+        help="若工程后端尚未运行，连接前先按需启动",
+    )
+    connect_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_EXECUTE_TIMEOUT_S,
+        help="单次代码执行超时秒数",
+    )
+
+    interrupt_parser = subparsers.add_parser(
+        "interrupt",
+        help="中断当前工程持久化 Kernel 正在运行的前台计算",
+    )
+    _add_workspace_and_json_args(interrupt_parser, "已初始化的工程工作区目录（默认当前目录）")
+
+    restart_parser = subparsers.add_parser(
+        "restart",
+        help="重置当前工程持久化 Kernel，清空交互变量并保留工程后端",
+    )
+    _add_workspace_and_json_args(restart_parser, "已初始化的工程工作区目录（默认当前目录）")
+    restart_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_START_TIMEOUT_S,
+        help="等待新 Kernel 启动就绪的超时秒数",
     )
     return parser
+
+
+def _print_error(exc: Exception, *, as_json: bool) -> int:
+    """按文本或 JSON 格式将错误输出到 stderr 并返回退出码 1。"""
+    code = exc.code if isinstance(exc, KernelBackendError) else "INVALID_ARGUMENT"
+    if as_json:
+        payload = {"ok": False, "error": {"code": code, "message": str(exc)}}
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=sys.stderr)
+    else:
+        print(f"错误：{exc}", file=sys.stderr)
+    return 1
 
 
 def _format_init_text(result: InitResult) -> str:
@@ -127,13 +221,107 @@ def _format_doctor_text(report: DiagnosticReport) -> str:
     return "\n".join(lines)
 
 
+def _format_backend_status_text(status: BackendStatus) -> str:
+    """将工程后端与持久化 Kernel 状态渲染为中文说明。"""
+    state_label = BACKEND_STATE_LABELS.get(status.state, status.state)
+    kernel_label = KERNEL_STATE_LABELS.get(status.kernel_state, status.kernel_state)
+    lines = [
+        f"工程：{status.project_name} ({status.workspace})",
+        f"后端状态：{state_label} | Kernel 状态：{kernel_label}",
+    ]
+    if status.backend_id:
+        lines.append(f"后端标识：{status.backend_id} (PID {status.pid})")
+    if status.kernel_id:
+        lines.append(
+            f"Kernel 标识：{status.kernel_id} (PID {status.kernel_pid}，"
+            f"代次 {status.kernel_generation}，已执行 {status.execution_count} 次)"
+        )
+    if status.active_execution_id:
+        lines.append(f"活动前台执行：{status.active_execution_id}")
+    if status.last_state_change:
+        lines.append(f"最近状态变化：{status.last_state_change}")
+    if status.summary:
+        lines.append(f"说明：{status.summary}")
+    return "\n".join(lines)
+
+
+def _format_stop_text(result: BackendStopResult) -> str:
+    """将停止工程后端结果渲染为中文状态变化说明。"""
+    prev_label = BACKEND_STATE_LABELS.get(result.previous_state, result.previous_state)
+    lines = [
+        f"工作区：{result.workspace}",
+        f"状态变化：{prev_label} -> 已停止",
+    ]
+    if result.previous_backend_id:
+        lines.append(
+            f"原后端：{result.previous_backend_id} (PID {result.previous_pid}，"
+            f"Kernel PID {result.previous_kernel_pid})"
+        )
+    lines.append(f"影响说明：{result.impact_summary}")
+    for warn in result.warnings:
+        lines.append(f"警告：{warn}")
+    return "\n".join(lines)
+
+
+def _format_interrupt_text(result: KernelInterruptResult) -> str:
+    """将中断前台计算结果渲染为中文状态变化说明。"""
+    prev_label = KERNEL_STATE_LABELS.get(result.previous_kernel_state, result.previous_kernel_state)
+    curr_label = KERNEL_STATE_LABELS.get(result.kernel_state, result.kernel_state)
+    action_text = "已发送中断信号" if result.interrupted else "无需中断（当前空闲）"
+    lines = [
+        f"工作区：{result.workspace}",
+        f"后端：{result.backend_id} | Kernel：{result.kernel_id} (代次 {result.kernel_generation})",
+        f"中断动作：{action_text} | Kernel 状态：{prev_label} -> {curr_label}",
+        f"影响说明：{result.impact_summary}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_restart_text(result: KernelRestartResult) -> str:
+    """将重置持久化 Kernel 结果渲染为中文状态变化说明。"""
+    lines = [
+        f"工作区：{result.workspace}",
+        f"后端：{result.backend_id}（保持运行）",
+        f"Kernel 变更：{result.previous_kernel_id} (代次 {result.previous_kernel_generation}，"
+        f"PID {result.previous_kernel_pid}) -> {result.kernel_id} "
+        f"(代次 {result.kernel_generation}，PID {result.kernel_pid})",
+        f"影响说明：{result.impact_summary}",
+    ]
+    return "\n".join(lines)
+
+
+def _emit_execution_text(result: KernelExecutionResult) -> None:
+    """将单次代码执行结果的标准输出、返回值与异常渲染到终端。"""
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.stderr:
+        print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
+    if result.result_text is not None:
+        print(result.result_text)
+    if result.error is not None:
+        if result.error.traceback:
+            print("\n".join(result.error.traceback), file=sys.stderr)
+        else:
+            print(f"{result.error.ename}: {result.error.evalue}", file=sys.stderr)
+    if result.status != "ok":
+        print(f"执行状态：{result.status}（{result.summary}）", file=sys.stderr)
+
+
+def _execution_exit_code(status: str) -> int:
+    """将执行状态映射为 CLI 退出码。"""
+    if status == "ok":
+        return 0
+    if status == "interrupted":
+        return 130
+    return 1
+
+
 def _run_init(args: argparse.Namespace) -> int:
     """执行 emberlab init 子命令。"""
     try:
         result = init_project(Path(args.workspace), force=args.force)
     except ValueError as exc:
-        print(f"错误：{exc}", file=sys.stderr)
-        return 1
+        return _print_error(exc, as_json=args.as_json)
 
     if args.as_json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
@@ -152,14 +340,192 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if report.offline_ready else 1
 
 
+def _run_start(args: argparse.Namespace) -> int:
+    """执行 emberlab start 子命令。"""
+    try:
+        status = start_backend(Path(args.workspace), timeout_s=args.timeout)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(status.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_backend_status_text(status))
+    return 0
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    """执行 emberlab status 子命令。"""
+    try:
+        status = get_backend_status(Path(args.workspace))
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(status.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_backend_status_text(status))
+    return 0
+
+
+def _run_stop(args: argparse.Namespace) -> int:
+    """执行 emberlab stop 子命令。"""
+    try:
+        result = stop_backend(Path(args.workspace), timeout_s=args.timeout)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_stop_text(result))
+    return 0
+
+
+def _run_interrupt(args: argparse.Namespace) -> int:
+    """执行 emberlab interrupt 子命令。"""
+    try:
+        result = interrupt_kernel(Path(args.workspace))
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_interrupt_text(result))
+    return 0
+
+
+def _run_restart(args: argparse.Namespace) -> int:
+    """执行 emberlab restart 子命令。"""
+    try:
+        result = restart_kernel(Path(args.workspace), timeout_s=args.timeout)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_restart_text(result))
+    return 0
+
+
+def _handle_repl_command(client: PersistentKernelClient, stripped: str, timeout_s: float) -> bool:
+    """处理交互会话内的单行控制指令或代码执行，返回 False 表示退出会话。"""
+    if stripped in (":quit", ":exit"):
+        return False
+    if stripped == ":status":
+        print(_format_backend_status_text(client.status()))
+        return True
+    if stripped == ":interrupt":
+        print(_format_interrupt_text(client.interrupt()))
+        return True
+    if stripped == ":restart":
+        print(_format_restart_text(client.restart()))
+        return True
+    result = client.execute(stripped, timeout_s=timeout_s)
+    _emit_execution_text(result)
+    return True
+
+
+def _read_repl_line(is_tty: bool) -> str | None:
+    """读取交互会话的一行输入，EOF 时返回 None。"""
+    if is_tty:
+        try:
+            return input("emberlab> ")
+        except EOFError:
+            return None
+    line = sys.stdin.readline()
+    return None if line == "" else line.rstrip("\r\n")
+
+
+def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
+    """运行持久化 Kernel 交互连接会话，退出时仅断开终端而不停止后端。"""
+    status = client.status()
+    print(
+        f"已连接到工程持久化 Kernel：{status.project_name} | "
+        f"后端 {status.backend_id} | Kernel {status.kernel_id} (代次 {status.kernel_generation})"
+    )
+    print(
+        "提示：输入 Python 语句执行，或使用 :status / :interrupt / :restart / :quit；"
+        "断开终端不停止后端。"
+    )
+
+    is_tty = bool(sys.stdin.isatty())
+    while True:
+        try:
+            raw = _read_repl_line(is_tty)
+        except KeyboardInterrupt:
+            print(
+                "\n提示：已取消当前输入；如需中断 Kernel 计算请输入 :interrupt，"
+                "退出请输入 :quit。"
+            )
+            continue
+        if raw is None:
+            break
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            keep_going = _handle_repl_command(client, stripped, timeout_s)
+        except KernelBackendError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            continue
+        if not keep_going:
+            break
+
+    print("已断开终端连接，工程后端与持久化 Kernel 仍在后台运行，可随时重新连接。")
+    return 0
+
+
+def _execute_connect_session(args: argparse.Namespace) -> int:
+    """在建立持久化 Kernel 连接后分派交互会话或单次代码执行。"""
+    with connect_kernel(Path(args.workspace), auto_start=args.auto_start) as client:
+        if args.code is None:
+            return _run_repl_session(client, args.timeout)
+        snippet = sys.stdin.read() if args.code == "-" else args.code
+        result = client.execute(snippet, timeout_s=args.timeout)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        _emit_execution_text(result)
+    return _execution_exit_code(result.status)
+
+
+def _run_connect(args: argparse.Namespace) -> int:
+    """执行 emberlab connect 子命令（单次代码片段或交互连接会话）。"""
+    if args.code is None and args.as_json:
+        return _print_error(
+            ValueError("交互会话模式不支持 --json，请通过 -c/--code 提交单次代码片段。"),
+            as_json=True,
+        )
+
+    try:
+        return _execute_connect_session(args)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+
+COMMAND_DISPATCH = {
+    "init": _run_init,
+    "doctor": _run_doctor,
+    "start": _run_start,
+    "status": _run_status,
+    "stop": _run_stop,
+    "connect": _run_connect,
+    "interrupt": _run_interrupt,
+    "restart": _run_restart,
+}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """emberlab 命令行主入口，返回进程退出码。"""
     _configure_stdio_utf8()
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command == "init":
-        return _run_init(args)
-    return _run_doctor(args)
+    handler = COMMAND_DISPATCH[args.command]
+    return handler(args)
 
 
 if __name__ == "__main__":
