@@ -11,6 +11,11 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
+from emberlab._cli_takeover import (
+    register_takeover_subcommands,
+    run_export,
+    run_inspect_vars,
+)
 from emberlab.background_tasks import (
     confirm_background_task_recovery,
     get_background_task,
@@ -547,6 +552,7 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="目标 Lab Bridge 方法名（如 lab.status / lab.execute）",
     )
+    register_takeover_subcommands(subparsers)
     return parser
 
 
@@ -1019,8 +1025,19 @@ def _format_task_dict_text(payload: dict[str, object]) -> str:
         lines.append(f"产物：{task_data['artifact_path']}")
     if task_data.get("result_count") is not None:
         lines.append(f"结果数：{task_data['result_count']}")
+    if task_data.get("is_stale"):
+        lines.append(
+            f"[过期数据提示] {task_data.get('stale_reason') or '结果已过期'} "
+            f"(最后有效样本={task_data.get('last_valid_sample_time')}, "
+            f"最后有效结果={task_data.get('last_valid_result_at')})"
+        )
+    if task_data.get("pending_confirmation") is not None or state == "awaiting_reconfirm":
+        lines.append(
+            "[待确认恢复] 检测到断连或会话/固件切换边界，"
+            "请人工核对后使用 --action confirm-recovery 确认开启独立分段。"
+        )
     if task_data.get("last_error"):
-        lines.append(f"错误：{task_data['last_error']}")
+        lines.append(f"[错误提示] {task_data['last_error']}")
     impact = payload.get("impact_summary") or task_data.get("summary")
     if impact:
         lines.append(f"说明：{impact}")
@@ -1133,6 +1150,22 @@ def _dispatch_tasks_action(args: argparse.Namespace) -> dict[str, object] | list
     return [item.to_dict() for item in list_background_tasks(ws)]
 
 
+def _format_task_list_line(item: dict[str, object]) -> str:
+    """将统一任务列表中的单条摘要格式化为带错误/过期/待确认标记的文本行。"""
+    tags: list[str] = []
+    if item.get("has_error") or item.get("last_error"):
+        tags.append("【错误】")
+    if item.get("is_stale"):
+        tags.append("【过期】")
+    if item.get("pending_reconfirm") or item.get("state") == "awaiting_reconfirm":
+        tags.append("【待确认】")
+    prefix = "".join(tags)
+    mode_tag = f"/{item['mode']}" if item.get("mode") else ""
+    state = item.get("state") or item.get("status")
+    art = item.get("artifact_path") or ""
+    return f"{prefix}{item['task_id']} [{state}] {item['kind']}{mode_tag} -> {art}"
+
+
 def _print_tasks_text_output(payload: dict[str, object] | list[dict[str, object]]) -> None:
     """以简洁中文文本打印任务列表、结果列表或单任务详情。"""
     if isinstance(payload, list):
@@ -1140,10 +1173,7 @@ def _print_tasks_text_output(payload: dict[str, object] | list[dict[str, object]
             print("当前工程暂无隔离后台任务。")
             return
         for item in payload:
-            mode_tag = f"/{item['mode']}" if item.get("mode") else ""
-            state = item.get("state") or item.get("status")
-            art = item["artifact_path"]
-            print(f"{item['task_id']} [{state}] {item['kind']}{mode_tag} -> {art}")
+            print(_format_task_list_line(item))
         return
     if "results" in payload and isinstance(payload["results"], list):
         print(f"任务 {payload['task_id']} 共返回 {len(payload['results'])} 条结果。")
@@ -1163,12 +1193,18 @@ def _run_tasks(args: argparse.Namespace) -> int:
     except (KernelBackendError, ValueError, OSError) as exc:
         return _print_error(exc, as_json=args.as_json)
 
+    is_submit = args.submit_code is not None or args.submit_script is not None
+    exit_code = (
+        1
+        if is_submit and isinstance(payload, dict) and payload.get("state") == "failed"
+        else 0
+    )
     if args.as_json:
         output = {"tasks": payload} if isinstance(payload, list) else payload
         print(json.dumps(output, ensure_ascii=False, indent=2))
-        return 0
+        return exit_code
     _print_tasks_text_output(payload)
-    return 0
+    return exit_code
 
 
 def _run_audit(args: argparse.Namespace) -> int:
@@ -1496,6 +1532,8 @@ COMMAND_DISPATCH = {
     "submit": _run_submit,
     "runs": _run_runs,
     "replay": _run_replay,
+    "inspect-vars": run_inspect_vars,
+    "export": run_export,
     "verify-raw": _run_verify_raw,
     "mcp-dispatch": _run_mcp_dispatch,
 }

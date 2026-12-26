@@ -1,0 +1,136 @@
+{
+  "ticket": "T20",
+  "issue": "#21",
+  "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+  "python_version": "3.12.12",
+  "unified_with_main_t16_t18_t19": true,
+  "hardware_executed": false,
+  "hardware_verified": false,
+  "a3_hardware_status": "unverified",
+  "a4_hardware_status": "unverified",
+  "real_credentials_used": false,
+  "permissions_modified": false,
+  "bridge_write_methods_called": [],
+  "t19_mcp_compute_bridge": {
+    "initial_status_running": false,
+    "lab_execute_auto_started": true,
+    "lab_execute_status": "completed",
+    "lab_results_handoff": {
+      "handoff": "agent_context_ok"
+    }
+  },
+  "variable_inspection": {
+    "bridge_connected": true,
+    "realtime_capable": true,
+    "sampling_active": true,
+    "active_session_id": "dbg-sess-t20-verify-01",
+    "active_session_from_debug_status_distinct_from_lab_stream": true,
+    "firmware_not_fabricated": true,
+    "invoked_readonly_methods": [
+      "capabilities",
+      "variables.list",
+      "variables.list",
+      "watch.list",
+      "chart.panels.list",
+      "chart.history.status",
+      "sampling.status",
+      "debug.status",
+      "variables.read"
+    ],
+    "variables_list_pagination": {
+      "pages_fetched": 2,
+      "listed_count": 207,
+      "reported_total": 207,
+      "truncated": false
+    },
+    "variable_count": 207,
+    "partial_read_error_detected": true,
+    "motor_speed": {
+      "variable": "motor.speed",
+      "value_type": "float64",
+      "address": "0x20000100",
+      "current_value": 100.0,
+      "read_ok": true,
+      "read_error": null,
+      "watched": true,
+      "chart_visible": true,
+      "has_history": true,
+      "earliest_available_time": 1000.0,
+      "latest_available_time": 5000.0,
+      "history_sample_count": 42,
+      "channel_declared": true,
+      "channel_alias": "speed",
+      "quantity": "angular_velocity",
+      "unit": "rpm",
+      "scale": 1.0,
+      "offset": 0.0,
+      "role": "measured_output",
+      "confirmation_status": "confirmed",
+      "warnings": []
+    }
+  },
+  "takeover_checks": {
+    "human_read_agent_kernel_context": true,
+    "old_task_snapshot_sha_preserved": true,
+    "old_task_version_after_edit_and_restart": "v1",
+    "new_task_version_after_edit": "v2",
+    "recovery_new_segment_id": "seg-002",
+    "silent_stitching_occurred": false,
+    "unsubscribed_count": 4
+  },
+  "offline_no_ai_exports": {
+    "stale_task_export": {
+      "ai_used": false,
+      "has_stale_data": true,
+      "alert_codes": [
+        "STALE_DATA",
+        "HARDWARE_UNVERIFIED"
+      ]
+    },
+    "failed_task_export": {
+      "ai_used": false,
+      "has_error": true,
+      "alert_codes": [
+        "TASK_ERROR",
+        "STALE_DATA",
+        "HARDWARE_UNVERIFIED"
+      ]
+    },
+    "failed_task_csv_export": {
+      "ai_used": false,
+      "has_error": true,
+      "alert_codes": [
+        "TASK_ERROR",
+        "STALE_DATA",
+        "HARDWARE_UNVERIFIED"
+      ]
+    },
+    "t18_generic_task_offline_boundary": {
+      "online_completed": true,
+      "offline_export_returncode": 1,
+      "offline_export_error_code": "INVALID_ARGUMENT"
+    }
+  },
+  "pending_real_hardware_items": [
+    "真实 MCU + 普通传感器持续采样下，经真实 EmberProbe MCP 查验变量并提交滚动脚本，完成 A3 实机签收。",
+    "真实 VS Code + 兼容 EmberProbe 扩展关闭波形图表与退出外部 AI 对话后，核对后台任务持续更新与上游采样零阻塞。",
+    "真实设备会话中断/重刷固件场景下，验证人工无 AI 接管、跨会话核对确认分段恢复与离线导出全链路实机签收（留待 T23）。"
+  ],
+  "upstream_t19_dev_copy_check": {
+    "verified": true,
+    "mode": "real_routes_and_mcp_tools_with_real_shape_host_loopback",
+    "package_version": "0.9.7",
+    "build_version_label": "v0.9.7 beta",
+    "variables_list_ok": true,
+    "variables_list_total": 207,
+    "variables_list_pages_fetched": 2,
+    "debug_session_id": "dbg-sess-t20-up-01",
+    "lab_stream_session_id": "lab-stream-t20-up-01",
+    "session_ids_distinct": true,
+    "mcp_lab_execute_status": "completed",
+    "mcp_lab_results_note": "from_real_mcp_lab_execute",
+    "human_read_mcp_kernel_context": true,
+    "offline_export_ai_used": false,
+    "unsubscribed_count": 1
+  }
+}
