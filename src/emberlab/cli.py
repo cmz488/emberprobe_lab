@@ -1674,6 +1674,8 @@ def _execute_report_export(args: argparse.Namespace) -> ExportedReportBundle:
 
     ws = Path(args.workspace)
     if args.from_json is not None:
+        if args.with_replay or args.replay_run_id is not None:
+            raise ValueError("--from-json 模式不能与 --with-replay 或 --replay-run-id 同时使用。")
         if not args.output_dir:
             raise ValueError("--from-json 模式必须显式提供 --output-dir。")
         src_path = Path(args.from_json).expanduser().resolve()

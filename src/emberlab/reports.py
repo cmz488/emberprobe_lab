@@ -80,6 +80,35 @@ def _atomic_write_text(path: Path, text: str) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _validate_export_filename(filename: str, label: str) -> str:
+    """校验导出文件名为纯文件名（禁止目录分隔符、..、盘符与符号链接穿越）。"""
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError(f"{label} 必须为非空文件名：{filename!r}")
+    cleaned = filename.strip()
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(f"{label} 禁止包含路径分隔符、盘符或上级目录引用：{filename!r}")
+    return cleaned
+
+
+def _resolve_export_file_path(out_root: Path, filename: str, label: str) -> Path:
+    """将已校验的纯文件名安全解析至导出根目录内并拒绝符号链接。"""
+    safe_name = _validate_export_filename(filename, label)
+    raw_target = out_root / safe_name
+    if raw_target.is_symlink():
+        raise ValueError(f"{label} 禁止写入符号链接：{filename!r}")
+    resolved = raw_target.resolve()
+    if resolved.parent != out_root:
+        raise ValueError(f"{label} 解析路径越出导出目录：{filename!r}")
+    return resolved
+
+
 def _validate_export_output_dir(output_dir: Path) -> Path:
     """校验报告导出目录，禁止写入运行态 .runtime 或既有不可变固化运行目录内部。"""
     resolved = output_dir.expanduser().resolve()
@@ -1388,8 +1417,8 @@ def export_report(
         json.dumps(final_report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     )
 
-    json_path = out_root / json_name
-    markdown_path = out_root / markdown_name
+    json_path = _resolve_export_file_path(out_root, json_name, "json_name")
+    markdown_path = _resolve_export_file_path(out_root, markdown_name, "markdown_name")
     json_sha = _atomic_write_text(json_path, json_text)
     md_sha = _atomic_write_text(markdown_path, md_text)
     return ExportedReportBundle(

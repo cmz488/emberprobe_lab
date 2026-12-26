@@ -781,11 +781,9 @@ def _write_damping_script(script_path: Path) -> None:
     )
 
 
-def _write_pid_script(script_path: Path, holdout_path: Path) -> None:
-    """写出供固化运行与 T21 离线重放使用的一阶辨识+验证+PID 整定报告脚本。"""
-    holdout_literal = holdout_path.as_posix()
+def _write_pid_script(script_path: Path, holdout_run_id: str) -> None:
+    """写出供固化运行与 T21 离线重放使用的一阶辨识+验证+PID 报告脚本（读取固化留出运行）。"""
     script_path.write_text(
-        "from pathlib import Path\n"
         "import emberlab\n\n"
         "cmap = emberlab.parse_channel_map(\n"
         "    {\n"
@@ -826,7 +824,9 @@ def _write_pid_script(script_path: Path, holdout_path: Path) -> None:
         "    loop_mode='open_loop',\n"
         ")\n"
         "ident = fit_run.identify_first_order(fit_io)\n"
-        f"val_ds = emberlab.load_recording(Path({holdout_literal!r}))\n"
+        f"val_rec = emberlab.get_run_record(emberlab_ctx.workspace, {holdout_run_id!r})\n"
+        "assert val_rec.input.recording_file is not None\n"
+        "val_ds = emberlab.load_recording(val_rec.run_dir / val_rec.input.recording_file)\n"
         "val_run = emberlab.create_run(emberlab.RecordingSource(val_ds), name='cli-thermal-val')\n"
         "val_io = val_run.validate_io(\n"
         "    val_run.freeze_window(),\n"
@@ -906,10 +906,25 @@ def test_cli_report_export_and_verify_with_t21_offline_replay(tmp_path: Path) ->
         val_in = ws / "emberlab" / "thermal_holdout.json"
         shutil.copyfile(emberlab.sample_thermal_step_holdout_recording_path(), val_in)
 
+        sub_holdout = _run_cli(
+            "submit",
+            str(ws),
+            "-c",
+            "emberlab_ctx.record_result({'role': 'holdout_input_snapshot'})",
+            "--input",
+            str(val_in),
+            "--name",
+            "holdout-input-snapshot",
+            "--json",
+            cwd=ws,
+        )
+        assert sub_holdout.returncode == 0, sub_holdout.stderr
+        holdout_run_id = json.loads(sub_holdout.stdout)["run_id"]
+
         damp_script = ws / "emberlab" / "scripts" / "run_damping.py"
         pid_script = ws / "emberlab" / "scripts" / "run_pid.py"
         _write_damping_script(damp_script)
-        _write_pid_script(pid_script, val_in)
+        _write_pid_script(pid_script, holdout_run_id)
 
         sub_damp = _run_cli(
             "submit",
@@ -950,6 +965,7 @@ def test_cli_report_export_and_verify_with_t21_offline_replay(tmp_path: Path) ->
         mech_in.unlink()
         pid_script.unlink()
         fit_in.unlink()
+        val_in.unlink()
 
         # 1) CLI 导出阻尼报告并联动执行 T21 离线重放（--with-replay）。
         damp_out = tmp_path / "exported_damping"
@@ -1094,6 +1110,162 @@ def test_cli_report_export_and_verify_with_t21_offline_replay(tmp_path: Path) ->
             item["code"] == "replay_missing_materials"
             for item in miss_json["retest_requirements"]
         )
+
+        # 6) --from-json 不能与 --with-replay 或 --replay-run-id 共存。
+        bad_cli = _run_cli(
+            "report",
+            "export",
+            "--from-json",
+            exp_pid_json["json_path"],
+            "--with-replay",
+            "--output-dir",
+            str(tmp_path / "bad_export"),
+            "--json",
+            cwd=tmp_path,
+        )
+        assert bad_cli.returncode == 1
+        assert "不能与 --with-replay" in bad_cli.stderr
     finally:
         with contextlib.suppress(Exception):
             stop_backend(ws, timeout_s=8.0)
+
+
+def test_review_round1_nine_tamper_and_boundary_defects(tmp_path: Path) -> None:
+    """回归覆盖第一轮独立审查全部 9 项离线复核篡改与路径穿越缺陷。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=6)
+    pid_report = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    )
+    pid_out = tmp_path / "pid_base"
+    pid_bundle = emberlab.export_report(pid_report, pid_out)
+    pid_doc = json.loads(pid_bundle.json_path.read_text(encoding="utf-8"))
+
+    # 1) 删除 pid_tuning 但保留 recommendation_status="recommended" 必须失败。
+    d1 = json.loads(json.dumps(pid_doc))
+    d1["pid_tuning"] = None
+    v1 = emberlab.verify_first_order_pid_report(d1)
+    assert v1.passed is False and v1.ranking_verified is False
+
+    # 2) 删除 holdout_validation（PID 与完整阻尼报告均拦截）。
+    d2 = json.loads(json.dumps(pid_doc))
+    d2["holdout_validation"] = None
+    assert emberlab.verify_first_order_pid_report(d2).passed is False
+
+    src_fit, cmap_fit = _make_synthetic_free_decay_source(session_id="r1-dfit", amplitude=32.0)
+    run_fit = emberlab.create_run(src_fit, name="r1-dfit")
+    io_fit = run_fit.validate_io(
+        run_fit.freeze_window(),
+        output_channel="disp_mm",
+        channel_map=cmap_fit,
+        loop_mode="open_loop",
+    )
+    phys_cfg = emberlab.PhysicalConstraints(
+        coordinate_kind="translational",
+        inertia_value=0.5,
+        inertia_unit="kg",
+        inertia_std_error=0.005,
+        calibrated=True,
+        coordinate_calibrated=True,
+        evidence="scale_cal_2026",
+    )
+    est_phys = run_fit.estimate_damping(io_fit, physical_constraints=phys_cfg)
+    src_val, cmap_val = _make_synthetic_free_decay_source(
+        session_id="r1-dval", amplitude=32.0, t_offset=0.5, noise_sigma=0.005, seed=91
+    )
+    run_val = emberlab.create_run(src_val, name="r1-dval")
+    io_val = run_val.validate_io(
+        run_val.freeze_window(),
+        output_channel="disp_mm",
+        channel_map=cmap_val,
+        loop_mode="open_loop",
+    )
+    hv_damp = run_val.validate_model(
+        est_phys,
+        io_val,
+        thresholds=emberlab.ValidationThresholds(
+            max_rmse=0.2, max_abs_bias=0.1, unit="mm", source="preregistered://r1-damp"
+        ),
+    )
+    damp_report = emberlab.build_damping_report(est_phys, holdout_validation=hv_damp)
+    damp_doc = damp_report.to_dict()
+
+    d2_damp = json.loads(json.dumps(damp_doc))
+    d2_damp["holdout_validation"] = None
+    assert emberlab.verify_damping_report(d2_damp).passed is False
+
+    # 3) 篡改 holdout_validation.thresholds 远小于实际误差但保留 status='validated' 必须失败。
+    d3 = json.loads(json.dumps(pid_doc))
+    d3["holdout_validation"]["thresholds"]["max_rmse"] = 1e-9
+    d3["holdout_validation"]["thresholds"]["max_abs_bias"] = 1e-9
+    assert emberlab.verify_first_order_pid_report(d3).passed is False
+
+    # 4) 篡改 holdout_validation.predicted_output 为全 0（PID 与阻尼均拦截）。
+    d4_pid = json.loads(json.dumps(pid_doc))
+    d4_pid["holdout_validation"]["predicted_output"] = [0.0] * len(
+        d4_pid["holdout_validation"]["predicted_output"]
+    )
+    assert emberlab.verify_first_order_pid_report(d4_pid).passed is False
+
+    d4_damp = json.loads(json.dumps(damp_doc))
+    d4_damp["holdout_validation"]["predicted_output"] = [0.0] * len(
+        d4_damp["holdout_validation"]["predicted_output"]
+    )
+    assert emberlab.verify_damping_report(d4_damp).passed is False
+
+    # 5) 篡改 candidate_table kp 或 tuning controller kp 或三方同步改 kp（保留原轨迹）全部拦截。
+    d5a = json.loads(json.dumps(pid_doc))
+    d5a["candidate_table"][1]["kp"] = 999.0
+    assert emberlab.verify_first_order_pid_report(d5a).passed is False
+
+    d5b = json.loads(json.dumps(pid_doc))
+    d5b["pid_tuning"]["candidates"][0]["controller"]["kp"] = 12345.0
+    assert emberlab.verify_first_order_pid_report(d5b).passed is False
+
+    d5c = json.loads(json.dumps(pid_doc))
+    target_cid = d5c["pid_tuning"]["candidates"][0]["candidate_id"]
+    d5c["pid_tuning"]["candidates"][0]["parameters"]["kp"] = 12345.0
+    d5c["pid_tuning"]["candidates"][0]["controller"]["kp"] = 12345.0
+    d5c["pid_tuning"]["candidates"][0]["simulation"]["controller"]["kp"] = 12345.0
+    for row in d5c["candidate_table"]:
+        if row["candidate_id"] == target_cid:
+            row["kp"] = 12345.0
+    assert emberlab.verify_first_order_pid_report(d5c).passed is False
+
+    # 6) 删除导出 JSON 的 figures 或 --no-figures 导出后路径复核必须失败。
+    no_fig_bundle = emberlab.export_report(
+        pid_report, tmp_path / "pid_no_figs", include_figures=False
+    )
+    v6a = emberlab.verify_first_order_pid_report(no_fig_bundle.json_path)
+    assert v6a.passed is False and v6a.figures_verified is False
+
+    d6 = json.loads(json.dumps(pid_doc))
+    d6["figures"] = []
+    empty_fig_path = pid_out / "empty_figs.json"
+    empty_fig_path.write_text(json.dumps(d6, ensure_ascii=False, indent=2), encoding="utf-8")
+    v6b = emberlab.verify_first_order_pid_report(empty_fig_path)
+    assert v6b.passed is False and v6b.figures_verified is False
+
+    # 7) 导出文件名路径穿越（json_name / markdown_name）必须拒绝。
+    with pytest.raises(ValueError, match="json_name"):
+        emberlab.export_report(pid_report, tmp_path / "safe_out", json_name="../../escape.json")
+    with pytest.raises(ValueError, match="markdown_name"):
+        emberlab.export_report(pid_report, tmp_path / "safe_out", markdown_name="../escape.md")
+
+    # 8) 阻尼 physical_damping 删除/篡改必须拦截。
+    d8a = json.loads(json.dumps(damp_doc))
+    d8a["estimation"]["physical_damping"] = None
+    d8a["estimation"]["physical_damping_rejection_reasons"] = ["missing_physical_constraints"]
+    assert emberlab.verify_damping_report(d8a).passed is False
+
+    d8b = json.loads(json.dumps(damp_doc))
+    d8b["estimation"]["physical_damping"]["damping_coefficient"] = 888.0
+    assert emberlab.verify_damping_report(d8b).passed is False
+
+    # 9) identifiable=True 且 model=None 内部不一致必须拦截。
+    d9_damp = json.loads(json.dumps(damp_doc))
+    d9_damp["estimation"]["model"] = None
+    assert emberlab.verify_damping_report(d9_damp).passed is False
+
+    d9_pid = json.loads(json.dumps(pid_doc))
+    d9_pid["identification"]["model"] = None
+    assert emberlab.verify_first_order_pid_report(d9_pid).passed is False

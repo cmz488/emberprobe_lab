@@ -79,7 +79,7 @@ def _rmtree_with_retry(path: Path, *, timeout_s: float = 5.0) -> None:
         time.sleep(0.05)
 
 
-def _write_scripts(ws: Path, holdout_path: Path) -> tuple[Path, Path]:
+def _write_scripts(ws: Path, holdout_run_id: str) -> tuple[Path, Path]:
     """在隔离工程 scripts 目录写入阻尼报告与一阶模型 PID 对照报告分析脚本。"""
     damp_script = ws / "emberlab" / "scripts" / "t22_damping_report.py"
     damp_script.write_text(
@@ -115,9 +115,7 @@ def _write_scripts(ws: Path, holdout_path: Path) -> tuple[Path, Path]:
     )
 
     pid_script = ws / "emberlab" / "scripts" / "t22_pid_report.py"
-    holdout_lit = holdout_path.as_posix()
     pid_script.write_text(
-        "from pathlib import Path\n"
         "import emberlab\n\n"
         "cmap = emberlab.parse_channel_map(\n"
         "    {\n"
@@ -155,7 +153,9 @@ def _write_scripts(ws: Path, holdout_path: Path) -> tuple[Path, Path]:
         "    output_channel='block_temp_adc', channel_map=cmap, loop_mode='open_loop',\n"
         ")\n"
         "ident = fit_run.identify_first_order(fit_io)\n"
-        f"val_ds = emberlab.load_recording(Path({holdout_lit!r}))\n"
+        f"val_rec = emberlab.get_run_record(emberlab_ctx.workspace, {holdout_run_id!r})\n"
+        "assert val_rec.input.recording_file is not None\n"
+        "val_ds = emberlab.load_recording(val_rec.run_dir / val_rec.input.recording_file)\n"
         "val_run = emberlab.create_run(emberlab.RecordingSource(val_ds), name='t22-verify-val')\n"
         "val_io = val_run.validate_io(\n"
         "    val_run.freeze_window(), input_channel='heater_pwm_ccr',\n"
@@ -218,7 +218,21 @@ def _run_verification_in_dir(base: Path) -> dict[str, object]:
         shutil.copyfile(emberlab.sample_mechanical_decay_recording_path(), mech_in)
         shutil.copyfile(emberlab.sample_thermal_step_fit_recording_path(), fit_in)
         shutil.copyfile(emberlab.sample_thermal_step_holdout_recording_path(), val_in)
-        damp_script, pid_script = _write_scripts(ws, val_in)
+        sub_val = _run_cli(
+            "submit",
+            str(ws),
+            "-c",
+            "emberlab_ctx.record_result({'role': 'holdout_input_snapshot'})",
+            "--input",
+            str(val_in),
+            "--name",
+            "t22-holdout-input",
+            "--json",
+            cwd=ws,
+        )
+        assert sub_val.returncode == 0, sub_val.stderr
+        holdout_run_id = json.loads(sub_val.stdout)["run_id"]
+        damp_script, pid_script = _write_scripts(ws, holdout_run_id)
 
         sub_damp = _run_cli(
             "submit",
@@ -256,6 +270,7 @@ def _run_verification_in_dir(base: Path) -> dict[str, object]:
         mech_in.unlink()
         pid_script.unlink()
         fit_in.unlink()
+        val_in.unlink()
 
         damp_out = base / "out_damping"
         exp_damp = _run_cli(
