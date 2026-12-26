@@ -538,18 +538,26 @@ def test_real_cli_cross_platform_install_start_and_fixed_recording_replay() -> N
     assert _scan_sensitive_leaks(payload, "local_replay") == []
 
 
-def test_repo_t24_evidence_bundle_if_present_is_consistent_and_blocks_release() -> None:
-    """若仓库已固化 T24 首版证据汇总包，核对全部引用路径真实存在且强制禁止标为已发布。"""
+def test_repo_t24_evidence_bundle_is_present_consistent_and_blocks_release() -> None:
+    """核对仓库固化的双平台 CI 证据与 A1–A14 汇总包真实存在、自洽且强制禁止标为已发布。"""
+    linux_path = REPO_ROOT / "docs" / "evidence" / "t24-replay-linux-ci.json"
+    win_path = REPO_ROOT / "docs" / "evidence" / "t24-replay-windows-ci.json"
     bundle_path = REPO_ROOT / "docs" / "evidence" / "t24-v0.1-evidence-bundle.json"
-    if not bundle_path.is_file():
-        pytest.skip("尚未固化双平台 CI 汇总包 t24-v0.1-evidence-bundle.json")
+    assert linux_path.is_file()
+    assert win_path.is_file()
+    assert bundle_path.is_file()
 
     bundle = load_release_evidence_bundle(bundle_path)
+    assert bundle.linux_replay == emberlab.load_platform_replay_evidence(linux_path)
+    assert bundle.windows_replay == emberlab.load_platform_replay_evidence(win_path)
     report = verify_release_evidence_bundle(bundle)
     assert report.software_verification_passed is True
     assert report.cross_platform_passed is True
     assert report.release_ready is False
+    assert report.all_criteria_passed is False
     assert report.release_status == "release_blocked_unverified_hardware"
+    assert report.hardware_platforms_covered == ()
+    assert report.issues == ()
 
     for entry in bundle.criteria:
         for ref in entry.evidence_refs:

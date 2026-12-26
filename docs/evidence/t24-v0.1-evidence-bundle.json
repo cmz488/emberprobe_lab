@@ -1,0 +1,787 @@
+{
+  "schema_version": 1,
+  "ticket": "v0.1-T24",
+  "issue": "#25",
+  "generated_at": "2026-12-26T12:09:55.905764+00:00",
+  "claimed_release_ready": false,
+  "claimed_release_status": "release_blocked_unverified_hardware",
+  "claimed_all_criteria_passed": false,
+  "upstream_build": {
+    "repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+    "baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+    "version_label": "EmberProbe v0.9.7 beta + T11/T19 最小增量补丁",
+    "patches": [
+      "upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch",
+      "upstream/emberprobe-48c61bce-t19/0002-t19-mcp-lab-compute-forwarding.patch"
+    ],
+    "diff_from_official_release": "上游基线 48c61bce 及正式发布版均不包含 T11 独立实时订阅路由（lab.subscribe / lab.pull / lab.history.query / lab.unsubscribe）及 T19 现有 MCP 计算转发工具（lab_status / lab_start / lab_execute / lab_results / lab_interrupt / lab_restart / lab_stop）；未向上游仓库提交 PR。",
+    "upstream_pr_submitted": false
+  },
+  "linux_replay": {
+    "schema_version": 1,
+    "generated_at": "2026-12-26T11:59:07.134505+00:00",
+    "os_name": "Linux",
+    "platform_label": "Linux 7.0.0-1021-aws (x86_64)",
+    "machine": "x86_64",
+    "python_version": "3.12.16",
+    "package_name": "emberprobe-lab",
+    "package_version": "0.1.0",
+    "git_commit_sha": "d0237b97860496d7324aab24da4c2e600eade70e",
+    "execution_environment": "ci_github_actions",
+    "ci_run_url": "https://github.com/cmz488/emberprobe_lab/actions/runs/51942601506",
+    "ci_job_name": "test-and-smoke (Linux)",
+    "hardware_executed": false,
+    "hardware_verified": false,
+    "real_credentials_used": false,
+    "isolated_temp_projects_only": true,
+    "install_and_start": {
+      "version_returncode": 0,
+      "cli_version_output": "emberlab 0.1.0",
+      "doctor_before_init_returncode": 1,
+      "doctor_before_init_offline_ready": false,
+      "init_returncode": 0,
+      "doctor_after_init_returncode": 0,
+      "doctor_after_init_offline_ready": true,
+      "doctor_after_init_online_ready": false,
+      "start_returncode": 0,
+      "start_backend_state": "running",
+      "start_kernel_state": "idle",
+      "status_returncode": 0,
+      "status_backend_state": "running",
+      "status_kernel_generation": 1,
+      "stop_returncode": 0,
+      "stop_new_state": "stopped"
+    },
+    "replays": [
+      {
+        "case_id": "temperature_stats_replay",
+        "dataset_id": "sample-thermal-recording-v1",
+        "session_id": "rec-thermal-001",
+        "firmware": "stm32f4-thermal-demo@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "7fe7d191a8d4660ce018ffcd1e6b9819148f70d72c06f98fc094f5aec7c938b6",
+        "auxiliary_recording_canonical_sha256": null,
+        "script_sha256": "d74d21ef88b85850d6bfca423818d28ce4dbc2e525d9319b59eb6b7e9e961b58",
+        "snapshot_code_sha256": "d74d21ef88b85850d6bfca423818d28ce4dbc2e525d9319b59eb6b7e9e961b58",
+        "parent_run_id": "run-20261226T115833Z-3f031c9b",
+        "replay_run_id": "run-20261226T115838Z-ca3f8d76",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": null,
+        "ranking_verified": null,
+        "candidate_ranking": [],
+        "numeric_outputs": {
+          "moving_avg_last_c": 28.0,
+          "temperature_max_c": 30.0,
+          "temperature_mean_c": 25.0,
+          "temperature_min_c": 20.0,
+          "temperature_std_c": 3.7416573867739413,
+          "temperature_valid_count": 6.0,
+          "voltage_invalid_count": 1.0,
+          "voltage_mean_v": 3.3,
+          "voltage_missing_count": 1.0,
+          "voltage_valid_count": 4.0
+        }
+      },
+      {
+        "case_id": "mechanical_damping_report_replay",
+        "dataset_id": "sample-mechanical-free-decay-v1",
+        "session_id": "rec-mech-decay-001",
+        "firmware": "stm32f4-spring-mass-bench-sim@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "d1c15dd56e0690cada72a703dbf10dce770ed07c4b37f5a461756b3bb9e12f49",
+        "auxiliary_recording_canonical_sha256": null,
+        "script_sha256": "597c21e573fb08eb8fd0be0883ccbf9a3614dd7eee3455e80bad195834f7a914",
+        "snapshot_code_sha256": "597c21e573fb08eb8fd0be0883ccbf9a3614dd7eee3455e80bad195834f7a914",
+        "parent_run_id": "run-20261226T115844Z-5a3ac45e",
+        "replay_run_id": "run-20261226T115849Z-1bff127f",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": true,
+        "ranking_verified": null,
+        "candidate_ranking": [],
+        "numeric_outputs": {
+          "damped_freq_hz": 2.1461611647832393,
+          "damping_ratio": 0.04689186424650234,
+          "fit_rmse": 0.640975302148642,
+          "natural_freq_hz": 2.1485246030744243,
+          "ready_for_tuning": 0.0
+        }
+      },
+      {
+        "case_id": "thermal_pid_report_replay",
+        "dataset_id": "sample-thermal-step-fit-v1",
+        "session_id": "rec-thermal-fit-001",
+        "firmware": "stm32f4-thermal-block-sim@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "6368c596a89516d62a680121a617276a30e4f8297f6effdf8c47b26672b628a2",
+        "auxiliary_recording_canonical_sha256": "9d0b22c140c95533fc92fda5401f39b05f6a85e72fac5afa32f44fcaa2f620fc",
+        "script_sha256": "82d90e36c104b3b5791b41fc19d8132755c46b49b41a4e79a5be3c622c7555fd",
+        "snapshot_code_sha256": "82d90e36c104b3b5791b41fc19d8132755c46b49b41a4e79a5be3c622c7555fd",
+        "parent_run_id": "run-20261226T115857Z-5d2511d2",
+        "replay_run_id": "run-20261226T115902Z-358465d5",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": true,
+        "ranking_verified": true,
+        "candidate_ranking": [
+          "baseline",
+          "cand-010",
+          "cand-002",
+          "cand-008",
+          "cand-006",
+          "cand-009",
+          "cand-005",
+          "cand-003",
+          "cand-001",
+          "cand-004",
+          "cand-007"
+        ],
+        "numeric_outputs": {
+          "baseline_iae": 438.18424667645024,
+          "best_candidate_iae": 18.860462008009844,
+          "candidate_count": 11.0,
+          "holdout_bias": 0.02354706700107726,
+          "holdout_r2": 0.9998046662898146,
+          "holdout_rmse": 0.09503425340280583,
+          "model_gain": 0.8004427907759972,
+          "model_tau": 2.203480471733765
+        }
+      }
+    ],
+    "passed": true
+  },
+  "windows_replay": {
+    "schema_version": 1,
+    "generated_at": "2026-12-26T12:07:12.845539+00:00",
+    "os_name": "Windows",
+    "platform_label": "Windows 2025Server (AMD64)",
+    "machine": "AMD64",
+    "python_version": "3.12.10",
+    "package_name": "emberprobe-lab",
+    "package_version": "0.1.0",
+    "git_commit_sha": "d0237b97860496d7324aab24da4c2e600eade70e",
+    "execution_environment": "ci_github_actions",
+    "ci_run_url": "https://github.com/cmz488/emberprobe_lab/actions/runs/51942601506",
+    "ci_job_name": "test-and-smoke (Windows)",
+    "hardware_executed": false,
+    "hardware_verified": false,
+    "real_credentials_used": false,
+    "isolated_temp_projects_only": true,
+    "install_and_start": {
+      "version_returncode": 0,
+      "cli_version_output": "emberlab 0.1.0",
+      "doctor_before_init_returncode": 1,
+      "doctor_before_init_offline_ready": false,
+      "init_returncode": 0,
+      "doctor_after_init_returncode": 0,
+      "doctor_after_init_offline_ready": true,
+      "doctor_after_init_online_ready": false,
+      "start_returncode": 0,
+      "start_backend_state": "running",
+      "start_kernel_state": "idle",
+      "status_returncode": 0,
+      "status_backend_state": "running",
+      "status_kernel_generation": 1,
+      "stop_returncode": 0,
+      "stop_new_state": "stopped"
+    },
+    "replays": [
+      {
+        "case_id": "temperature_stats_replay",
+        "dataset_id": "sample-thermal-recording-v1",
+        "session_id": "rec-thermal-001",
+        "firmware": "stm32f4-thermal-demo@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "7fe7d191a8d4660ce018ffcd1e6b9819148f70d72c06f98fc094f5aec7c938b6",
+        "auxiliary_recording_canonical_sha256": null,
+        "script_sha256": "d74d21ef88b85850d6bfca423818d28ce4dbc2e525d9319b59eb6b7e9e961b58",
+        "snapshot_code_sha256": "d74d21ef88b85850d6bfca423818d28ce4dbc2e525d9319b59eb6b7e9e961b58",
+        "parent_run_id": "run-20261226T120609Z-26d88f51",
+        "replay_run_id": "run-20261226T120618Z-132f83dd",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": null,
+        "ranking_verified": null,
+        "candidate_ranking": [],
+        "numeric_outputs": {
+          "moving_avg_last_c": 28.0,
+          "temperature_max_c": 30.0,
+          "temperature_mean_c": 25.0,
+          "temperature_min_c": 20.0,
+          "temperature_std_c": 3.7416573867739413,
+          "temperature_valid_count": 6.0,
+          "voltage_invalid_count": 1.0,
+          "voltage_mean_v": 3.3,
+          "voltage_missing_count": 1.0,
+          "voltage_valid_count": 4.0
+        }
+      },
+      {
+        "case_id": "mechanical_damping_report_replay",
+        "dataset_id": "sample-mechanical-free-decay-v1",
+        "session_id": "rec-mech-decay-001",
+        "firmware": "stm32f4-spring-mass-bench-sim@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "d1c15dd56e0690cada72a703dbf10dce770ed07c4b37f5a461756b3bb9e12f49",
+        "auxiliary_recording_canonical_sha256": null,
+        "script_sha256": "597c21e573fb08eb8fd0be0883ccbf9a3614dd7eee3455e80bad195834f7a914",
+        "snapshot_code_sha256": "597c21e573fb08eb8fd0be0883ccbf9a3614dd7eee3455e80bad195834f7a914",
+        "parent_run_id": "run-20261226T120631Z-3fd431c5",
+        "replay_run_id": "run-20261226T120639Z-767ab1d5",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": true,
+        "ranking_verified": null,
+        "candidate_ranking": [],
+        "numeric_outputs": {
+          "damped_freq_hz": 2.1461611647832393,
+          "damping_ratio": 0.04689186424650234,
+          "fit_rmse": 0.640975302148642,
+          "natural_freq_hz": 2.1485246030744243,
+          "ready_for_tuning": 0.0
+        }
+      },
+      {
+        "case_id": "thermal_pid_report_replay",
+        "dataset_id": "sample-thermal-step-fit-v1",
+        "session_id": "rec-thermal-fit-001",
+        "firmware": "stm32f4-thermal-block-sim@0.1.0",
+        "evidence_origin": "simulated_recording",
+        "recording_canonical_sha256": "6368c596a89516d62a680121a617276a30e4f8297f6effdf8c47b26672b628a2",
+        "auxiliary_recording_canonical_sha256": "9d0b22c140c95533fc92fda5401f39b05f6a85e72fac5afa32f44fcaa2f620fc",
+        "script_sha256": "82d90e36c104b3b5791b41fc19d8132755c46b49b41a4e79a5be3c622c7555fd",
+        "snapshot_code_sha256": "82d90e36c104b3b5791b41fc19d8132755c46b49b41a4e79a5be3c622c7555fd",
+        "parent_run_id": "run-20261226T120655Z-199e4eef",
+        "replay_run_id": "run-20261226T120704Z-cd74305d",
+        "parent_dir_sha256_unchanged": true,
+        "replay_verdict": "matched",
+        "within_tolerance": true,
+        "code_executed": true,
+        "hardware_access_allowed": false,
+        "blocked_hardware_attempts": 0,
+        "report_offline_verify_passed": true,
+        "ranking_verified": true,
+        "candidate_ranking": [
+          "baseline",
+          "cand-010",
+          "cand-002",
+          "cand-008",
+          "cand-006",
+          "cand-009",
+          "cand-005",
+          "cand-003",
+          "cand-001",
+          "cand-004",
+          "cand-007"
+        ],
+        "numeric_outputs": {
+          "baseline_iae": 438.18424667645024,
+          "best_candidate_iae": 18.860462008009844,
+          "candidate_count": 11.0,
+          "holdout_bias": 0.02354706700107726,
+          "holdout_r2": 0.9998046662898146,
+          "holdout_rmse": 0.09503425340280583,
+          "model_gain": 0.8004427907759972,
+          "model_tau": 2.203480471733765
+        }
+      }
+    ],
+    "passed": true
+  },
+  "criteria": [
+    {
+      "criterion_id": "A1",
+      "title": "实机接入",
+      "related_tickets": [
+        "T01",
+        "T10",
+        "T11",
+        "T12",
+        "T13"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实 MCU、普通传感器与实机探针；仅开发副本回环）",
+      "firmware_info": "合成回环固件夹具（非真实 MCU 刷写 ELF）",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 补丁（正式版缺 lab.* 流路由）",
+      "compatibility_differences": [
+        "正式版无 lab.* 独立订阅接口，缺能力时显式降级为离线录制模式",
+        "本地开发副本回环在 Linux 执行，CI 仅执行契约与补丁指纹校验"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t01-cross-platform-smoke.md",
+        "docs/evidence/t11-upstream-subscription.md",
+        "docs/evidence/t13-raw-sample-verification.md",
+        "tests/test_bridge_contract.py",
+        "tests/test_live_stream.py",
+        "tests/test_raw_verification.py"
+      ],
+      "unverified_gaps": [
+        "真实 MCU + 普通传感器在真实 VS Code + 兼容 EmberProbe 下的连续采样接入与图表布局不变实机验收。"
+      ]
+    },
+    {
+      "criterion_id": "A2",
+      "title": "原始数据",
+      "related_tickets": [
+        "T02",
+        "T03",
+        "T10",
+        "T12",
+        "T13"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实 MCU 与上游实机导出 CSV 归档）",
+      "firmware_info": "合成回环样本与内置教学录制样例（非实机固件采集）",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 补丁（正式版缺 lab.* 流路由）",
+      "compatibility_differences": [
+        "上游 variables.exportCsv 覆盖图表监视通道；非图表隐藏通道仅支持同源辅助对照，不可单独通过独立 A2"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t13-raw-sample-verification.md",
+        "docs/evidence/t13-raw-verification-loopback.json",
+        "docs/design/raw-sample-verification.md",
+        "tests/test_raw_verification.py",
+        "tests/test_window_freeze.py"
+      ],
+      "unverified_gaps": [
+        "真实 MCU 连续采样下冻结共同区间与上游独立原始 CSV 归档的逐点零未解释丢样核对。"
+      ]
+    },
+    {
+      "criterion_id": "A3",
+      "title": "在线计算",
+      "related_tickets": [
+        "T16",
+        "T19",
+        "T20",
+        "T23"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实 MCU、VS Code 宿主与外部 Coding Agent UI 会话）",
+      "firmware_info": "合成回环固件 t23_bench_synthetic.elf@555555555555",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 + 0002-t19 补丁（正式版缺流与 MCP 计算路由）",
+      "compatibility_differences": [
+        "上游正式版不含 T19 7 个 MCP 计算转发工具，未安装 Lab 时返回 LAB_NOT_INSTALLED 且上游功能可用"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t16-parallel-background-tasks.md",
+        "docs/evidence/t19-mcp-compute-submission.md",
+        "docs/evidence/t20-analysis-skill-takeover.md",
+        "docs/evidence/t23-online-analysis-and-benchmark.md",
+        "tests/test_online_verification.py"
+      ],
+      "unverified_gaps": [
+        "真实 MCU 采样结束前经真实 VS Code EmberProbe MCP 与外部 Agent UI 观察至少 2 个不同窗口更新（含前台忙、关面板与退对话）。"
+      ]
+    },
+    {
+      "criterion_id": "A4",
+      "title": "人工接管",
+      "related_tickets": [
+        "T14",
+        "T15",
+        "T16",
+        "T19",
+        "T20"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实硬件在线采样会话的跨宿主人工接管）",
+      "firmware_info": "离线录制与本地回环会话（非实机固件会话）",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 + 0002-t19 补丁（正式版缺流与 MCP 计算路由）",
+      "compatibility_differences": [
+        "Linux 后台任务暂停为 SIGSTOP/SIGCONT 抢占式，Windows 为检查点协作式",
+        "Windows 前台计算中断通过内核内回环令牌通道唤醒主线程",
+        "不带 --mode 的 T18 通用任务仅在线可查，离线导出须用 T16 持久化流任务或 T15 固化运行"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t14-persistent-kernel.md",
+        "docs/evidence/t15-script-submission-and-solidification.md",
+        "docs/evidence/t16-parallel-background-tasks.md",
+        "docs/evidence/t20-analysis-skill-takeover.md",
+        "tests/test_persistent_kernel_cli.py",
+        "tests/test_analysis_skill_takeover.py"
+      ],
+      "unverified_gaps": [
+        "真实 MCU 在线采样场景下外部 AI 退出后由人工无 AI 接管真实硬件会话并持续导出。"
+      ]
+    },
+    {
+      "criterion_id": "A5",
+      "title": "故障处理",
+      "related_tickets": [
+        "T10",
+        "T11",
+        "T17",
+        "T23"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实探针物理断连、重刷固件与三态真机性能台架）",
+      "firmware_info": "合成回环会话与 ELF 切换夹具",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 + 0002-t19 补丁（正式版缺流与 MCP 计算路由）",
+      "compatibility_differences": [
+        "三态性能阈值按规格保持 deferred_until_real_hardware_baseline（不自定未实测阈值）",
+        "跨未校准时钟域端到端延迟统一置 null，仅比较同源可验证分段延迟"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t17-backlog-gap-session-switch.md",
+        "docs/evidence/t23-online-analysis-and-benchmark.md",
+        "docs/evidence/t23-online-benchmark-loopback.json",
+        "tests/test_stream_resilience.py",
+        "tests/test_online_verification.py"
+      ],
+      "unverified_gaps": [
+        "真实探针物理断连、重刷固件、慢消费者真实积压与 Lab 退出时的上游零阻塞及三态真机性能基线实测。"
+      ]
+    },
+    {
+      "criterion_id": "A6",
+      "title": "基础计算",
+      "related_tickets": [
+        "T02",
+        "T15",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": false,
+      "hardware_status": "not_required",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "参考数据与预登记容差验证（不要求独立实机；实测对象归 A10/A11）",
+      "firmware_info": "内置教学录制样例（stm32f4-thermal-demo@0.1.0 等）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "Linux 与 Windows 双平台 NumPy/SciPy 数值结果在 1e-9 绝对 / 1e-6 相对容差内一致"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t15-script-submission-and-solidification.md",
+        "docs/evidence/t22-report-replay-verification.md",
+        "tests/test_experiment_run.py",
+        "tests/test_preprocessing_and_custom_analysis.py"
+      ],
+      "unverified_gaps": []
+    },
+    {
+      "criterion_id": "A7",
+      "title": "重放",
+      "related_tickets": [
+        "T15",
+        "T21",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（已完成离线录制运行停机清缓存重放，尚无实机运行记录重放）",
+      "firmware_info": "内置教学录制样例（非真实 MCU 实测保存运行）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "离线重放子进程使用闭包固化 PEP 578 审计钩子阻断 Python 层网络与硬件访问，但不等同 OS 级容器强沙箱",
+        "Windows 路径已归一化为 POSIX 相对路径并完成跨工作区重放验证"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t21-offline-replay.md",
+        "docs/evidence/t21-replay-verification.json",
+        "docs/evidence/t22-report-replay-verification.md",
+        "tests/test_offline_replay.py",
+        "scripts/verify_cross_platform_t24.py"
+      ],
+      "unverified_gaps": [
+        "保存真实 MCU 在线实测运行记录，断开真实硬件并重启后端后的 A7 实机离线重放验收。"
+      ]
+    },
+    {
+      "criterion_id": "A8",
+      "title": "隔离",
+      "related_tickets": [
+        "T18"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": false,
+      "hardware_status": "not_required",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "双隔离临时工程多进程软件验证（未触及真实设备与真实 EmberProbe 凭据）",
+      "firmware_info": "不涉及真实固件",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "Linux 使用 RLIMIT_AS/RLIMIT_CPU + PR_SET_PDEATHSIG + SIGSTOP；Windows 使用 Win32 Job Object + 协作检查点暂停",
+        "不包含操作系统级容器/seccomp/独立用户强沙箱、网络出站隔离或文件系统总磁盘配额"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t18-execution-isolation.md",
+        "docs/evidence/t18-isolation-verification.json",
+        "tests/test_execution_isolation.py"
+      ],
+      "unverified_gaps": [
+        "真实 VS Code + EmberProbe 真实多工作区凭据联调与 OS 级容器强沙箱（不在 v0.1 进程隔离范围内）。"
+      ]
+    },
+    {
+      "criterion_id": "A9",
+      "title": "跨平台",
+      "related_tickets": [
+        "T01",
+        "T21",
+        "T24"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "普通 CI 双平台（Linux + Windows）安装、启动与同一固定录制重放已通过；实机覆盖平台数=0",
+      "firmware_info": "固定录制样例（recorded_temperature_run / mechanical_free_decay / thermal_step）",
+      "upstream_build_ref": "48c61bce (v0.9.7 beta) + 0001-t11 + 0002-t19 补丁（正式版缺流与 MCP 计算路由）",
+      "compatibility_differences": [
+        "已验证 Linux 与 Windows 同一固定录制规范 SHA-256、脚本 SHA-256、数值指标与 PID 排名一致",
+        "两平台普通 CI 覆盖均不等同于任一平台的真机实测覆盖"
+      ],
+      "evidence_refs": [
+        ".github/workflows/ci.yml",
+        "docs/evidence/t01-cross-platform-smoke.md",
+        "docs/evidence/t24-cross-platform-evidence.md",
+        "docs/evidence/t24-replay-linux-ci.json",
+        "docs/evidence/t24-replay-windows-ci.json",
+        "docs/evidence/t24-v0.1-evidence-bundle.json",
+        "scripts/verify_cross_platform_t24.py",
+        "tests/test_release_evidence_t24.py"
+      ],
+      "unverified_gaps": [
+        "Linux 或 Windows 至少一个真实桌面宿主 + 真实 MCU 台架的实机端到端覆盖（未实测平台严禁标为实机通过）。"
+      ]
+    },
+    {
+      "criterion_id": "A10",
+      "title": "实测辨识",
+      "related_tickets": [
+        "T03",
+        "T04",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（无真实普通教学对象输入输出实测记录）",
+      "firmware_info": "内置热过程仿真阶跃录制（recorded_thermal_step_fit.json）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "模拟录制已显式标注 evidence_origin=simulated_recording，报告校验器拒绝将其伪装为真机实测"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t22-report-replay-verification.md",
+        "tests/test_io_validation.py",
+        "tests/test_first_order_identification.py"
+      ],
+      "unverified_gaps": [
+        "真实普通教学对象（如热过程/电机台架）输入输出实测记录的一阶模型辨识与单位核验。"
+      ]
+    },
+    {
+      "criterion_id": "A11",
+      "title": "阻尼分析",
+      "related_tickets": [
+        "T05",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（已知真值与内置机械仿真衰减已通过，缺真实机械教学台衰减采样）",
+      "firmware_info": "内置机械自由衰减仿真录制（recorded_mechanical_free_decay.json）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "缺少校准质量与运动坐标约束时强制拒绝推算有量纲物理阻尼系数，且禁止自由衰减结果进入 PID 整定"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t22-report-replay-verification.md",
+        "tests/test_damping_estimation.py",
+        "tests/test_reports_and_replay.py"
+      ],
+      "unverified_gaps": [
+        "真实机械教学台架自由衰减实测记录的阻尼比与固有频率核查。"
+      ]
+    },
+    {
+      "criterion_id": "A12",
+      "title": "独立验证",
+      "related_tickets": [
+        "T06",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（内置热过程留出仿真记录验证通过，缺真实对象留出实测数据）",
+      "firmware_info": "内置热过程独立留出录制（recorded_thermal_step_holdout.json）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "区间泄漏、同源重叠、验证失败与证据不足均硬阻断进入 PID 整定"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t22-report-replay-verification.md",
+        "tests/test_model_validation.py",
+        "tests/test_reports_and_replay.py"
+      ],
+      "unverified_gaps": [
+        "至少一个真实受控教学对象模型在独立实测留出记录上通过预登记误差阈值验证。"
+      ]
+    },
+    {
+      "criterion_id": "A13",
+      "title": "整定与复现",
+      "related_tickets": [
+        "T07",
+        "T08",
+        "T22"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": true,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "未实机覆盖（已基于内置仿真模型完成候选整定、仿真对照与双平台离线重放，零设备写入）",
+      "firmware_info": "仿真模型对照与离线重放（禁止自动应用 PID 参数到 MCU）",
+      "upstream_build_ref": "离线核心能力不依赖上游补丁；实机接入依赖 48c61bce + T11/T19",
+      "compatibility_differences": [
+        "Linux 与 Windows 双平台复算候选指标与排名顺序完全一致，并强制 hardware_accessed=false"
+      ],
+      "evidence_refs": [
+        "docs/evidence/t22-report-replay-verification.md",
+        "docs/evidence/t22-report-replay-verification.json",
+        "tests/test_pid_baseline.py",
+        "tests/test_pid_tuning.py",
+        "tests/test_reports_and_replay.py"
+      ],
+      "unverified_gaps": [
+        "基于通过 A12 实机独立验证的真实对象模型生成候选、离线重放并在人工确认边界下评估台架表现。"
+      ]
+    },
+    {
+      "criterion_id": "A14",
+      "title": "主动采集设计",
+      "related_tickets": [
+        "T09"
+      ],
+      "ci_software_status": "passed",
+      "hardware_required": false,
+      "hardware_status": "unverified",
+      "ci_platforms_covered": [
+        "Linux",
+        "Windows"
+      ],
+      "hardware_platforms_covered": [],
+      "hardware_profile": "仅完成方法设计、双层限幅规范、报告契约、Skill 与 17/17 虚构事件桌面预演（零硬件调用）",
+      "firmware_info": "虚构固件安全契约预演（未修改真实固件）",
+      "upstream_build_ref": "不调用上游硬件写接口；实机边读边写须复用上游 variables_write 且经人工确认",
+      "compatibility_differences": [
+        "按 v0.1 规格仅交付无硬件设计评审与桌面预演；未经人工确认与实机台架验证严禁标为已实机通过"
+      ],
+      "evidence_refs": [
+        "docs/design/emberprobe-active-capture/method.md",
+        "docs/design/emberprobe-active-capture/SKILL.md",
+        "docs/evidence/t09-active-capture-rehearsal.md",
+        "tests/test_active_capture_rehearsal.py"
+      ],
+      "unverified_gaps": [
+        "现场人员单次人工确认及真实教学台架上的 MCU 硬限幅、斜率限幅、联锁禁用锁存与超时回退实机验证。"
+      ]
+    }
+  ],
+  "compatibility_notes": [
+    "上游正式版差异：BakeSheep/EmberProbe-MCU-Flash-Debug 基线 48c61bce 与正式版均未包含 T11 实时流路由及 T19 MCP 计算转发工具，仅在本地隔离开发副本补丁中验证，且未向上游提交 PR。",
+    "非图表隐藏通道归档差异：上游公开 variables.exportCsv 独立归档覆盖图表监视通道（含已显示与隐藏曲线）；非图表隐藏通道当前仅能经同源 lab.history.query 辅助对照，不构成独立 A2 归档。",
+    "跨平台任务暂停语义：Linux 采用 SIGSTOP/SIGCONT 抢占式暂停（preemptive_signal）；Windows 采用检查点协作式暂停（cooperative_checkpoint），非协作死循环须通过 stop 终止。",
+    "跨平台内存与子进程清理机制：Linux 采用 RLIMIT_AS/RLIMIT_CPU + PR_SET_PDEATHSIG；Windows 采用 64 位 Win32 Job Object（JOB_OBJECT_LIMIT_PROCESS_MEMORY + KILL_ON_JOB_CLOSE）。",
+    "跨平台内核中断机制：Linux 通过信号中断前台计算；Windows 通过内核内本地回环令牌中断通道唤醒主线程。",
+    "运行期隔离边界：PEP 578 sys.addaudithook 与独立子进程用于约束 Python 层文件/进程/硬件访问，不等同于操作系统级容器、seccomp 或独立网络命名空间强沙箱。",
+    "T18 通用任务离线边界：不带 --mode 的 T18 通用隔离任务仅在线可查；需离线接管与无 AI 导出时须使用 T16 持久化流任务（--mode snapshot|rolling|cumulative）或 T15 固化运行（--run-id）。"
+  ]
+}
