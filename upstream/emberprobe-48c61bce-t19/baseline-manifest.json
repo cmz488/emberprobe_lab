@@ -1,0 +1,20 @@
+{
+  "upstream_repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+  "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+  "package_version": "0.9.7",
+  "files_sha256": {
+    "LICENSE": "1e85031cc4904ebfa17f4e731314e65a5fc0d7d851066c2d97696f44bc87a167",
+    "package.json": "9e691c93f2da1522be831af13a0ac275a1151de7c871bcf09b81a02fce0e964a",
+    "scripts/test-groups.js": "4fdb82d022fe7302d0dbf1c4789fdf7bcade663b26046d5b0e0e63528aeb3d77",
+    "src/agent/bridgeLocator.js": "dfe8194b57d9fc25e241bf8f2b748b1ee430013e2b8a803c1ef2270ec321dad9",
+    "src/agent/client.js": "d1ad51e153465875e3efb6ba21387984aac5a3d5f305f20e28a60807cf2ca442",
+    "src/agentBridge.js": "87991b5665fd784399b90678062f27b90062d64c20e35914224f7aa450af8706",
+    "src/composition.js": "850dcdb0c40a5c832dc0ea898f672764cbd35259ea4c1d56ed9d0a64dce21521",
+    "src/mainViewProvider.js": "c40fe49ba0fe2e309a6de797af77395eaf521c75f059e216a639ae7e4b4d73ca",
+    "src/mcp/results.js": "bc2f5b124d22e9f59719951501ad06cf39bc36430d47898c0228f508a2353bbe",
+    "src/mcp/tools.js": "a8377d0428d7102e5fe65e5c76329c622aa3f33a9b9d4221eb0bd5de9d53bada",
+    "src/services/agentRoutes.js": "7c5b78a4460cf7166f157a9b0b3488dfd166676ca4d99196fcbb65aa80c08cf4",
+    "src/services/agentService.js": "68a49e7db802945ce0b746057261c944e10a9baa00ec82f6dadb957f3e16906c",
+    "test/agent-routes.test.js": "dac2cf7737b09a00a0c1f91c164057aef8ebbc551ce92459a5dfa2d90b0f0ca9"
+  }
+}
