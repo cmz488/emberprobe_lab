@@ -38,7 +38,12 @@
 
 ## 5. 跨平台 CI 验证记录
 
-- 待本提交推送后回填 GitHub Actions `ubuntu-latest` 与 `windows-latest` 全绿运行链接。
+以下 GitHub Actions 跨平台全量验证对应代码提交 `460b8b1cc9ea0daa3c0ad5651776e6e6c3aaea66`（PR `#42`，四项检查全绿；后续提交仅同步本节 CI 链接与脱敏证据文档）：
+
+| 触发事件 | 运行链接 | `ubuntu-latest` | `windows-latest` | 覆盖结果 |
+| --- | --- | --- | --- | --- |
+| `push` | [Run 51895265497](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497) | [SUCCESS (Job 160445846398)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846398) | [SUCCESS (Job 160445846013)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895265497/job/160445846013) | 双平台 `ruff`、`pytest`（`332 passed, 4 skipped`，含 T13/T14/T15/T17/T18 全量）与 `smoke_install_and_doctor.py` 全绿 |
+| `pull_request` | [Run 51895268661](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661) | [SUCCESS (Job 160445856481)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856481) | [SUCCESS (Job 160445856192)](https://github.com/cmz488/emberprobe_lab/actions/runs/51895268661/job/160445856192) | 双平台 `ruff`、`pytest`（`332 passed, 4 skipped`，含 T13/T14/T15/T17/T18 全量）与 `smoke_install_and_doctor.py` 全绿 |
 
 ## 6. 复现命令
 

@@ -386,7 +386,10 @@ def _execute_in_temp_root(root: Path) -> dict[str, object]:
         },
         "unverified_items": [
             "真实 MCU 硬件与真实 EmberProbe 凭据联调（本票禁止真实设备与真实凭据）",
-            "OS 级容器/seccomp/AppArmor 强沙箱对抗恶意原生 C 扩展或直接系统调用",
+            (
+                "OS 级容器/seccomp/AppArmor/独立用户强沙箱与网络出站（socket/HTTP）隔离"
+                "（当前仅依赖同用户进程隔离与 Python PEP 578 守卫）"
+            ),
             "工作区文件系统级磁盘配额（当前仅限制单次产物与审计日志体积，不设 OS 磁盘配额）",
             (
                 "Windows 平台下任务暂停为检查点协作式（仅在 checkpoint/sleep 生效）；"

@@ -2,17 +2,17 @@
   "ticket": "v0.1 T18",
   "issue": "#19",
   "acceptance": "A8",
-  "generated_at": "2026-12-26T03:54:43.978138+00:00",
+  "generated_at": "2026-12-26T04:24:57.811015+00:00",
   "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
   "python_version": "3.12.12",
   "hardware_executed": false,
   "real_credentials_used": false,
   "isolated_temp_projects_only": true,
   "parallel_identities": {
-    "alpha_backend_id": "backend-e916a936596f",
-    "beta_backend_id": "backend-d762421fdc83",
-    "alpha_kernel_id": "kern-6355e7fe333a",
-    "beta_kernel_id": "kern-006746596f9e",
+    "alpha_backend_id": "backend-8614b314065f",
+    "beta_backend_id": "backend-28261278a5d2",
+    "alpha_kernel_id": "kern-18eacb2c5f0e",
+    "beta_kernel_id": "kern-25b5ab6d401a",
     "distinct_backends": true,
     "distinct_pids": true,
     "distinct_kernel_pids": true,
@@ -47,7 +47,7 @@
     "large_result_truncated": "True"
   },
   "task_and_fault_isolation": {
-    "task_b_id": "task-eaf231699b9d",
+    "task_b_id": "task-4995a86a269e",
     "cross_project_task_control_code": "TASK_NOT_FOUND",
     "alpha_restart_generation": 2,
     "alpha_memory_exhaustion_status": "error",
@@ -65,99 +65,99 @@
     "beta_audit_event_count": 11,
     "alpha_audit_sample": [
       {
-        "timestamp": "2026-12-26T03:54:23.295375+00:00",
+        "timestamp": "2026-12-26T04:24:36.258972+00:00",
         "event_type": "boundary_rejected",
         "outcome": "rejected",
         "code": "TASK_NOT_FOUND",
-        "backend_id": "backend-e916a936596f",
+        "backend_id": "backend-8614b314065f",
         "project_name": "iso_alpha",
-        "target": "task-eaf231699b9d",
+        "target": "task-4995a86a269e",
         "summary": "拒绝控制不属于当前工程的任务（动作 stop）。",
         "details": {}
       },
       {
-        "timestamp": "2026-12-26T03:54:24.578794+00:00",
+        "timestamp": "2026-12-26T04:24:37.755560+00:00",
         "event_type": "kernel_started",
         "outcome": "lifecycle",
         "code": "OK",
-        "backend_id": "backend-e916a936596f",
+        "backend_id": "backend-8614b314065f",
         "project_name": "iso_alpha",
-        "target": "kern-e2c41a8ba3f7",
+        "target": "kern-0123b968b43c",
         "summary": "工程持久化 Kernel 启动就绪（代次 2）。",
         "details": {
-          "kernel_id": "kern-e2c41a8ba3f7",
+          "kernel_id": "kern-0123b968b43c",
           "kernel_generation": 2,
-          "kernel_pid": 2010838
+          "kernel_pid": 2167521
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:24.579227+00:00",
+        "timestamp": "2026-12-26T04:24:37.755964+00:00",
         "event_type": "kernel_restarted",
         "outcome": "lifecycle",
         "code": "OK",
-        "backend_id": "backend-e916a936596f",
+        "backend_id": "backend-8614b314065f",
         "project_name": "iso_alpha",
-        "target": "kern-e2c41a8ba3f7",
-        "summary": "已重置工程持久化 Kernel（代次 1 -> 2，PID 2010242 -> 2010838）。原交互命名空间中的变量、函数和导入状态已清空；工程后端保持运行，工程文件、配置及独立后台任务边界不受影响。",
+        "target": "kern-0123b968b43c",
+        "summary": "已重置工程持久化 Kernel（代次 1 -> 2，PID 2166507 -> 2167521）。原交互命名空间中的变量、函数和导入状态已清空；工程后端保持运行，工程文件、配置及独立后台任务边界不受影响。",
         "details": {
-          "previous_kernel_id": "kern-6355e7fe333a",
-          "kernel_id": "kern-e2c41a8ba3f7",
+          "previous_kernel_id": "kern-18eacb2c5f0e",
+          "kernel_id": "kern-0123b968b43c",
           "previous_kernel_generation": 1,
           "kernel_generation": 2
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:24.727058+00:00",
+        "timestamp": "2026-12-26T04:24:37.896292+00:00",
         "event_type": "kernel_executed",
         "outcome": "error",
         "code": "ERROR",
-        "backend_id": "backend-e916a936596f",
+        "backend_id": "backend-8614b314065f",
         "project_name": "iso_alpha",
         "target": "<snippet>",
         "summary": "代码执行抛出异常：MemoryError。",
         "details": {
-          "execution_id": "exec-887b07e05212",
+          "execution_id": "exec-e58fca03b8b0",
           "kernel_generation": 2,
           "artifact_path": null
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:24.806297+00:00",
+        "timestamp": "2026-12-26T04:24:37.961215+00:00",
         "event_type": "task_submitted",
         "outcome": "allowed",
         "code": "OK",
-        "backend_id": "backend-e916a936596f",
+        "backend_id": "backend-8614b314065f",
         "project_name": "iso_alpha",
         "target": "<task_snippet>",
-        "summary": "已启动工程隔离后台任务 task-0f2de8e50639。",
+        "summary": "已启动工程隔离后台任务 task-3435edb0b56d。",
         "details": {
-          "task_id": "task-0f2de8e50639",
-          "artifact_path": "emberlab/runs/tasks/task-8f866f594e0c.json"
+          "task_id": "task-3435edb0b56d",
+          "artifact_path": "emberlab/runs/tasks/task-aa631bd401bf.json"
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:27.836437+00:00",
+        "timestamp": "2026-12-26T04:24:41.599814+00:00",
         "event_type": "kernel_started",
         "outcome": "lifecycle",
         "code": "OK",
-        "backend_id": "backend-3705e1cef860",
+        "backend_id": "backend-355811a01089",
         "project_name": "iso_alpha",
-        "target": "kern-2bbf6f7cf671",
+        "target": "kern-4954238b6e99",
         "summary": "工程持久化 Kernel 启动就绪（代次 1）。",
         "details": {
-          "kernel_id": "kern-2bbf6f7cf671",
+          "kernel_id": "kern-4954238b6e99",
           "kernel_generation": 1,
-          "kernel_pid": 2011317
+          "kernel_pid": 2168032
         }
       }
     ],
     "beta_audit_sample": [
       {
-        "timestamp": "2026-12-26T03:54:21.743348+00:00",
+        "timestamp": "2026-12-26T04:24:34.484545+00:00",
         "event_type": "auth_rejected",
         "outcome": "rejected",
         "code": "PROJECT_MISMATCH",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
         "target": "<EXTERNAL_PATH>/iso_alpha",
         "summary": "请求工作区与当前工程后端不匹配，已拒绝跨工程访问。",
@@ -166,67 +166,67 @@
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:21.746912+00:00",
+        "timestamp": "2026-12-26T04:24:34.485623+00:00",
         "event_type": "auth_rejected",
         "outcome": "rejected",
         "code": "BACKEND_MISMATCH",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
         "target": "/v1/status",
         "summary": "请求的后端实例标识缺失或不匹配，已拒绝。",
         "details": {}
       },
       {
-        "timestamp": "2026-12-26T03:54:21.749009+00:00",
+        "timestamp": "2026-12-26T04:24:34.486420+00:00",
         "event_type": "auth_rejected",
         "outcome": "rejected",
         "code": "UNAUTHORIZED",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
         "target": "/v1/status",
         "summary": "请求提供的 Bearer 凭据无效，已拒绝。",
         "details": {}
       },
       {
-        "timestamp": "2026-12-26T03:54:22.373719+00:00",
+        "timestamp": "2026-12-26T04:24:35.190547+00:00",
         "event_type": "task_submitted",
         "outcome": "allowed",
         "code": "OK",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
         "target": "<task_snippet>",
-        "summary": "已启动工程隔离后台任务 task-eaf231699b9d。",
+        "summary": "已启动工程隔离后台任务 task-4995a86a269e。",
         "details": {
-          "task_id": "task-eaf231699b9d",
-          "artifact_path": "emberlab/runs/tasks/task-cf4c77b0e17d.json"
+          "task_id": "task-4995a86a269e",
+          "artifact_path": "emberlab/runs/tasks/task-073f1625f104.json"
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:25.708927+00:00",
+        "timestamp": "2026-12-26T04:24:38.971551+00:00",
         "event_type": "kernel_executed",
         "outcome": "allowed",
         "code": "OK",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
         "target": "<snippet>",
         "summary": "代码已在持久化 Kernel 中执行完成。",
         "details": {
-          "execution_id": "exec-da7631c46d1b",
+          "execution_id": "exec-eebe4903685f",
           "kernel_generation": 1,
           "artifact_path": null
         }
       },
       {
-        "timestamp": "2026-12-26T03:54:25.865779+00:00",
+        "timestamp": "2026-12-26T04:24:39.245503+00:00",
         "event_type": "task_controlled",
         "outcome": "lifecycle",
         "code": "OK",
-        "backend_id": "backend-d762421fdc83",
+        "backend_id": "backend-28261278a5d2",
         "project_name": "iso_beta",
-        "target": "task-eaf231699b9d",
-        "summary": "已对任务 task-eaf231699b9d 执行 stop，当前状态 stopped。",
+        "target": "task-4995a86a269e",
+        "summary": "已对任务 task-4995a86a269e 执行 stop，当前状态 stopped。",
         "details": {
-          "task_id": "task-eaf231699b9d",
+          "task_id": "task-4995a86a269e",
           "action": "stop",
           "status": "stopped"
         }
@@ -235,7 +235,7 @@
   },
   "unverified_items": [
     "真实 MCU 硬件与真实 EmberProbe 凭据联调（本票禁止真实设备与真实凭据）",
-    "OS 级容器/seccomp/AppArmor 强沙箱对抗恶意原生 C 扩展或直接系统调用",
+    "OS 级容器/seccomp/AppArmor/独立用户强沙箱与网络出站（socket/HTTP）隔离（当前仅依赖同用户进程隔离与 Python PEP 578 守卫）",
     "工作区文件系统级磁盘配额（当前仅限制单次产物与审计日志体积，不设 OS 磁盘配额）",
     "Windows 平台下任务暂停为检查点协作式（仅在 checkpoint/sleep 生效）；POSIX 已使用 SIGSTOP/SIGCONT 抢占挂起",
     "T16 流式窗口后台任务（快照/滚动/累积与 Latest/Complete/Stop）联合隔离复测"
