@@ -78,6 +78,27 @@ def _dir_file_hashes(root: Path) -> dict[str, str]:
     return hashes
 
 
+def _try_rmtree_once(path: Path) -> OSError | None:
+    """尝试删除一次目录树，成功返回 None，遇到句柄占用等 OSError 返回异常对象。"""
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return exc
+    return None
+
+
+def _rmtree_with_retry(path: Path, *, timeout_s: float = 5.0) -> None:
+    """删除目录树，兼容 Windows 后端刚退出时日志文件句柄延迟释放。"""
+    deadline = time.monotonic() + timeout_s
+    while path.exists():
+        err = _try_rmtree_once(path)
+        if err is None:
+            return
+        if time.monotonic() >= deadline:
+            raise err
+        time.sleep(0.05)
+
+
 @pytest.fixture
 def managed_workspaces() -> Iterator[list[Path]]:
     """跟踪测试中启动的隔离工程，退出时兜底停止后端防止残留进程。"""
@@ -170,7 +191,7 @@ def test_cli_end_to_end_stop_wipe_cache_delete_sources_and_offline_replay(
     assert emberlab.get_backend_status(ws).running is False
     rt_dir = runtime_dir_path(ws)
     if rt_dir.exists():
-        shutil.rmtree(rt_dir)
+        _rmtree_with_retry(rt_dir)
     assert not rt_dir.exists()
 
     script_path.unlink()
@@ -782,7 +803,7 @@ def test_replay_t18_boundaries_cross_project_symlinks_redaction_and_portability(
     copied_dir = ws_b / "emberlab" / "runs" / parent_a.run_id
     shutil.copytree(parent_a.run_dir, copied_dir)
     emberlab.stop_backend(ws_a)
-    shutil.rmtree(ws_a)
+    _rmtree_with_retry(ws_a)
 
     portable_res = emberlab.replay_run(ws_b, parent_a.run_id, require_input=True)
     assert portable_res.verdict == "matched"

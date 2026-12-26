@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -55,6 +56,27 @@ def _dir_hashes(root: Path) -> dict[str, str]:
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
+
+
+def _try_rmtree_once(path: Path) -> OSError | None:
+    """尝试删除一次目录树，成功返回 None，遇到句柄占用等 OSError 返回异常对象。"""
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return exc
+    return None
+
+
+def _rmtree_with_retry(path: Path, *, timeout_s: float = 5.0) -> None:
+    """删除目录树，兼容 Windows 后端退出后日志文件句柄短暂延迟释放。"""
+    deadline = time.monotonic() + timeout_s
+    while path.exists():
+        err = _try_rmtree_once(path)
+        if err is None:
+            return
+        if time.monotonic() >= deadline:
+            raise err
+        time.sleep(0.05)
 
 
 def _rewrite_copied_id(run_dir: Path, new_id: str) -> None:
@@ -129,7 +151,7 @@ def _run_verification_in_dir(base: Path) -> dict[str, object]:
         assert _run_cli("stop", str(ws), "--json", cwd=ws).returncode == 0
         rt_dir = runtime_dir_path(ws)
         if rt_dir.exists():
-            shutil.rmtree(rt_dir)
+            _rmtree_with_retry(rt_dir)
         script.unlink()
         rec_copy.unlink()
 
