@@ -1170,6 +1170,70 @@ class PersistentKernelClient:
             summary=str(data.get("summary") or ""),
         )
 
+    def submit_snippet(
+        self,
+        code: str,
+        *,
+        experiment_name: str | None = None,
+        input_path: Path | str | None = None,
+        config: Mapping[str, object] | None = None,
+        selection: Mapping[str, object] | None = None,
+        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    ) -> Any:
+        """通过当前连接在持久化 Kernel 中执行临时代码片段并固化运行记录。"""
+        self._ensure_open()
+        from emberlab.run_store import submit_snippet
+
+        return submit_snippet(
+            self._workspace,
+            code,
+            experiment_name=experiment_name,
+            input_path=input_path,
+            config=config,
+            selection=selection,
+            auto_start=False,
+            timeout_s=timeout_s,
+        )
+
+    def submit_script(
+        self,
+        script_path: Path | str,
+        *,
+        experiment_name: str | None = None,
+        input_path: Path | str | None = None,
+        config: Mapping[str, object] | None = None,
+        selection: Mapping[str, object] | None = None,
+        timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    ) -> Any:
+        """通过当前连接在持久化 Kernel 中执行正式脚本并固化独立快照与运行记录。"""
+        self._ensure_open()
+        from emberlab.run_store import submit_script
+
+        return submit_script(
+            self._workspace,
+            script_path,
+            experiment_name=experiment_name,
+            input_path=input_path,
+            config=config,
+            selection=selection,
+            auto_start=False,
+            timeout_s=timeout_s,
+        )
+
+    def list_runs(self) -> tuple[Any, ...]:
+        """只读列出当前工程全部固化运行摘要。"""
+        self._ensure_open()
+        from emberlab.run_store import list_runs
+
+        return list_runs(self._workspace)
+
+    def get_run(self, run_id: str) -> Any:
+        """只读读取当前工程指定 run_id 的完整固化记录。"""
+        self._ensure_open()
+        from emberlab.run_store import get_run_record
+
+        return get_run_record(self._workspace, run_id)
+
     def interrupt(self, *, timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> KernelInterruptResult:
         """中断当前持久化 Kernel 正在运行的前台计算。"""
         self._ensure_open()
