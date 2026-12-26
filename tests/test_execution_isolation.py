@@ -179,6 +179,13 @@ def test_redaction_env_sanitization_and_config_path_validation(tmp_path: Path) -
     assert is_sensitive_env_key("GITHUB_TOKEN") is True
     assert is_sensitive_env_key("AWS_SECRET_ACCESS_KEY") is True
     assert is_sensitive_env_key("EMBERPROBE_BRIDGE_INSTANCE") is True
+    assert is_sensitive_env_key("SSH_AUTH_SOCK") is True
+    assert is_sensitive_env_key("GPG_AGENT_INFO") is True
+    assert is_sensitive_env_key("DBUS_SESSION_BUS_ADDRESS") is True
+    assert is_sensitive_env_key("KUBECONFIG") is True
+    assert is_sensitive_env_key("DOCKER_HOST") is True
+    assert is_sensitive_env_key("NETRC") is True
+    assert is_sensitive_env_key("HTTPS_PROXY") is True
     assert is_sensitive_env_key("PATH") is False
 
     sanitized = build_sanitized_kernel_env(
@@ -188,12 +195,29 @@ def test_redaction_env_sanitization_and_config_path_validation(tmp_path: Path) -
             "GITHUB_TOKEN": "ghp_1234567890abcdefghij",
             "EMBERPROBE_BRIDGE_REGISTRY": "/tmp/fake",
             "CUSTOM_API_KEY": "secret-val",
+            "SSH_AUTH_SOCK": "/tmp/fake-ssh.sock",
+            "GPG_AGENT_INFO": "/tmp/fake-gpg",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake-dbus",
+            "KUBECONFIG": "/tmp/fake-kube",
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+            "NETRC": "/tmp/fake-netrc",
+            "HTTPS_PROXY": "http://user:pass@127.0.0.1:8888",
             "SAFE_FLAG": "ok",
         },
     )
-    assert "GITHUB_TOKEN" not in sanitized
-    assert "EMBERPROBE_BRIDGE_REGISTRY" not in sanitized
-    assert "CUSTOM_API_KEY" not in sanitized
+    for stripped_key in (
+        "GITHUB_TOKEN",
+        "EMBERPROBE_BRIDGE_REGISTRY",
+        "CUSTOM_API_KEY",
+        "SSH_AUTH_SOCK",
+        "GPG_AGENT_INFO",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "KUBECONFIG",
+        "DOCKER_HOST",
+        "NETRC",
+        "HTTPS_PROXY",
+    ):
+        assert stripped_key not in sanitized
     assert sanitized["SAFE_FLAG"] == "ok"
     assert str(ws / "emberlab" / ".runtime") in sanitized["TMPDIR"]
 
@@ -325,7 +349,9 @@ def test_dual_project_parallel_isolation_variables_tasks_artifacts_credentials(
         "from pathlib import Path\n"
         "tick_file = Path({tick_path!r})\n"
         "tick_file.parent.mkdir(parents=True, exist_ok=True)\n"
-        "for step in range(1, 200):\n"
+        "step = 0\n"
+        "while True:\n"
+        "    step += 1\n"
         "    emberlab_checkpoint()\n"
         "    tick_file.write_text(str(step), encoding='utf-8')\n"
         "    emberlab_sleep(0.05)\n"
@@ -603,7 +629,16 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
             f"fig.savefig({str(ws_b / 'emberlab' / 'runs' / 'escape.png')!r})\n"
         ),
         f"import os; os.chdir({str(ws_b)!r})",
+        (
+            "import subprocess, sys\n"
+            "subprocess.run([sys.executable, '-c', "
+            f"\"print(open({str(backend_state_path(ws_b))!r}).read())\"])\n"
+        ),
+        f"import os; os.system('echo should_block > {str(ws_b / 'pwn_sys.txt')}')",
+        "import ctypes; ctypes.CDLL(None)",
     ]
+    if os.name != "nt":
+        guard_probes.append("import _posixsubprocess")
     with emberlab.connect_kernel(ws_a) as client_a:
         for snippet in guard_probes:
             res = client_a.execute(snippet)
@@ -615,6 +650,37 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
             assert rec_a["token"] not in str(res.error.evalue)
     assert not (ws_b / "emberlab" / "runs" / "pwn.txt").exists()
     assert not (ws_b / "emberlab" / "runs" / "escape.png").exists()
+    assert not (ws_b / "pwn_sys.txt").exists()
+
+    worker_escape = emberlab.submit_project_task(
+        ws_a,
+        code=(
+            "import subprocess, sys\n"
+            "subprocess.run([sys.executable, '-c', "
+            f"\"print(open({str(backend_state_path(ws_b))!r}).read())\"])\n"
+        ),
+    )
+    _wait_until(
+        lambda: emberlab.get_project_task(ws_a, worker_escape.task_id).status == "failed",
+        timeout_s=10.0,
+    )
+    escape_info = emberlab.get_project_task(ws_a, worker_escape.task_id)
+    assert escape_info.result is not None
+    assert escape_info.result["error"]["ename"] == "PermissionError"  # type: ignore[index]
+    assert rec_b["token"] not in json.dumps(escape_info.result)
+
+    worker_big_err = emberlab.submit_project_task(
+        ws_a,
+        code="raise ValueError('E' * 20000)",
+    )
+    _wait_until(
+        lambda: emberlab.get_project_task(ws_a, worker_big_err.task_id).status == "failed",
+        timeout_s=10.0,
+    )
+    big_err_info = emberlab.get_project_task(ws_a, worker_big_err.task_id)
+    assert big_err_info.result is not None
+    assert big_err_info.result["truncated"] is True
+    assert len(str(big_err_info.result["error"]["evalue"])) <= 1024  # type: ignore[index]
 
     with pytest.raises(BoundaryViolationError):
         emberlab.execute_project_script(ws_a, valid_rel, artifact_path="../escape.json")
@@ -632,6 +698,26 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
         assert flood.status == "ok"
         assert flood.truncated is True
         assert len(flood.stdout) <= 1024
+
+        big_res = client_a.execute("'R' * 20000")
+        assert big_res.status == "ok"
+        assert big_res.truncated is True
+        assert big_res.result_text is not None and len(big_res.result_text) <= 1024
+
+        big_disp = client_a.execute("from IPython.display import display; display('D' * 20000)")
+        assert big_disp.status == "ok"
+        assert big_disp.truncated is True
+        assert big_disp.result_text is not None and len(big_disp.result_text) <= 1024
+
+        big_exc = client_a.execute("raise RuntimeError('X' * 20000)")
+        assert big_exc.status == "error"
+        assert big_exc.truncated is True
+        assert big_exc.error is not None
+        assert len(big_exc.error.evalue) <= 1024
+        assert sum(len(line) for line in big_exc.error.traceback) <= 1024
+
+    audit_guard = emberlab.get_audit_log(ws_a, limit=100)
+    assert any(ev.code == "RUNTIME_GUARD_REJECTED" for ev in audit_guard)
 
     url_a = f"http://{rec_a['host']}:{rec_a['port']}/v1/kernel/execute"
     with httpx.Client(trust_env=False, timeout=5.0) as http_client:
@@ -687,6 +773,7 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
             "max_output_chars = 4096",
             "max_execute_timeout_s = 15.0",
             "max_memory_mb = 256",
+            "max_cpu_time_s = 60",
         ],
     )
 
@@ -711,7 +798,9 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
         "from pathlib import Path\n"
         "p = Path({path!r})\n"
         "p.parent.mkdir(parents=True, exist_ok=True)\n"
-        "for idx in range(1, 500):\n"
+        "idx = 0\n"
+        "while True:\n"
+        "    idx += 1\n"
         "    emberlab_checkpoint()\n"
         "    p.write_text(str(idx), encoding='utf-8')\n"
         "    emberlab_sleep(0.05)\n"
@@ -810,6 +899,27 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
     rec_a_ok = _run_cli("connect", str(ws_a), "-c", "print('a_recovered')", "--json", cwd=ws_a)
     assert rec_a_ok.returncode == 0
 
+    if os.name != "nt":
+        rlimit_raise = _run_cli(
+            "connect",
+            str(ws_a),
+            "-c",
+            (
+                "import resource\n"
+                "raised = []\n"
+                "for r in (resource.RLIMIT_AS, resource.RLIMIT_CPU):\n"
+                "    try:\n"
+                "        resource.setrlimit(r, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))\n"
+                "    except (ValueError, OSError):\n"
+                "        raised.append(True)\n"
+                "print(len(raised))\n"
+            ),
+            "--json",
+            cwd=ws_a,
+        )
+        assert rlimit_raise.returncode == 0, rlimit_raise.stderr
+        assert json.loads(rlimit_raise.stdout)["stdout"].strip() == "2"
+
     crash_a = _run_cli("connect", str(ws_a), "-c", "import os; os._exit(9)", "--json", cwd=ws_a)
     assert crash_a.returncode == 1
     st_a_dead = json.loads(_run_cli("status", str(ws_a), "--json", cwd=ws_a).stdout)
@@ -820,6 +930,30 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
     assert b_after_crash["stdout"].strip() == "intact_42"
     assert _run_cli("restart", str(ws_a), "--json", cwd=ws_a).returncode == 0
 
+    orphan_tick = ws_a / "emberlab" / "runs" / "orphan_check.txt"
+    non_coop_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"p = Path({str(orphan_tick)!r})\n"
+        "p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "n = 0\n"
+        "while True:\n"
+        "    n += 1\n"
+        "    p.write_text(str(n), encoding='utf-8')\n"
+        "    time.sleep(0.03)\n"
+    )
+    orphan_task = emberlab.submit_project_task(ws_a, code=non_coop_code)
+    _wait_until(orphan_tick.is_file, timeout_s=10.0)
+    if os.name != "nt":
+        paused_nc = emberlab.control_project_task(ws_a, orphan_task.task_id, "pause")
+        assert paused_nc.pause_mode == "preemptive_signal"
+        time.sleep(0.1)
+        frozen_n = int(orphan_tick.read_text(encoding="utf-8"))
+        time.sleep(0.2)
+        assert int(orphan_tick.read_text(encoding="utf-8")) == frozen_n
+        emberlab.control_project_task(ws_a, orphan_task.task_id, "resume")
+        _wait_until(lambda: int(orphan_tick.read_text(encoding="utf-8")) > frozen_n, timeout_s=5.0)
+
     backend_a_pid = json.loads(_run_cli("status", str(ws_a), "--json", cwd=ws_a).stdout)["pid"]
     kill_sig = signal.SIGTERM if os.name == "nt" else signal.SIGKILL
     os.kill(int(backend_a_pid), kill_sig)
@@ -829,6 +963,12 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
         return json.loads(out)["state"] == "stale"
 
     _wait_until(_is_a_stale, timeout_s=10.0)
+    from emberlab.bridge import _is_pid_alive
+
+    _wait_until(lambda: not _is_pid_alive(orphan_task.pid), timeout_s=10.0)
+    stopped_n = int(orphan_tick.read_text(encoding="utf-8"))
+    time.sleep(0.25)
+    assert int(orphan_tick.read_text(encoding="utf-8")) == stopped_n
 
     b_still_alive = json.loads(_run_cli("status", str(ws_b), "--json", cwd=ws_b).stdout)
     assert b_still_alive["running"] is True
@@ -846,6 +986,42 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
     assert any(ev.event_type == "kernel_restarted" for ev in audit_a)
     assert any(ev.event_type == "kernel_dead" for ev in audit_a)
     assert all(ev.project_name == load_execution_policy(ws_a).project_name for ev in audit_a)
+
+
+def test_non_ascii_bearer_header_returns_401_and_audits_without_typeerror(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """原始 HTTP 请求携带非 ASCII Bearer 头时应返回 401 UNAUTHORIZED 且后端日志无 TypeError。"""
+    import socket
+
+    ws = _init_project(tmp_path, "proj_non_ascii_auth", managed_workspaces)
+    assert _run_cli("start", str(ws), "--json", cwd=ws).returncode == 0
+    rec = json.loads(backend_state_path(ws).read_text(encoding="utf-8"))
+
+    raw_req = (
+        "GET /v1/status HTTP/1.1\r\n"
+        f"Host: {rec['host']}:{rec['port']}\r\n"
+        "Authorization: Bearer 中文非ASCII令牌\r\n"
+        f"{WORKSPACE_HEADER}: {ws.resolve()}\r\n"
+        f"{BACKEND_ID_HEADER}: {rec['backend_id']}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode()
+    with socket.create_connection((str(rec["host"]), int(rec["port"])), timeout=5.0) as sock:
+        sock.sendall(raw_req)
+        chunks: list[bytes] = []
+        while data := sock.recv(4096):
+            chunks.append(data)
+    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+    assert "401" in raw_resp.splitlines()[0]
+    assert "UNAUTHORIZED" in raw_resp
+    assert "中文非ASCII令牌" not in raw_resp
+
+    blog = runtime_dir_path(ws) / "backend.log"
+    if blog.is_file():
+        assert "TypeError" not in blog.read_text(encoding="utf-8", errors="replace")
+    events = emberlab.get_audit_log(ws, limit=20)
+    assert any(ev.code == "UNAUTHORIZED" for ev in events)
 
 
 def test_bridge_registry_credential_isolation_across_projects(tmp_path: Path) -> None:

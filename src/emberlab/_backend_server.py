@@ -42,6 +42,7 @@ from emberlab.isolation import (
     ResourceLimitError,
     SanitizedAuditLogger,
     build_sanitized_kernel_env,
+    create_windows_kill_on_close_job,
     load_execution_policy,
     redact_external_path,
     redact_text,
@@ -293,6 +294,7 @@ class _ManagedTask:
 
     def to_dict(self) -> dict[str, object]:
         """转换为不含凭据的公开任务状态字典。"""
+        pause_mode = "cooperative_checkpoint" if os.name == "nt" else "preemptive_signal"
         return {
             "task_id": self.task_id,
             "backend_id": self.backend_id,
@@ -303,6 +305,7 @@ class _ManagedTask:
             "artifact_path": self.artifact_rel,
             "pid": self.pid,
             "status": self.status,
+            "pause_mode": pause_mode,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "finished_at": self.finished_at,
@@ -388,6 +391,8 @@ class _IsolatedTaskManager:
             str(artifact_file),
             "--payload-file",
             str(payload_file),
+            "--parent-pid",
+            str(os.getpid()),
             "--max-output-chars",
             str(policy.limits.max_output_chars),
             "--max-artifact-bytes",
@@ -410,7 +415,8 @@ class _IsolatedTaskManager:
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        return (proc, None)
+        job_handle = create_windows_kill_on_close_job(proc.pid)
+        return (proc, job_handle)
 
     def submit(
         self,
@@ -489,8 +495,17 @@ class _IsolatedTaskManager:
             self._refresh_one_unlocked(task)
             return task.to_dict()
 
+    def _signal_posix_task(self, pid: int, sig: int) -> None:
+        """在 POSIX 平台上向任务子进程发送挂起或恢复信号。"""
+        if os.name == "nt":
+            return
+        with contextlib.suppress(OSError):
+            os.kill(pid, sig)
+
     def _stop_task_unlocked(self, task: _ManagedTask) -> None:
         """优雅停止或强杀指定后台任务子进程并清理临时载荷。"""
+        if task.status == "paused" and os.name != "nt":
+            self._signal_posix_task(task.pid, signal.SIGCONT)
         _send_pipe_command(task.proc, "STOP")
         with contextlib.suppress(subprocess.TimeoutExpired):
             task.proc.wait(timeout=1.5)
@@ -514,6 +529,28 @@ class _IsolatedTaskManager:
         _close_windows_handle(task.job_handle)
         task.job_handle = None
 
+    def _pause_task_unlocked(self, task: _ManagedTask) -> dict[str, object]:
+        """发送暂停指令并在 POSIX 上以 SIGSTOP 挂起任务子进程。"""
+        _send_pipe_command(task.proc, "PAUSE")
+        self._signal_posix_task(task.pid, signal.SIGSTOP)
+        task.status = "paused"
+        task.updated_at = _utc_now_iso()
+        task.summary = (
+            "已发送检查点暂停指令（Windows 下为协作式暂停，仅在 checkpoint/sleep 生效）。"
+            if os.name == "nt"
+            else "已通过 SIGSTOP 挂起指定后台任务，不影响其他任务与工程。"
+        )
+        return task.to_dict()
+
+    def _resume_task_unlocked(self, task: _ManagedTask) -> dict[str, object]:
+        """在 POSIX 上先发 SIGCONT 再通知恢复任务子进程继续运行。"""
+        self._signal_posix_task(task.pid, signal.SIGCONT)
+        _send_pipe_command(task.proc, "RESUME")
+        task.status = "running"
+        task.updated_at = _utc_now_iso()
+        task.summary = "已恢复指定后台任务继续运行。"
+        return task.to_dict()
+
     def control_task(self, task_id: str, action: str) -> dict[str, object]:
         """对当前工程指定任务执行 pause、resume 或 stop 控制。"""
         if action not in VALID_TASK_ACTIONS:
@@ -525,19 +562,10 @@ class _IsolatedTaskManager:
             self._refresh_one_unlocked(task)
             if task.status in TERMINAL_TASK_STATES:
                 raise ValueError(f"任务 {task_id} 已处于终态（{task.status}），禁止再次控制。")
-
             if action == "pause":
-                _send_pipe_command(task.proc, "PAUSE")
-                task.status = "paused"
-                task.updated_at = _utc_now_iso()
-                task.summary = "已暂停指定后台任务，不影响其他任务与工程。"
-                return task.to_dict()
+                return self._pause_task_unlocked(task)
             if action == "resume":
-                _send_pipe_command(task.proc, "RESUME")
-                task.status = "running"
-                task.updated_at = _utc_now_iso()
-                task.summary = "已恢复指定后台任务继续运行。"
-                return task.to_dict()
+                return self._resume_task_unlocked(task)
             self._stop_task_unlocked(task)
             return task.to_dict()
 
@@ -614,19 +642,46 @@ class _ExecutionCollector:
         self.truncated = self.truncated or cut
 
     def _handle_display(self, content: dict[str, Any]) -> None:
-        """记录表达式求值或展示对象的纯文本摘要。"""
+        """记录表达式求值或展示对象的纯文本摘要并按输出字符上限截断。"""
         data = content.get("data")
-        if isinstance(data, dict) and "text/plain" in data:
-            self.result_text = str(data["text/plain"])
+        if not isinstance(data, dict) or "text/plain" not in data:
+            return
+        text = str(data["text/plain"])
+        if len(text) > self.max_output_chars:
+            self.result_text = text[: self.max_output_chars]
+            self.truncated = True
+            return
+        self.result_text = text
+
+    def _bound_traceback(self, raw_tb: object) -> list[str]:
+        """清理 ANSI 序列并按输出字符预算截断回溯文本列表。"""
+        if not isinstance(raw_tb, list):
+            return []
+        bounded: list[str] = []
+        remaining = self.max_output_chars
+        for line in raw_tb:
+            clean = _strip_ansi(str(line))
+            if remaining <= 0:
+                self.truncated = True
+                break
+            if len(clean) > remaining:
+                bounded.append(clean[:remaining])
+                self.truncated = True
+                break
+            bounded.append(clean)
+            remaining -= len(clean)
+        return bounded
 
     def _handle_error(self, content: dict[str, Any]) -> None:
-        """记录 Kernel 抛出的结构化异常与清理后的回溯行。"""
-        raw_tb = content.get("traceback")
-        tb = [_strip_ansi(str(line)) for line in raw_tb] if isinstance(raw_tb, list) else []
+        """记录 Kernel 抛出的结构化异常并强制按字符上限截断异常值与回溯。"""
+        evalue = str(content.get("evalue") or "")
+        if len(evalue) > self.max_output_chars:
+            evalue = evalue[: self.max_output_chars]
+            self.truncated = True
         self.error = {
             "ename": str(content.get("ename") or "Exception"),
-            "evalue": str(content.get("evalue") or ""),
-            "traceback": tb,
+            "evalue": evalue,
+            "traceback": self._bound_traceback(content.get("traceback")),
         }
 
     def handle_shell(self, msg: dict[str, Any]) -> None:
@@ -754,7 +809,7 @@ class ProjectKernelBackend:
             )
             return (HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "缺少 Bearer 凭据。")
         candidate = auth_header[len(prefix) :].strip()
-        if not hmac.compare_digest(candidate, self.token):
+        if not hmac.compare_digest(candidate.encode("utf-8"), self.token.encode("utf-8")):
             self.audit.record(
                 "auth_rejected",
                 outcome="rejected",
@@ -1116,22 +1171,41 @@ class ProjectKernelBackend:
             return ("error", f"代码执行抛出异常：{ename or 'Error'}。")
         return ("ok", "代码已在持久化 Kernel 中执行完成。")
 
-    def _sanitize_error_obj(self, err: dict[str, object] | None) -> dict[str, object] | None:
-        """对执行异常与回溯内容执行凭据脱敏。"""
+    def _sanitize_error_obj(
+        self,
+        err: dict[str, object] | None,
+        max_output_chars: int,
+    ) -> tuple[dict[str, object] | None, bool]:
+        """对执行异常与回溯内容执行凭据脱敏并再次强制输出字符上限。"""
         if err is None:
-            return None
+            return (None, False)
         secrets_tuple = (self.token,)
+        evalue = redact_text(str(err.get("evalue") or ""), extra_secrets=secrets_tuple)
+        truncated = len(evalue) > max_output_chars
+        if truncated:
+            evalue = evalue[:max_output_chars]
         tb_raw = err.get("traceback")
-        tb_clean = (
-            [redact_text(str(line), extra_secrets=secrets_tuple) for line in tb_raw]
-            if isinstance(tb_raw, list)
-            else []
+        tb_clean: list[str] = []
+        remaining = max_output_chars
+        for line in tb_raw if isinstance(tb_raw, list) else []:
+            safe_line = redact_text(str(line), extra_secrets=secrets_tuple)
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(safe_line) > remaining:
+                tb_clean.append(safe_line[:remaining])
+                truncated = True
+                break
+            tb_clean.append(safe_line)
+            remaining -= len(safe_line)
+        return (
+            {
+                "ename": str(err.get("ename") or "Exception"),
+                "evalue": evalue,
+                "traceback": tb_clean,
+            },
+            truncated,
         )
-        return {
-            "ename": str(err.get("ename") or "Exception"),
-            "evalue": redact_text(str(err.get("evalue") or ""), extra_secrets=secrets_tuple),
-            "traceback": tb_clean,
-        }
 
     def _validate_execute_limits(
         self,
@@ -1249,22 +1323,27 @@ class ProjectKernelBackend:
             aborted_by_lifecycle=aborted,
         )
         secrets_tuple = (self.token,)
+        max_chars = policy.limits.max_output_chars
+        sanitized_result: str | None = None
+        cut_result = False
+        if collector.result_text is not None:
+            sanitized_result = redact_text(collector.result_text, extra_secrets=secrets_tuple)
+            if len(sanitized_result) > max_chars:
+                sanitized_result = sanitized_result[:max_chars]
+                cut_result = True
+        sanitized_err, cut_err = self._sanitize_error_obj(collector.error, max_chars)
         result_payload: dict[str, object] = {
             "execution_id": exec_id,
             "status": status,
             "execution_count": collector.execution_count,
             "stdout": redact_text("".join(collector.stdout_chunks), extra_secrets=secrets_tuple),
             "stderr": redact_text("".join(collector.stderr_chunks), extra_secrets=secrets_tuple),
-            "result_text": (
-                redact_text(collector.result_text, extra_secrets=secrets_tuple)
-                if collector.result_text is not None
-                else None
-            ),
-            "error": self._sanitize_error_obj(collector.error),
+            "result_text": sanitized_result,
+            "error": sanitized_err,
             "kernel_id": kernel_id,
             "kernel_generation": kernel_gen,
             "duration_ms": round((time.monotonic() - start_ts) * 1000.0, 2),
-            "truncated": collector.truncated,
+            "truncated": collector.truncated or cut_result or cut_err,
             "script_path": script_rel,
             "artifact_path": None,
             "summary": summary,
@@ -1276,6 +1355,44 @@ class ProjectKernelBackend:
                 result_payload,
             )
 
+        self._record_execution_audit(
+            exec_id=exec_id,
+            status=status,
+            summary=summary,
+            script_rel=script_rel,
+            kernel_gen=kernel_gen,
+            artifact_path=result_payload["artifact_path"],
+            error_obj=sanitized_err,
+        )
+        return result_payload
+
+    def _record_execution_audit(
+        self,
+        *,
+        exec_id: str,
+        status: str,
+        summary: str,
+        script_rel: str | None,
+        kernel_gen: int,
+        artifact_path: object,
+        error_obj: dict[str, object] | None,
+    ) -> None:
+        """记录执行审计事件；运行期守卫拦截时额外写入明确的 rejected 安全审计条目。"""
+        is_guard_deny = (
+            error_obj is not None
+            and error_obj.get("ename") == "PermissionError"
+            and any(k in str(error_obj.get("evalue") or "") for k in ("越界", "禁止"))
+        )
+        if is_guard_deny:
+            self.audit.record(
+                "runtime_guard_rejected",
+                outcome="rejected",
+                code="RUNTIME_GUARD_REJECTED",
+                target=script_rel or "<snippet>",
+                summary=str(error_obj.get("evalue") or summary),
+                details={"execution_id": exec_id, "kernel_generation": kernel_gen},
+            )
+            return
         event_name = "script_executed" if script_rel else "kernel_executed"
         self.audit.record(
             event_name,
@@ -1286,10 +1403,9 @@ class ProjectKernelBackend:
             details={
                 "execution_id": exec_id,
                 "kernel_generation": kernel_gen,
-                "artifact_path": result_payload["artifact_path"],
+                "artifact_path": artifact_path,
             },
         )
-        return result_payload
 
     def _validate_optional_artifact(
         self,

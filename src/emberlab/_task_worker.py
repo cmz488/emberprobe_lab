@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from emberlab.bridge import _is_pid_alive
 from emberlab.isolation import (
     DEFAULT_MAX_ARTIFACT_BYTES,
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -28,31 +30,86 @@ class TaskStoppedError(BaseException):
     """收到工程后端停止指令时在任务检查点抛出以优雅终止任务。"""
 
 
-class _TaskControlChannel:
-    """通过标准输入管道接收后端 PAUSE/RESUME/STOP 指令的跨平台控制通道。"""
+def _install_linux_parent_death_signal(parent_pid: int) -> None:
+    """在 Linux 下绑定父进程退出信号 SIGTERM，防止后端强杀后残留孤儿任务。"""
+    if not sys.platform.startswith("linux") or parent_pid <= 0:
+        return
+    import ctypes
 
-    def __init__(self) -> None:
+    with contextlib.suppress(Exception):
+        libc = ctypes.CDLL(None)
+        libc.prctl(1, int(signal.SIGTERM))
+    if os.getppid() != parent_pid:
+        os._exit(143)
+
+
+class _TaskControlChannel:
+    """通过标准输入管道与父进程心跳监控实现跨平台暂停/恢复/停止与孤儿防护。"""
+
+    def __init__(self, parent_pid: int) -> None:
+        self._parent_pid = parent_pid
         self._resume_event = threading.Event()
         self._resume_event.set()
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(
+        self._done_event = threading.Event()
+        self._reader_thread = threading.Thread(
             target=self._reader_loop,
             name="emberlab-task-ctrl",
             daemon=True,
         )
-        self._thread.start()
+        self._reader_thread.start()
+        if parent_pid > 0:
+            self._watch_thread = threading.Thread(
+                target=self._parent_watch_loop,
+                name="emberlab-task-parent-watch",
+                daemon=True,
+            )
+            self._watch_thread.start()
+
+    def mark_finished(self) -> None:
+        """标记任务主体已结束，停止孤儿退出看门狗。"""
+        self._done_event.set()
+
+    def _trigger_forced_exit(self) -> None:
+        """父进程退出或管道断开时通知停止并在短暂宽限后强制退出进程。"""
+        self._stop_event.set()
+        self._resume_event.set()
+        if not self._done_event.wait(0.2):
+            os._exit(143)
+
+    def _apply_command(self, cmd: str) -> bool:
+        """应用单条控制指令，收到 STOP 返回 True 结束监听循环。"""
+        if cmd == "PAUSE":
+            self._resume_event.clear()
+        elif cmd == "RESUME":
+            self._resume_event.set()
+        elif cmd == "STOP":
+            self._stop_event.set()
+            self._resume_event.set()
+            return True
+        return False
+
+    def _consume_stdin_commands(self) -> None:
+        """从标准输入持续读取控制行直至收到 STOP 或 EOF。"""
+        for raw_line in sys.stdin:
+            if self._apply_command(raw_line.strip().upper()):
+                return
 
     def _reader_loop(self) -> None:
-        """持续读取后端控制指令并更新暂停与停止事件。"""
-        for raw_line in sys.stdin:
-            cmd = raw_line.strip().upper()
-            if cmd == "PAUSE":
-                self._resume_event.clear()
-            elif cmd == "RESUME":
-                self._resume_event.set()
-            elif cmd == "STOP":
-                self._stop_event.set()
-                self._resume_event.set()
+        """持续读取后端控制指令，管道 EOF（父进程意外退出）时触发终止。"""
+        with contextlib.suppress(OSError):
+            self._consume_stdin_commands()
+        if not self._done_event.is_set():
+            self._trigger_forced_exit()
+
+    def _parent_watch_loop(self) -> None:
+        """周期检查后端父进程存活，父进程消失时立即退出避免孤儿任务。"""
+        while not self._done_event.wait(0.2):
+            if os.name != "nt" and os.getppid() != self._parent_pid:
+                self._trigger_forced_exit()
+                return
+            if not _is_pid_alive(self._parent_pid):
+                self._trigger_forced_exit()
                 return
 
     def checkpoint(self) -> None:
@@ -81,6 +138,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--result-file", required=True, type=Path)
     parser.add_argument("--payload-file", required=True, type=Path)
+    parser.add_argument("--parent-pid", type=int, default=0)
     parser.add_argument("--max-output-chars", type=int, default=DEFAULT_MAX_OUTPUT_CHARS)
     parser.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
     parser.add_argument("--max-memory-mb", type=int, default=0)
@@ -93,6 +151,41 @@ def _truncate_text(text: str, max_chars: int) -> tuple[str, bool]:
     if len(text) <= max_chars:
         return (text, False)
     return (text[:max_chars], True)
+
+
+def _truncate_error_obj(
+    error_obj: dict[str, object] | None,
+    max_chars: int,
+) -> tuple[dict[str, object] | None, bool]:
+    """按输出字符上限截断任务异常值与回溯列表。"""
+    if error_obj is None:
+        return (None, False)
+    evalue, cut_val = _truncate_text(str(error_obj.get("evalue") or ""), max_chars)
+    raw_tb = error_obj.get("traceback")
+    tb_lines = raw_tb if isinstance(raw_tb, list) else []
+    bounded_tb: list[str] = []
+    remaining = max_chars
+    cut_tb = False
+    for line in tb_lines:
+        text = str(line)
+        if remaining <= 0:
+            cut_tb = True
+            break
+        if len(text) > remaining:
+            bounded_tb.append(text[:remaining])
+            remaining = 0
+            cut_tb = True
+            break
+        bounded_tb.append(text)
+        remaining -= len(text)
+    return (
+        {
+            "ename": str(error_obj.get("ename") or "Exception"),
+            "evalue": evalue,
+            "traceback": bounded_tb,
+        },
+        cut_val or cut_tb,
+    )
 
 
 def _write_result_json(path: Path, payload: dict[str, Any], max_bytes: int) -> None:
@@ -157,15 +250,16 @@ def main(argv: list[str] | None = None) -> int:
     filename = str(payload.get("filename") or "<emberlab_task>")
 
     os.chdir(workspace)
+    _install_linux_parent_death_signal(args.parent_pid)
     limits = ExecutionLimits(
         max_output_chars=args.max_output_chars,
         max_artifact_bytes=args.max_artifact_bytes,
         max_memory_mb=args.max_memory_mb if args.max_memory_mb > 0 else None,
         max_cpu_time_s=args.max_cpu_time_s if args.max_cpu_time_s > 0 else None,
     )
-    ctrl = _TaskControlChannel()
-    install_workspace_audit_guard(workspace, runtime_dir)
+    ctrl = _TaskControlChannel(args.parent_pid)
     limit_status = apply_process_resource_limits(limits)
+    install_workspace_audit_guard(workspace, runtime_dir)
 
     start_ts = time.monotonic()
     status, raw_out, raw_err, error_obj = _execute_task_code(
@@ -175,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         ctrl,
         args.task_id,
     )
+    ctrl.mark_finished()
     stdout, cut_out = _truncate_text(
         redact_text(raw_out, workspace=workspace),
         args.max_output_chars,
@@ -183,14 +278,15 @@ def main(argv: list[str] | None = None) -> int:
         redact_text(raw_err, workspace=workspace),
         args.max_output_chars,
     )
+    bounded_error, cut_err_obj = _truncate_error_obj(error_obj, args.max_output_chars)
 
     result_payload: dict[str, Any] = {
         "task_id": args.task_id,
         "status": status,
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": cut_out or cut_err,
-        "error": error_obj,
+        "truncated": cut_out or cut_err or cut_err_obj,
+        "error": bounded_error,
         "duration_ms": round((time.monotonic() - start_ts) * 1000.0, 2),
         "resource_limits": limit_status,
     }

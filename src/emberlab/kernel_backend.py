@@ -235,6 +235,7 @@ class IsolatedTaskInfo:
     status: str
     created_at: str
     updated_at: str
+    pause_mode: str = "cooperative_checkpoint"
     finished_at: str | None = None
     exit_code: int | None = None
     result: dict[str, object] | None = None
@@ -252,6 +253,7 @@ class IsolatedTaskInfo:
             "artifact_path": self.artifact_path,
             "pid": self.pid,
             "status": self.status,
+            "pause_mode": self.pause_mode,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "finished_at": self.finished_at,
@@ -1215,6 +1217,7 @@ def _task_info_from_payload(data: Mapping[str, Any]) -> IsolatedTaskInfo:
         artifact_path=str(data["artifact_path"]),
         pid=int(data["pid"]),
         status=str(data["status"]),
+        pause_mode=str(data.get("pause_mode") or "cooperative_checkpoint"),
         created_at=str(data["created_at"]),
         updated_at=str(data["updated_at"]),
         finished_at=str(data["finished_at"]) if data.get("finished_at") else None,

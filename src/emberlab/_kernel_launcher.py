@@ -92,7 +92,10 @@ def _handle_interrupt_conn(conn: socket.socket, expected_token: str) -> None:
         except OSError:
             return
         candidate = raw.decode("utf-8", errors="ignore").strip()
-        if candidate and hmac.compare_digest(candidate, expected_token):
+        if candidate and hmac.compare_digest(
+            candidate.encode("utf-8"),
+            expected_token.encode("utf-8"),
+        ):
             _trigger_main_interrupt()
             _send_ack(conn)
 
@@ -156,17 +159,21 @@ def _parse_optional_positive_int_env(name: str) -> int | None:
 
 
 def _arm_kernel_isolation(app: object) -> None:
-    """在内核初始化完成后安装路径守卫，并在事件循环启动就绪后施加进程资源上限。"""
+    """在内核初始化完成后施加资源上限并安装工程文件与进程创建守卫。"""
     ws_raw = os.environ.pop(WORKSPACE_BOUNDARY_ENV, "").strip()
     rt_raw = os.environ.pop(RUNTIME_BOUNDARY_ENV, "").strip()
     max_mem_mb = _parse_optional_positive_int_env(LIMIT_MEMORY_MB_ENV)
     max_cpu_s = _parse_optional_positive_int_env(LIMIT_CPU_TIME_S_ENV)
+    has_limits = max_mem_mb is not None or max_cpu_s is not None
+    limits = ExecutionLimits(max_memory_mb=max_mem_mb, max_cpu_time_s=max_cpu_s)
 
+    # Windows Job Object 需调用 ctypes.WinDLL，须在安装审计守卫前完成。
+    if os.name == "nt" and has_limits:
+        apply_process_resource_limits(limits)
     if ws_raw and rt_raw:
         install_workspace_audit_guard(Path(ws_raw), Path(rt_raw))
-    if max_mem_mb is None and max_cpu_s is None:
+    if os.name == "nt" or not has_limits:
         return
-    limits = ExecutionLimits(max_memory_mb=max_mem_mb, max_cpu_time_s=max_cpu_s)
     io_loop = getattr(app, "io_loop", None)
     if io_loop is not None and hasattr(io_loop, "call_later"):
         io_loop.call_later(0.0, apply_process_resource_limits, limits)

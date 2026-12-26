@@ -83,6 +83,24 @@ SENSITIVE_ENV_PREFIXES = (
     "GITHUB_",
     "PYPI_",
     "HF_",
+    "SSH_",
+    "GPG_",
+    "DOCKER_",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+)
+SENSITIVE_ENV_EXACT = frozenset(
+    {
+        "GNUPGHOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "KUBECONFIG",
+        "NETRC",
+        "NPM_CONFIG_USERCONFIG",
+        "PIP_CONFIG_FILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    }
 )
 ALLOWED_SCRIPT_SUFFIXES = frozenset({".py"})
 
@@ -122,6 +140,21 @@ _PAIR_WRITE_AUDIT_EVENTS = frozenset(
         "shutil.move",
     }
 )
+_BLOCKED_EXEC_AUDIT_EVENTS = frozenset(
+    {
+        "subprocess.Popen",
+        "os.system",
+        "os.exec",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+        "os.spawn",
+        "pty.spawn",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+    }
+)
+_BLOCKED_IMPORT_MODULES = frozenset({"_posixsubprocess"})
 
 
 class KernelBackendError(RuntimeError):
@@ -366,9 +399,9 @@ def redact_mapping(
 
 
 def is_sensitive_env_key(name: str) -> bool:
-    """判断环境变量名是否属于应从受控子进程剥离的凭据或跨工程路由变量。"""
+    """判断环境变量名是否属于应从受控子进程剥离的凭据、代理或跨工程路由变量。"""
     upper = name.upper()
-    if upper.startswith(SENSITIVE_ENV_PREFIXES):
+    if upper in SENSITIVE_ENV_EXACT or upper.startswith(SENSITIVE_ENV_PREFIXES):
         return True
     return any(fragment in upper for fragment in SENSITIVE_ENV_FRAGMENTS)
 
@@ -1143,7 +1176,11 @@ class _WorkspaceAuditGuard:
         self._deny(raw_path, "写入" if is_write else "读取")
 
     def handle_event(self, event: str, args: tuple[Any, ...]) -> None:
-        """PEP 578 审计回调入口：分发 open、os.* 与 shutil.* 文件操作检查。"""
+        """PEP 578 审计回调入口：拦截进程创建、原生加载与越界文件操作。"""
+        if event in _BLOCKED_EXEC_AUDIT_EVENTS:
+            raise PermissionError(f"禁止在受控工程执行环境内调用高风险操作：{event}")
+        if event == "import" and args and str(args[0]) in _BLOCKED_IMPORT_MODULES:
+            raise PermissionError(f"禁止在受控工程执行环境内导入底层进程模块：{args[0]}")
         if event == "open" and len(args) >= 3:
             self._check_access(args[0], is_write=_is_write_open(args[1], args[2]))
             return
@@ -1162,8 +1199,19 @@ class _WorkspaceAuditGuard:
             self._check_access(args[1], is_write=True)
 
 
+def _scrub_lowlevel_process_modules() -> None:
+    """移除已缓存的 _posixsubprocess 句柄，避免用户代码绕过 subprocess.Popen 审计事件。"""
+    sys.modules.pop("_posixsubprocess", None)
+    subproc_mod = sys.modules.get("subprocess")
+    if subproc_mod is not None and hasattr(subproc_mod, "_posixsubprocess"):
+        subproc_mod._posixsubprocess = None  # type: ignore[attr-defined]
+
+
 def install_workspace_audit_guard(workspace: Path, runtime_dir: Path) -> None:
-    """在当前 Python 解释器内安装不可移除的工程文件边界审计钩子。"""
+    """预加载基础 ctypes 后安装不可移除的工程文件、进程创建与原生加载审计钩子。"""
+    with contextlib.suppress(Exception):
+        import ctypes  # noqa: F401
+    _scrub_lowlevel_process_modules()
     guard = _WorkspaceAuditGuard(workspace, runtime_dir)
     sys.addaudithook(guard.handle_event)
 
@@ -1214,7 +1262,7 @@ def apply_process_resource_limits(limits: ExecutionLimits) -> dict[str, object]:
         _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         effective = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
         with contextlib.suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_AS, (effective, hard))
+            resource.setrlimit(resource.RLIMIT_AS, (effective, effective))
             status["memory_enforced"] = True
             applied.append("RLIMIT_AS")
     if limits.max_cpu_time_s is not None:
@@ -1222,7 +1270,7 @@ def apply_process_resource_limits(limits: ExecutionLimits) -> dict[str, object]:
         _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
         effective = cpu_s if hard == resource.RLIM_INFINITY else min(cpu_s, hard)
         with contextlib.suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_CPU, (effective, hard))
+            resource.setrlimit(resource.RLIMIT_CPU, (effective, effective))
             status["cpu_enforced"] = True
             applied.append("RLIMIT_CPU")
     status["mechanism"] = "+".join(applied) if applied else "none"
@@ -1332,3 +1380,67 @@ def apply_windows_job_memory_limit(
         kernel32.CloseHandle(job)
         return (None, False)
     return (job, True)
+
+
+def create_windows_kill_on_close_job(pid: int) -> Any | None:
+    """在 Windows 下为子进程绑定 KILL_ON_JOB_CLOSE Job，后端意外退出时自动终止子进程。"""
+    if os.name != "nt" or pid <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _BASIC_LIMIT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _EXTENDED_LIMIT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BASIC_LIMIT_INFO),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    _configure_win32_job_api(kernel32)
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = _EXTENDED_LIMIT_INFO()
+    info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok_set = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    proc_handle = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+    if not ok_set or not proc_handle:
+        if proc_handle:
+            kernel32.CloseHandle(proc_handle)
+        kernel32.CloseHandle(job)
+        return None
+    try:
+        assigned = bool(kernel32.AssignProcessToJobObject(job, proc_handle))
+    finally:
+        kernel32.CloseHandle(proc_handle)
+    if not assigned:
+        kernel32.CloseHandle(job)
+        return None
+    return job

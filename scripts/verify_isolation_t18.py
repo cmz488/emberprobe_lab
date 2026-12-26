@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import signal
+import socket
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from pathlib import Path
 import httpx
 
 import emberlab
+from emberlab.bridge import _is_pid_alive
 from emberlab.isolation import (
     AUDIT_LOG_FILENAME,
     BoundaryViolationError,
@@ -96,6 +98,19 @@ def _probe_auth_rejections(
                 WORKSPACE_HEADER: str(ws_b.resolve()),
             },
         ).status_code
+
+    raw_non_ascii = (
+        "GET /v1/status HTTP/1.1\r\n"
+        f"Host: {rec_b['host']}:{rec_b['port']}\r\n"
+        "Authorization: Bearer 中文令牌\r\n"
+        f"{WORKSPACE_HEADER}: {ws_b.resolve()}\r\n"
+        f"{BACKEND_ID_HEADER}: {rec_b['backend_id']}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode()
+    with socket.create_connection((str(rec_b["host"]), int(rec_b["port"])), timeout=5.0) as sock:
+        sock.sendall(raw_non_ascii)
+        resp_line = sock.recv(1024).decode("utf-8", errors="replace").splitlines()[0]
+    statuses["non_ascii_bearer_http"] = int(resp_line.split()[1])
     return statuses
 
 
@@ -139,6 +154,22 @@ def _verify_boundary_rejections(
         codes["runtime_guard_read_other_backend_json"] = (
             guard_res.error.ename if guard_res.error else guard_res.status
         )
+        subproc_res = client_a.execute(
+            "import subprocess, sys; subprocess.run([sys.executable, '-c', 'print(1)'])"
+        )
+        codes["runtime_guard_subprocess"] = (
+            subproc_res.error.ename if subproc_res.error else subproc_res.status
+        )
+        system_res = client_a.execute("import os; os.system('echo blocked')")
+        codes["runtime_guard_os_system"] = (
+            system_res.error.ename if system_res.error else system_res.status
+        )
+        big_res = client_a.execute("'R' * 20000")
+        codes["large_result_truncated"] = str(
+            big_res.truncated
+            and big_res.result_text is not None
+            and len(big_res.result_text) <= 4096
+        )
     return codes
 
 
@@ -153,7 +184,9 @@ def _verify_task_and_fault_isolation(
         "from pathlib import Path\n"
         f"p = Path({str(b_tick)!r})\n"
         "p.parent.mkdir(parents=True, exist_ok=True)\n"
-        "for step in range(1, 500):\n"
+        "step = 0\n"
+        "while True:\n"
+        "    step += 1\n"
         "    emberlab_checkpoint()\n"
         "    p.write_text(str(step), encoding='utf-8')\n"
         "    emberlab_sleep(0.05)\n"
@@ -174,10 +207,28 @@ def _verify_task_and_fault_isolation(
     if st_a_after_mem.kernel_state == "dead":
         emberlab.restart_kernel(ws_a)
 
+    orphan_tick = ws_a / "emberlab" / "runs" / "alpha_orphan.txt"
+    orphan_task = emberlab.submit_project_task(
+        ws_a,
+        code=(
+            "import time\n"
+            "from pathlib import Path\n"
+            f"p = Path({str(orphan_tick)!r})\n"
+            "p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "i = 0\n"
+            "while True:\n"
+            "    i += 1\n"
+            "    p.write_text(str(i), encoding='utf-8')\n"
+            "    time.sleep(0.03)\n"
+        ),
+    )
+    _wait_until(orphan_tick.is_file, timeout_s=10.0)
+
     backend_a_pid = emberlab.get_backend_status(ws_a).pid
     assert backend_a_pid is not None
     os.kill(backend_a_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
     _wait_until(lambda: emberlab.get_backend_status(ws_a).state == "stale", timeout_s=10.0)
+    _wait_until(lambda: not _is_pid_alive(orphan_task.pid), timeout_s=10.0)
 
     st_b_after_faults = emberlab.get_backend_status(ws_b)
     with emberlab.connect_kernel(ws_b) as client_b:
@@ -192,6 +243,7 @@ def _verify_task_and_fault_isolation(
         "alpha_restart_generation": restart_a.kernel_generation,
         "alpha_memory_exhaustion_status": mem_res.status,
         "alpha_memory_exhaustion_error": mem_res.error.ename if mem_res.error else None,
+        "alpha_orphan_worker_exited": not _is_pid_alive(orphan_task.pid),
         "alpha_recovered_after_backend_kill": recovered_a.recovered_stale_state,
         "beta_pid_unchanged": st_b_after_faults.pid == st_b0.pid,
         "beta_kernel_pid_unchanged": st_b_after_faults.kernel_pid == st_b0.kernel_pid,
@@ -306,16 +358,78 @@ def _execute_in_temp_root(root: Path) -> dict[str, object]:
         },
         "unverified_items": [
             "真实 MCU 硬件与真实 EmberProbe 凭据联调（本票禁止真实设备与真实凭据）",
-            "OS 级容器/seccomp/AppArmor 强沙箱对抗恶意原生 C 扩展或 ctypes 系统调用",
+            "OS 级容器/seccomp/AppArmor 强沙箱对抗恶意原生 C 扩展或直接系统调用",
+            "工作区文件系统级磁盘配额（当前仅限制单次产物与审计日志体积，不设 OS 磁盘配额）",
+            (
+                "Windows 平台下任务暂停为检查点协作式（仅在 checkpoint/sleep 生效）；"
+                "POSIX 已使用 SIGSTOP/SIGCONT 抢占挂起"
+            ),
             "T16 流式窗口后台任务（快照/滚动/累积与 Latest/Complete/Stop）联合隔离复测",
         ],
     }
+    _assert_report_passed(report)
     serialized = json.dumps(report, ensure_ascii=False, indent=2)
     for secret in canaries:
         assert secret not in serialized, "证据输出包含未脱敏凭据"
     assert str(root) not in serialized, "证据输出包含临时宿主机绝对路径"
     assert redact_text(serialized, extra_secrets=canaries) == serialized
     return report
+
+
+def _assert_report_passed(report: dict[str, object]) -> None:
+    """逐项断言 T18 全部隔离、越界拒绝、脱敏与故障不串扰结果，任意退化即非零失败。"""
+    ids = report["parallel_identities"]
+    assert isinstance(ids, dict)
+    assert all(
+        ids[k] is True
+        for k in (
+            "distinct_backends",
+            "distinct_pids",
+            "distinct_kernel_pids",
+            "distinct_ports",
+            "distinct_tokens",
+        )
+    )
+    var_iso = report["variable_isolation"]
+    assert isinstance(var_iso, dict) and var_iso["passed"] is True
+
+    auth = report["credential_rejections"]
+    assert auth == {
+        "cross_project_token_http": 401,
+        "fake_bearer_http": 401,
+        "non_ascii_bearer_http": 401,
+        "cross_workspace_header_http": 403,
+        "missing_backend_id_http": 403,
+    }
+
+    bounds = report["boundary_and_limit_rejections"]
+    assert bounds == {
+        "cross_project_abs_script": "SCRIPT_OUTSIDE_WORKSPACE",
+        "traversal_script": "SCRIPT_OUTSIDE_WORKSPACE",
+        "restricted_runtime_script": "RESTRICTED_PATH_REJECTED",
+        "outside_allowed_dir_script": "SCRIPT_OUTSIDE_ALLOWED_DIR",
+        "artifact_escape": "ARTIFACT_OUTSIDE_RUNS_DIR",
+        "timeout_exceeded": "RESOURCE_LIMIT_EXCEEDED",
+        "runtime_guard_read_other_backend_json": "PermissionError",
+        "runtime_guard_subprocess": "PermissionError",
+        "runtime_guard_os_system": "PermissionError",
+        "large_result_truncated": "True",
+    }
+
+    faults = report["task_and_fault_isolation"]
+    assert isinstance(faults, dict)
+    assert faults["cross_project_task_control_code"] == "TASK_NOT_FOUND"
+    assert faults["alpha_restart_generation"] == 2
+    assert faults["alpha_memory_exhaustion_status"] == "error"
+    assert faults["alpha_orphan_worker_exited"] is True
+    assert faults["alpha_recovered_after_backend_kill"] is True
+    assert faults["beta_pid_unchanged"] is True
+    assert faults["beta_kernel_pid_unchanged"] is True
+    assert faults["beta_variable_preserved"] is True
+    assert faults["beta_task_survived_alpha_faults"] is True
+
+    red = report["redaction_audit"]
+    assert isinstance(red, dict) and red["zero_canary_leakage_in_runtime_logs"] is True
 
 
 def run_verification() -> dict[str, object]:
