@@ -276,6 +276,7 @@ def test_contract_fixture_incremental_pull_dedup_same_timestamp_and_conflict() -
     with emberlab.open_live_stream(
         rpc_client=client,
         channels=["motor.ia", "power.vbus"],
+        consumer_id="emberlab-contract-verifier",
         expected_session_id="sess-rt-01",
     ) as stream:
         assert stream.session.session_id == "sess-rt-01"
@@ -411,6 +412,7 @@ def test_frozen_window_isolated_under_bounded_cache_eviction_and_run_api() -> No
     with emberlab.connect_bridge_live_source(
         rpc_client=client,
         channels=["demo.signal"],
+        consumer_id="emberlab-test",
         expected_session_id="sess-live-01",
     ) as source:
         run = emberlab.Experiment("live-rolling").create_run(source, cache_budget=budget)
@@ -548,6 +550,7 @@ def test_long_running_pull_keeps_cache_dedup_cursors_and_boundaries_strictly_bou
     with emberlab.open_live_stream(
         rpc_client=client,
         channels=["mcu.a", "mcu.b"],
+        consumer_id="emberlab-test",
         cache_budget=budget,
     ) as stream:
         for idx in range(1, 1201):
@@ -675,7 +678,11 @@ def test_live_pull_preserves_quality_masks_tail_batch_and_invalidation_boundarie
     ]
     client = emberlab.ContractBridgeRpcClient(subscribe_response=sub_resp, pull_responses=pull_seq)
 
-    with emberlab.open_live_stream(rpc_client=client, channels=["demo.signal"]) as stream:
+    with emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="emberlab-test",
+    ) as stream:
         t_step = stream.pull_once(timeout_ms=50)
         assert t_step.outcome.ok is True
         assert t_step.outcome.outcome_kind == "timeout"
@@ -732,7 +739,11 @@ def test_live_pull_preserves_quality_masks_tail_batch_and_invalidation_boundarie
             )
         ],
     )
-    with emberlab.open_live_stream(rpc_client=end_client, channels=["demo.signal"]) as end_stream:
+    with emberlab.open_live_stream(
+        rpc_client=end_client,
+        channels=["demo.signal"],
+        consumer_id="emberlab-test",
+    ) as end_stream:
         end_step = end_stream.pull_once(timeout_ms=0)
         assert end_step.outcome.ok is True
         assert end_step.outcome.outcome_kind == "session_ended"
@@ -755,6 +766,7 @@ def test_expected_session_mismatch_rejects_and_auto_unsubscribes() -> None:
         emberlab.open_live_stream(
             rpc_client=client,
             channels=["demo.signal"],
+            consumer_id="emberlab-test",
             expected_session_id="sess-expected-01",
         )
 
@@ -924,6 +936,7 @@ def test_http_client_maps_transport_timeout_without_fabricating_missing_count(
     with emberlab.open_live_stream(
         descriptor=descriptor,
         channels=["demo.signal"],
+        consumer_id="emberlab-test",
         transport=httpx.MockTransport(_mock_http),
     ) as stream:
         timeout_step = stream.pull_once(timeout_ms=50, request_timeout_s=0.1)
@@ -1221,3 +1234,770 @@ def test_subscribe_capacity_exceeded_and_unauthorized_return_structured_diagnost
     assert "UNAUTHORIZED" in auth_exc.value.diagnostic.reason
     assert auth_exc.value.diagnostic.offline_recording_allowed is True
 
+
+def test_sample_only_budget_with_null_dedup_bounds_all_metadata_over_2000_batches() -> None:
+    """max_bytes=None 且 max_dedup_entries=None 时仍须派生有限上界，持续 2000 批不泄漏元数据。"""
+    seq_state = {"seq": 0}
+    sub_resp = _make_subscribe_envelope(
+        session_id="sess-sample-only",
+        subscription_id="sub-sample-only",
+        consumer_id="c-sample-only",
+        initial_cursor="cur:sess-sample-only:rev0:seq0",
+    )
+
+    def _pull_one(params: dict[str, object]) -> dict[str, object]:
+        req_cursor = str(params["cursor"])
+        seq_state["seq"] += 1
+        seq = seq_state["seq"]
+        return _make_pull_envelope(
+            session_id="sess-sample-only",
+            subscription_id="sub-sample-only",
+            cursor=req_cursor,
+            next_cursor=f"cur:sess-sample-only:rev0:seq{seq}",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=seq,
+                    cursor=f"cur:sess-sample-only:rev0:seq{seq}",
+                    session_id="sess-sample-only",
+                    subscription_id="sub-sample-only",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": float(seq),
+                            "value": float(seq),
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        )
+
+    budget = emberlab.CacheBudget(max_bytes=None, max_samples=4, max_dedup_entries=None)
+    assert budget.effective_dedup_limit() == 16
+    assert budget.effective_boundary_limit() == 8
+    assert budget.effective_batch_meta_limit() == 12
+
+    client = emberlab.ContractBridgeRpcClient(subscribe_response=sub_resp, pull_responses=_pull_one)
+    with emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-sample-only",
+        cache_budget=budget,
+    ) as stream:
+        for _ in range(2000):
+            step = stream.pull_once(timeout_ms=0)
+            assert step.outcome.ok is True
+
+        usage = stream.cache_usage()
+        tracker = stream.live_source.tracker
+        assert usage.sample_count == 4
+        assert usage.dedup_entry_count <= 16
+        assert usage.retained_batch_count <= 12
+        assert usage.boundary_count <= 8
+        assert usage.tracker_metadata_bytes > 0
+        assert usage.estimated_bytes < 16_384
+        assert tracker.dedup_entry_count <= 16
+        assert len(tracker.known_cursors) <= 17
+        assert len(tracker.accepted_batch_seqs) <= 16
+        assert tracker.evicted_history_count > 1900
+
+    # 空断点批次在 max_bytes=None, max_samples=4 下同样不得膨胀到 4096。
+    empty_seq = {"seq": 0}
+
+    def _pull_empty_gap(params: dict[str, object]) -> dict[str, object]:
+        req_cursor = str(params["cursor"])
+        empty_seq["seq"] += 1
+        seq = empty_seq["seq"]
+        return _make_pull_envelope(
+            session_id="sess-sample-only",
+            subscription_id="sub-sample-only",
+            cursor=req_cursor,
+            next_cursor=f"cur:sess-sample-only:rev0:seq{seq}",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=seq,
+                    cursor=f"cur:sess-sample-only:rev0:seq{seq}",
+                    session_id="sess-sample-only",
+                    subscription_id="sub-sample-only",
+                    discontinuous=True,
+                    boundary_reason="empty_gap",
+                    samples=[],
+                )
+            ],
+        )
+
+    empty_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=sub_resp,
+        pull_responses=_pull_empty_gap,
+    )
+    with emberlab.open_live_stream(
+        rpc_client=empty_client,
+        channels=["demo.signal"],
+        consumer_id="c-sample-only",
+        cache_budget=emberlab.CacheBudget(max_bytes=None, max_samples=4),
+    ) as empty_stream:
+        for _ in range(200):
+            assert empty_stream.pull_once(timeout_ms=0).outcome.ok is True
+        empty_usage = empty_stream.cache_usage()
+        assert empty_usage.retained_batch_count <= 12
+        assert empty_usage.dedup_entry_count <= 16
+        assert empty_usage.evicted_batch_count > 180
+
+
+def test_last_pull_result_strips_batches_tracker_billed_and_close_clears_buffers() -> None:
+    """last_pull_result 不得隐性保留整页 4096 样本，tracker 元数据计入总预算，close 清理大对象。"""
+    huge_samples = [
+        {
+            "channel_id": "signal",
+            "timestamp": float(idx),
+            "value": float(idx),
+            "valid": True,
+            "missing": False,
+        }
+        for idx in range(4096)
+    ]
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-huge"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq1",
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=1,
+                        cursor="cur:sess-live-01:rev0:seq1",
+                        samples=huge_samples,
+                    )
+                ],
+            )
+        ],
+    )
+    budget = emberlab.CacheBudget(max_bytes=4096, max_samples=4)
+    stream = emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-huge",
+        cache_budget=budget,
+    )
+    step = stream.pull_once(timeout_ms=0)
+    assert step.outcome.ok is True
+    assert step.batches == ()
+    assert step.accepted_batch_count == 1
+    assert step.accepted_sample_count == 4096
+    assert stream.last_pull_result is not None
+    assert stream.last_pull_result.batches == ()
+
+    usage = stream.cache_usage()
+    assert usage.sample_count == 4
+    assert usage.tracker_metadata_bytes > 0
+    assert usage.estimated_bytes <= 4096
+
+    frozen_win = stream.freeze_window(channels=["signal"])
+    assert frozen_win.sample_count == 4
+    assert frozen_win.to_numpy("signal")["values"].tolist() == [4092.0, 4093.0, 4094.0, 4095.0]
+
+    stream.close()
+    assert stream.last_pull_result is None
+    assert stream.sample_count == 0
+    assert stream.dedup_entry_count == 0
+    assert stream.live_source.tracker.dedup_entry_count == 0
+    assert len(stream.live_source.tracker.known_cursors) == 0
+    assert stream.cache_usage().estimated_bytes == 0
+    # close 清理后已冻结窗口仍保持完整不可变。
+    assert frozen_win.sample_count == 4
+    assert frozen_win.to_numpy("signal")["values"].tolist() == [4092.0, 4093.0, 4094.0, 4095.0]
+
+
+def test_below_minimum_byte_budget_rejected_before_remote_subscribe() -> None:
+    """低于最小可用字节预算必须在构造或打开流前拒绝，且不得触发远端订阅。"""
+    for tiny in (1, 64, 320, emberlab.MIN_CACHE_BYTES - 1):
+        with pytest.raises(ValueError, match="最小可用缓存预算"):
+            emberlab.CacheBudget(max_bytes=tiny)
+
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-min")
+    )
+    with pytest.raises(ValueError, match="CacheBudget"):
+        emberlab.open_live_stream(
+            rpc_client=client,
+            channels=["demo.signal"],
+            consumer_id="c-min",
+            cache_budget="invalid",  # type: ignore[arg-type]
+        )
+    assert client.call_count == 0
+
+    # 刚好等于 MIN_CACHE_BYTES 的合法配置应持续守住预算，绝不出现 estimated_bytes > max_bytes。
+    seq_state = {"seq": 0}
+
+    def _pull_min(params: dict[str, object]) -> dict[str, object]:
+        req_cursor = str(params["cursor"])
+        seq_state["seq"] += 1
+        seq = seq_state["seq"]
+        return _make_pull_envelope(
+            cursor=req_cursor,
+            next_cursor=f"cur:sess-live-01:rev0:seq{seq}",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=seq,
+                    cursor=f"cur:sess-live-01:rev0:seq{seq}",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": float(seq),
+                            "value": float(seq),
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        )
+
+    min_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-min"),
+        pull_responses=_pull_min,
+    )
+    min_budget = emberlab.CacheBudget(max_bytes=emberlab.MIN_CACHE_BYTES)
+    with emberlab.open_live_stream(
+        rpc_client=min_client,
+        channels=["demo.signal"],
+        consumer_id="c-min",
+        cache_budget=min_budget,
+    ) as stream:
+        for _ in range(50):
+            assert stream.pull_once(timeout_ms=0).outcome.ok is True
+            usage = stream.cache_usage()
+            assert usage.estimated_bytes <= emberlab.MIN_CACHE_BYTES
+        assert stream.sample_count > 0
+
+
+def test_handshake_validates_consumer_channels_aliases_partial_reject_and_unsubscribes() -> None:
+    """握手必须核对 consumer_id 与通道归属（含别名与部分拒绝），任一步失败均自动释放订阅。"""
+    # 正例：多别名 + 部分拒绝均被准确接受。
+    alias_sub = _make_subscribe_envelope(
+        consumer_id="c-alias",
+        channels=[
+            {
+                "channel_id": "speed_a",
+                "name": "转速A",
+                "variable": "motor.speed",
+                "value_type": "float32",
+                "chart_visible": True,
+                "available": True,
+            },
+            {
+                "channel_id": "speed_b",
+                "name": "转速B",
+                "variable": "motor.speed",
+                "value_type": "float32",
+                "chart_visible": False,
+                "available": True,
+            },
+        ],
+    )
+    alias_sub["result"]["rejected_channels"] = [  # type: ignore[index]
+        {"variable": "missing.var", "code": "VARIABLE_NOT_FOUND", "reason": "not found"}
+    ]
+    alias_client = emberlab.ContractBridgeRpcClient(subscribe_response=alias_sub)
+    with emberlab.open_live_stream(
+        rpc_client=alias_client,
+        channels=[
+            {"channel_id": "speed_a", "variable": "motor.speed"},
+            {"channel_id": "speed_b", "variable": "motor.speed"},
+            "missing.var",
+        ],
+        consumer_id="c-alias",
+    ) as alias_stream:
+        assert set(alias_stream.channels.keys()) == {"speed_a", "speed_b"}
+        assert len(alias_stream.live_source.rejected_channels) == 1
+
+    # 反例 1：consumer_id 不匹配 -> fail-closed 且自动 lab.unsubscribe。
+    bundle = emberlab.load_bridge_contract_bundle()
+    rt = thaw_value(bundle.retransmit_and_same_timestamp)
+    assert isinstance(rt, dict)
+    mismatch_consumer_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=rt["subscribe_response"]
+    )
+    with pytest.raises(emberlab.RealtimeCapabilityError) as c_exc:
+        emberlab.open_live_stream(
+            rpc_client=mismatch_consumer_client,
+            channels=["motor.ia", "power.vbus"],
+            consumer_id="different",
+        )
+    assert c_exc.value.diagnostic.code == "CONSUMER_MISMATCH"
+    assert mismatch_consumer_client.method_counts["lab.unsubscribe"] == 1
+
+    # 反例 2：请求通道与返回完全无关 -> fail-closed 且自动 lab.unsubscribe。
+    unrelated_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=rt["subscribe_response"]
+    )
+    with pytest.raises(emberlab.RealtimeCapabilityError) as ch_exc:
+        emberlab.open_live_stream(
+            rpc_client=unrelated_client,
+            channels=["not_in_request"],
+            consumer_id="emberlab-contract-verifier",
+        )
+    assert ch_exc.value.diagnostic.code == "CHANNEL_MISMATCH"
+    assert unrelated_client.method_counts["lab.unsubscribe"] == 1
+
+    # 反例 3：显式别名 channel_id 不匹配 -> fail-closed 且自动释放。
+    wrong_alias_client = emberlab.ContractBridgeRpcClient(subscribe_response=alias_sub)
+    with pytest.raises(emberlab.RealtimeCapabilityError) as a_exc:
+        emberlab.open_live_stream(
+            rpc_client=wrong_alias_client,
+            channels=[
+                {"channel_id": "speed_wrong", "variable": "motor.speed"},
+                {"channel_id": "speed_b", "variable": "motor.speed"},
+                "missing.var",
+            ],
+            consumer_id="c-alias",
+        )
+    assert a_exc.value.diagnostic.code == "CHANNEL_MISMATCH"
+    assert wrong_alias_client.method_counts["lab.unsubscribe"] == 1
+
+    # 反例 4：上游静默遗漏请求通道（既不在 channels 也不在 rejected_channels）-> 拒绝并释放。
+    omitted_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-omit")
+    )
+    with pytest.raises(emberlab.RealtimeCapabilityError) as o_exc:
+        emberlab.open_live_stream(
+            rpc_client=omitted_client,
+            channels=["demo.signal", "demo.omitted"],
+            consumer_id="c-omit",
+        )
+    assert o_exc.value.diagnostic.code == "CHANNEL_MISMATCH"
+    assert omitted_client.method_counts["lab.unsubscribe"] == 1
+
+    # 反例 5：订阅解析阶段失败（independent_of_chart_ui=False）也必须释放已签发的 subscription_id。
+    bad_ui_sub = _make_subscribe_envelope(consumer_id="c-bad-ui", subscription_id="sub-leak-check")
+    bad_ui_sub["result"]["independent_of_chart_ui"] = False  # type: ignore[index]
+    bad_ui_client = emberlab.ContractBridgeRpcClient(subscribe_response=bad_ui_sub)
+    with pytest.raises(emberlab.RealtimeCapabilityError) as ui_exc:
+        emberlab.open_live_stream(
+            rpc_client=bad_ui_client,
+            channels=["demo.signal"],
+            consumer_id="c-bad-ui",
+        )
+    assert ui_exc.value.diagnostic.code == "CHART_DEPENDENT_SUBSCRIPTION_REJECTED"
+    assert bad_ui_client.method_counts["lab.unsubscribe"] == 1
+
+
+def test_live_append_blocked_atomic_commit_and_tracker_evicted_watermark() -> None:
+    """实时流与 Run 禁止直接 append_batch；提交前失败不推进游标；水位线旧序号拒绝。"""
+    sub_resp = _make_subscribe_envelope(consumer_id="c-atomic")
+    pulls = [
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq0",
+            next_cursor="cur:sess-live-01:rev0:seq1",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=1,
+                    cursor="cur:sess-live-01:rev0:seq1",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 1.0,
+                            "value": 10.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq1",
+            next_cursor="cur:sess-live-01:rev0:seq2",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=2,
+                    cursor="cur:sess-live-01:rev0:seq2",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 2.0,
+                            "value": 20.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq2",
+            next_cursor="cur:sess-live-01:rev0:seq3",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=3,
+                    cursor="cur:sess-live-01:rev0:seq3",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 3.0,
+                            "value": 30.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        # max_history_entries=2 已淘汰 seq 1（watermark=1）；再交付 seq 1 须触发水位线拒绝。
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq3",
+            next_cursor="cur:sess-live-01:rev0:seq1-replay",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=1,
+                    cursor="cur:sess-live-01:rev0:seq1-replay",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 1.0,
+                            "value": 999.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+    ]
+    client = emberlab.ContractBridgeRpcClient(subscribe_response=sub_resp, pull_responses=pulls)
+
+    with emberlab.connect_bridge_live_source(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-atomic",
+        max_history_entries=2,
+    ) as source:
+        run = emberlab.Experiment("live-atomic").create_run(
+            source,
+            cache_budget=emberlab.CacheBudget(max_bytes=4096, max_dedup_entries=2),
+        )
+        assert run.pull_once(timeout_ms=0).outcome.accepted_batch_seqs == (1,)
+
+        forged = emberlab.Batch(
+            batch_seq=2,
+            session_id="sess-live-01",
+            subscription_id="sub-other-99",
+            samples=(emberlab.Sample(channel_id="signal", timestamp=2.0, value=999.0),),
+        )
+        with pytest.raises(ValueError, match="禁止直接调用 append_batch"):
+            run.append_batch(forged)
+        with pytest.raises(ValueError, match="禁止直接调用 append_batch"):
+            run.stream.append_batch(forged)
+        assert run.freeze_window().sample_count == 1
+
+        assert run.pull_once(timeout_ms=0).outcome.accepted_batch_seqs == (2,)
+        assert run.pull_once(timeout_ms=0).outcome.accepted_batch_seqs == (3,)
+        assert source.tracker.evicted_seq_watermark == 1
+
+        evicted_step = run.pull_once(timeout_ms=0)
+        assert evicted_step.outcome.ok is False
+        assert evicted_step.outcome.error_code == "BATCH_SEQ_EVICTED"
+        assert source.current_cursor == "cur:sess-live-01:rev0:seq3"
+        assert 999.0 not in run.freeze_window().to_numpy("signal")["values"].tolist()
+
+    # 验证 pre_commit_check 拒绝时两阶段原子性：游标不变且不提交任何批次。
+    sub = emberlab.parse_bridge_subscription(sub_resp)
+    tracker = emberlab.BridgeContinuationTracker(sub)
+
+    def _reject_commit(_batches: tuple[emberlab.Batch, ...]) -> None:
+        raise ValueError("injected commit conflict")
+
+    outcome, batches = tracker.consume_pull_envelope(pulls[0], pre_commit_check=_reject_commit)
+    assert outcome.ok is False
+    assert outcome.outcome_kind == "conflict"
+    assert outcome.error_code == "STREAM_COMMIT_CONFLICT"
+    assert batches == ()
+    assert tracker.current_cursor == sub.initial_cursor
+    assert tracker.total_accepted_batches == 0
+
+
+def test_window_preserves_and_isolates_probe_read_at_and_all_time_sources() -> None:
+    """冻结窗口、to_numpy 与 to_dict 必须完整保留并隔离 probe_read_at 与 host_received_at。"""
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-time"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq1",
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=1,
+                        cursor="cur:sess-live-01:rev0:seq1",
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 1.0,
+                                "value": 2.5,
+                                "valid": True,
+                                "missing": False,
+                                "probe_read_at": 1.001,
+                                "host_received_at": 100.12,
+                            },
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 2.0,
+                                "value": None,
+                                "valid": False,
+                                "missing": True,
+                                "probe_read_at": None,
+                                "host_received_at": 101.20,
+                            },
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 3.0,
+                                "value": 3.5,
+                                "valid": True,
+                                "missing": False,
+                                "probe_read_at": 3.002,
+                                "host_received_at": 102.30,
+                            },
+                        ],
+                    )
+                ],
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq1",
+                next_cursor="cur:sess-live-01:rev0:seq2",
+                batches=[
+                    _make_wire_batch(
+                        batch_seq=2,
+                        cursor="cur:sess-live-01:rev0:seq2",
+                        samples=[
+                            {
+                                "channel_id": "signal",
+                                "timestamp": 4.0,
+                                "value": 9.9,
+                                "valid": True,
+                                "missing": False,
+                                "probe_read_at": 4.005,
+                                "host_received_at": 103.40,
+                            }
+                        ],
+                    )
+                ],
+            ),
+        ],
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-time",
+        cache_budget=emberlab.CacheBudget(max_bytes=4096, max_samples=3),
+    ) as stream:
+        assert stream.pull_once(timeout_ms=0).outcome.ok is True
+        win1 = stream.freeze_window(channels=["signal"])
+
+        np_all = win1.to_numpy("signal")
+        assert np_all["probe_read_at"].flags.writeable is False
+        assert np_all["probe_read_at"][0] == pytest.approx(1.001)
+        assert np.isnan(np_all["probe_read_at"][1])
+        assert np_all["probe_read_at"][2] == pytest.approx(3.002)
+        with pytest.raises(ValueError):
+            np_all["probe_read_at"][0] = 999.0
+
+        np_valid = win1.to_numpy("signal", valid_only=True)
+        assert np.allclose(np_valid["probe_read_at"], np.array([1.001, 3.002]))
+
+        exported = win1.to_dict()
+        # 严格校验 JSON（allow_nan=False）不产生非法 NaN，且篡改导出字典不影响原冻结窗口。
+        decoded = json.loads(json.dumps(exported, ensure_ascii=False, allow_nan=False))
+        ch_times = decoded["time_sources"]["channels"]["signal"]
+        assert ch_times["timestamps"] == [1.0, 2.0, 3.0]
+        assert ch_times["probe_read_at"] == [1.001, None, 3.002]
+        assert ch_times["host_received_at"] == [100.12, 101.20, 102.30]
+        exported["time_sources"]["channels"]["signal"]["probe_read_at"][0] = -1.0  # type: ignore[index]
+
+        # 拉取新批次并触发缓存淘汰后，旧冻结窗口的 probe_read_at 仍完全不变。
+        assert stream.pull_once(timeout_ms=0).outcome.ok is True
+        assert win1.to_dict()["time_sources"]["channels"]["signal"]["probe_read_at"] == [  # type: ignore[index]
+            1.001,
+            None,
+            3.002,
+        ]
+
+
+def test_transport_disconnect_boundary_stale_verified_recovery_and_timeout_distinction() -> None:
+    """传输断线留边界且断线期标 stale；核对身份与游标连续后恢复保留边界不标缺口；空超时非断线。"""
+    pulls = [
+        # 1. 正常批次 1
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq0",
+            next_cursor="cur:sess-live-01:rev0:seq1",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=1,
+                    cursor="cur:sess-live-01:rev0:seq1",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 0.0,
+                            "value": 1.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        # 2. 长轮询空超时（ok: true, poll_status: timeout）-> 不是断线、不标 stale、无边界。
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq1",
+            next_cursor="cur:sess-live-01:rev0:seq1",
+            poll_status="timeout",
+            timed_out=True,
+            batches=[],
+        ),
+        # 3. 真实传输故障：BRIDGE_UNAVAILABLE
+        {
+            "ok": False,
+            "error": {"code": "BRIDGE_UNAVAILABLE", "message": "connection refused"},
+        },
+        # 4. 断线期间恢复返回跳号批次 3（游标不连续）-> fail-closed，维持 disconnected/stale。
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq1",
+            next_cursor="cur:sess-live-01:rev0:seq3",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=3,
+                    cursor="cur:sess-live-01:rev0:seq3",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 2.0,
+                            "value": 3.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        # 5. 身份与游标连续的批次 2 -> 恢复 active，保留断线边界且不虚构缺失/不标 discontinuous。
+        _make_pull_envelope(
+            cursor="cur:sess-live-01:rev0:seq1",
+            next_cursor="cur:sess-live-01:rev0:seq2",
+            batches=[
+                _make_wire_batch(
+                    batch_seq=2,
+                    cursor="cur:sess-live-01:rev0:seq2",
+                    samples=[
+                        {
+                            "channel_id": "signal",
+                            "timestamp": 1.0,
+                            "value": 2.0,
+                            "valid": True,
+                            "missing": False,
+                        }
+                    ],
+                )
+            ],
+        ),
+        # 6. 传输超时 BRIDGE_TIMEOUT -> 产生 transport_disconnected 边界且不虚构缺失数。
+        {
+            "ok": False,
+            "error": {
+                "code": "BRIDGE_TIMEOUT",
+                "message": "request timed out",
+                "details": {
+                    "session_id": "sess-live-01",
+                    "subscription_id": "sub-live-01",
+                    "cursor": "cur:sess-live-01:rev0:seq2",
+                    "missing_sample_count": None,
+                },
+            },
+        },
+        # 7. 断线后恢复遇到会话切换 -> fail-closed 进入 reconfirm_required，禁止静默拼接。
+        _make_pull_envelope(
+            session_id="sess-live-02",
+            cursor="cur:sess-live-01:rev0:seq2",
+            next_cursor="cur:sess-live-01:rev0:seq3",
+            batches=[],
+        ),
+    ]
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-disc"),
+        pull_responses=pulls,
+    )
+    with emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-disc",
+    ) as stream:
+        assert stream.pull_once(timeout_ms=0).outcome.accepted_batch_seqs == (1,)
+        win_before = stream.freeze_window()
+        assert win_before.quality_flags == ("valid",)
+        assert win_before.boundaries == ()
+
+        # 长轮询空超时：无断线边界、非 stale、非 missing/discontinuous。
+        lp_step = stream.pull_once(timeout_ms=50)
+        assert lp_step.outcome.ok is True
+        assert lp_step.outcome.outcome_kind == "timeout"
+        assert lp_step.outcome.missing_sample_count is None
+        assert lp_step.transport_boundary is None
+        assert stream.state == "active"
+        win_lp = stream.freeze_window()
+        assert win_lp.quality_flags == ("valid",)
+        assert win_lp.boundaries == ()
+
+        # 注入 BRIDGE_UNAVAILABLE：留传输故障边界且断线期窗口标 stale。
+        disc_step = stream.pull_once(timeout_ms=0)
+        assert disc_step.outcome.ok is False
+        assert disc_step.outcome.error_code == "BRIDGE_UNAVAILABLE"
+        assert disc_step.outcome.missing_sample_count is None
+        assert disc_step.transport_boundary is not None
+        assert disc_step.transport_boundary.kind == "transport_disconnected"
+        assert disc_step.transport_boundary.timestamp is None
+        assert disc_step.transport_boundary.received_at is not None
+        assert stream.state == "disconnected"
+        assert stream.status().transport_disconnected is True
+        assert stream.status().transport_boundary_count == 1
+
+        win_during = stream.freeze_window()
+        assert "stale" in win_during.quality_flags
+        assert any(b.kind == "transport_disconnected" for b in win_during.boundaries)
+        assert win_before.quality_flags == ("valid",)
+        assert win_before.boundaries == ()
+
+        # 断线后尝试用跳号批 3 恢复：fail-closed，仍处于 disconnected 与 stale。
+        bad_rec = stream.pull_once(timeout_ms=0)
+        assert bad_rec.outcome.ok is False
+        assert bad_rec.outcome.error_code == "BATCH_SEQ_GAP"
+        assert stream.state == "disconnected"
+        assert "stale" in stream.freeze_window().quality_flags
+
+        # 核对身份与连续游标后批次 2 恢复：保留断线边界，连续数据不标 stale/missing/discontinuous。
+        ok_rec = stream.pull_once(timeout_ms=0)
+        assert ok_rec.outcome.ok is True
+        assert ok_rec.outcome.accepted_batch_seqs == (2,)
+        assert ok_rec.outcome.missing_sample_count is None
+        assert stream.state == "active"
+        assert stream.status().transport_disconnected is False
+        win_recovered = stream.freeze_window()
+        assert win_recovered.quality_flags == ("valid",)
+        assert win_recovered.coverage_computable is True
+        assert win_recovered.coverage == pytest.approx(1.0)
+        assert any(b.kind == "transport_disconnected" for b in win_recovered.boundaries)
+
+        # 传输超时 BRIDGE_TIMEOUT 同样产生断线边界与 stale，且不虚构缺失数。
+        bt_step = stream.pull_once(timeout_ms=0)
+        assert bt_step.outcome.ok is False
+        assert bt_step.outcome.outcome_kind == "timeout"
+        assert bt_step.outcome.error_code == "BRIDGE_TIMEOUT"
+        assert bt_step.outcome.missing_sample_count is None
+        assert bt_step.transport_boundary is not None
+        assert stream.state == "disconnected"
+        assert "stale" in stream.freeze_window().quality_flags
+
+        # 断线后会话切换必须 fail-closed 进入 reconfirm_required，禁止静默拼接。
+        sc_step = stream.pull_once(timeout_ms=0)
+        assert sc_step.outcome.ok is False
+        assert sc_step.outcome.outcome_kind == "session_changed"
+        assert stream.state == "reconfirm_required"
+        assert "stale" in stream.freeze_window().quality_flags
+        assert any(b.kind == "session_changed" for b in stream.freeze_window().boundaries)

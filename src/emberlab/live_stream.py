@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,7 @@ from emberlab.bridge_contract import (
     parse_bridge_subscription,
     probe_bridge_realtime_capability,
 )
-from emberlab.data import Batch, Channel, QualityFlag, Session
+from emberlab.data import Batch, Channel, QualityFlag, Session, SessionBoundary
 from emberlab.doctor import CheckResult
 from emberlab.window import CacheBudget, DataStream, freeze_value, thaw_value
 
@@ -39,6 +40,10 @@ DEFAULT_PULL_MAX_SAMPLES = 1024
 DEFAULT_PULL_TIMEOUT_MS = 1500
 DEFAULT_BRIDGE_CLIENT_NAME = "emberlab"
 DEFAULT_MAX_RECORDED_CALLS = 256
+TRANSPORT_FAULT_ERROR_CODES = frozenset(
+    {"BRIDGE_UNAVAILABLE", "BRIDGE_TIMEOUT", "BRIDGE_RESPONSE_INVALID"}
+)
+ESTIMATED_TRANSPORT_BOUNDARY_BASE_BYTES = 96
 
 StartPosition = Literal["latest", "earliest"]
 
@@ -145,30 +150,55 @@ class WorkspaceRealtimeStatus:
 
 @dataclass(frozen=True)
 class LivePullStepResult:
-    """单次实时增量拉取步骤的结果视图。"""
+    """单次实时增量拉取步骤的结果视图（LiveDataStream 仅保留无样本摘要，防止隐性缓存）。"""
 
     outcome: BridgeContinuationOutcome
     batches: tuple[Batch, ...] = ()
     has_more: bool = False
     diagnostic: RealtimeFailureDiagnostic | None = None
+    accepted_batch_count: int = 0
+    accepted_sample_count: int = 0
+    transport_boundary: SessionBoundary | None = None
 
     def __post_init__(self) -> None:
-        """冻结本轮接受的批次元组。"""
-        object.__setattr__(self, "batches", tuple(self.batches))
+        """冻结本轮接受的批次元组并同步计数摘要。"""
+        frozen_batches = tuple(self.batches)
+        object.__setattr__(self, "batches", frozen_batches)
+        if frozen_batches and self.accepted_batch_count == 0:
+            object.__setattr__(self, "accepted_batch_count", len(frozen_batches))
+        if frozen_batches and self.accepted_sample_count == 0:
+            total_samples = sum(len(batch.samples) for batch in frozen_batches)
+            object.__setattr__(self, "accepted_sample_count", total_samples)
+
+    def without_batches(self) -> LivePullStepResult:
+        """返回剥离原始批次对象后的 O(1) 摘要视图，避免脱离总预算滞留整页样本。"""
+        return LivePullStepResult(
+            outcome=self.outcome,
+            batches=(),
+            has_more=self.has_more,
+            diagnostic=self.diagnostic,
+            accepted_batch_count=self.accepted_batch_count,
+            accepted_sample_count=self.accepted_sample_count,
+            transport_boundary=self.transport_boundary,
+        )
 
     def to_dict(self) -> dict[str, object]:
         """导出可 JSON 序列化的拉取步骤摘要。"""
         return {
             "outcome": self.outcome.to_dict(),
-            "accepted_batch_count": len(self.batches),
+            "accepted_batch_count": self.accepted_batch_count,
+            "accepted_sample_count": self.accepted_sample_count,
             "has_more": self.has_more,
             "diagnostic": None if self.diagnostic is None else self.diagnostic.to_dict(),
+            "transport_boundary": (
+                None if self.transport_boundary is None else self.transport_boundary.to_dict()
+            ),
         }
 
 
 @dataclass(frozen=True)
 class LiveStreamStatus:
-    """实时有界数据流的当前绑定身份、游标与元数据占用快照。"""
+    """实时有界数据流的当前绑定身份、游标、传输断线状态与元数据占用快照。"""
 
     session_id: str
     subscription_id: str
@@ -193,6 +223,8 @@ class LiveStreamStatus:
     tracker_evicted_history_count: int
     tracker_evicted_cursor_count: int
     tracker_evicted_boundary_count: int
+    transport_disconnected: bool = False
+    transport_boundary_count: int = 0
     last_error: RealtimeFailureDiagnostic | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -221,6 +253,8 @@ class LiveStreamStatus:
             "tracker_evicted_history_count": self.tracker_evicted_history_count,
             "tracker_evicted_cursor_count": self.tracker_evicted_cursor_count,
             "tracker_evicted_boundary_count": self.tracker_evicted_boundary_count,
+            "transport_disconnected": self.transport_disconnected,
+            "transport_boundary_count": self.transport_boundary_count,
             "last_error": None if self.last_error is None else self.last_error.to_dict(),
         }
 
@@ -869,6 +903,187 @@ def _best_effort_unsubscribe(
         return None
 
 
+@dataclass(frozen=True)
+class _RequestedChannelSpec:
+    """规范化后的单条订阅请求通道规格。"""
+
+    variable: str
+    explicit_channel_id: str | None = None
+
+
+def _extract_requested_specs(
+    channels: Sequence[str | dict[str, object]],
+) -> list[_RequestedChannelSpec]:
+    """将请求通道列表转换为待核对规格列表。"""
+    specs: list[_RequestedChannelSpec] = []
+    for item in channels:
+        if isinstance(item, str):
+            specs.append(_RequestedChannelSpec(variable=item, explicit_channel_id=None))
+            continue
+        raw_cid = item.get("channel_id")
+        cid = raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
+        specs.append(
+            _RequestedChannelSpec(variable=str(item["variable"]).strip(), explicit_channel_id=cid)
+        )
+    return specs
+
+
+def _match_channel_spec(
+    channel: Channel,
+    remaining: Sequence[_RequestedChannelSpec],
+) -> int | None:
+    """按显式 channel_id 优先、再按无别名变量名匹配唯一未消费的请求槽位。"""
+    for idx, spec in enumerate(remaining):
+        if (
+            spec.explicit_channel_id is not None
+            and spec.explicit_channel_id == channel.channel_id
+            and spec.variable == channel.variable
+        ):
+            return idx
+    for idx, spec in enumerate(remaining):
+        if spec.explicit_channel_id is None and spec.variable == channel.variable:
+            return idx
+    return None
+
+
+def _validate_consumer_identity(
+    subscription: BridgeSubscription,
+    expected_consumer_id: str,
+) -> None:
+    """校验订阅响应的 consumer_id 与本次请求严格一致。"""
+    if subscription.consumer_id == expected_consumer_id:
+        return
+    raise RealtimeCapabilityError(
+        RealtimeFailureDiagnostic(
+            code="CONSUMER_MISMATCH",
+            outcome_kind="invalid_response",
+            reason=(
+                f"订阅响应消费者标识 {subscription.consumer_id} 与请求标识 "
+                f"{expected_consumer_id} 不一致，已拒绝绑定并释放订阅。"
+            ),
+            interface_status=subscription.interface_status,
+            remediation=_remediation_for_outcome("invalid_response"),
+            details={
+                "expected_consumer_id": expected_consumer_id,
+                "actual_consumer_id": subscription.consumer_id,
+                "subscription_id": subscription.subscription_id,
+            },
+        )
+    )
+
+
+def _validate_subscribed_channels(
+    subscription: BridgeSubscription,
+    requested_channels: Sequence[str | dict[str, object]],
+) -> None:
+    """校验订阅返回的已接受与已拒绝通道完全归属本次请求，拒绝无关通道或静默遗漏。"""
+    remaining = _extract_requested_specs(requested_channels)
+    requested_vars = {spec.variable for spec in remaining}
+
+    for desc in subscription.channel_descriptors:
+        matched_idx = _match_channel_spec(desc.channel, remaining)
+        if matched_idx is None:
+            raise RealtimeCapabilityError(
+                RealtimeFailureDiagnostic(
+                    code="CHANNEL_MISMATCH",
+                    outcome_kind="invalid_response",
+                    reason=(
+                        f"订阅返回了未请求或别名不匹配的通道 "
+                        f"{desc.channel.channel_id}（variable={desc.channel.variable}），已拒绝绑定。"
+                    ),
+                    interface_status=subscription.interface_status,
+                    remediation=_remediation_for_outcome("invalid_response"),
+                    details={
+                        "unexpected_channel_id": desc.channel.channel_id,
+                        "unexpected_variable": desc.channel.variable,
+                        "subscription_id": subscription.subscription_id,
+                    },
+                )
+            )
+        remaining.pop(matched_idx)
+
+    rejected_vars: set[str] = set()
+    for item in subscription.rejected_channels:
+        raw_var = item.get("variable")
+        if not isinstance(raw_var, str) or raw_var.strip() not in requested_vars:
+            raise RealtimeCapabilityError(
+                RealtimeFailureDiagnostic(
+                    code="CHANNEL_MISMATCH",
+                    outcome_kind="invalid_response",
+                    reason=f"订阅 rejected_channels 包含与请求无关的条目：{raw_var!r}",
+                    interface_status=subscription.interface_status,
+                    remediation=_remediation_for_outcome("invalid_response"),
+                    details={"subscription_id": subscription.subscription_id},
+                )
+            )
+        rejected_vars.add(raw_var.strip())
+
+    unaccounted = [spec.variable for spec in remaining if spec.variable not in rejected_vars]
+    if unaccounted:
+        raise RealtimeCapabilityError(
+            RealtimeFailureDiagnostic(
+                code="CHANNEL_MISMATCH",
+                outcome_kind="invalid_response",
+                reason=(
+                    "上游静默遗漏了请求的通道且未列入 rejected_channels："
+                    f"{', '.join(unaccounted)}"
+                ),
+                interface_status=subscription.interface_status,
+                remediation=_remediation_for_outcome("invalid_response"),
+                details={
+                    "unaccounted_variables": unaccounted,
+                    "subscription_id": subscription.subscription_id,
+                },
+            )
+        )
+
+
+def _validate_expected_session(
+    subscription: BridgeSubscription,
+    expected_session_id: str | None,
+) -> None:
+    """核对上游返回会话与调用方显式指定的目标会话一致。"""
+    expected = expected_session_id.strip() if expected_session_id is not None else None
+    if expected is None or subscription.session.session_id == expected:
+        return
+    raise RealtimeCapabilityError(
+        RealtimeFailureDiagnostic(
+            code="SESSION_MISMATCH",
+            outcome_kind="session_changed",
+            reason=(
+                f"上游活动会话 {subscription.session.session_id} 与期望绑定会话 "
+                f"{expected} 不一致，已释放临时订阅并拒绝绑定。"
+            ),
+            interface_status=subscription.interface_status,
+            remediation=_remediation_for_outcome("session_changed"),
+            details={
+                "expected_session_id": expected,
+                "actual_session_id": subscription.session.session_id,
+                "subscription_id": subscription.subscription_id,
+            },
+        )
+    )
+
+
+def _extract_raw_subscribe_identity(
+    sub_resp: Mapping[str, object],
+    fallback_consumer: str,
+) -> tuple[str | None, str]:
+    """在解析完整订阅前提取原始 subscription_id 与 consumer_id，保障任意校验失败均可释放。"""
+    raw_result = sub_resp.get("result")
+    if not isinstance(raw_result, Mapping):
+        return (None, fallback_consumer)
+    raw_sub = raw_result.get("subscription_id")
+    sub_id = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else None
+    raw_consumer = raw_result.get("consumer_id")
+    consumer = (
+        raw_consumer.strip()
+        if isinstance(raw_consumer, str) and raw_consumer.strip()
+        else fallback_consumer
+    )
+    return (sub_id, consumer)
+
+
 def _subscribe_and_validate(
     client: BridgeRpcClient,
     *,
@@ -878,7 +1093,7 @@ def _subscribe_and_validate(
     expected_session_id: str | None,
     timeout_s: float,
 ) -> BridgeSubscription:
-    """校验实时能力、发起独立订阅并核对显式会话归属。"""
+    """校验实时能力、发起独立订阅并核对消费者、通道归属与显式会话，任一步失败均释放订阅。"""
     capability = check_realtime_capability(client, timeout_s=timeout_s)
     if not capability.realtime_supported:
         raise RealtimeCapabilityError(_diagnostic_from_capability(capability))
@@ -896,33 +1111,17 @@ def _subscribe_and_validate(
     if not isinstance(sub_resp, Mapping) or sub_resp.get("ok") is not True:
         raise RealtimeCapabilityError(_diagnostic_from_subscribe_error(sub_resp))
 
-    subscription = _parse_subscription_or_raise(sub_resp)
-    expected = expected_session_id.strip() if expected_session_id is not None else None
-    if expected is not None and subscription.session.session_id != expected:
-        _best_effort_unsubscribe(
-            client,
-            subscription.subscription_id,
-            subscription.consumer_id,
-            timeout_s=timeout_s,
-        )
-        raise RealtimeCapabilityError(
-            RealtimeFailureDiagnostic(
-                code="SESSION_MISMATCH",
-                outcome_kind="session_changed",
-                reason=(
-                    f"上游活动会话 {subscription.session.session_id} 与期望绑定会话 "
-                    f"{expected} 不一致，已释放临时订阅并拒绝绑定。"
-                ),
-                interface_status=subscription.interface_status,
-                remediation=_remediation_for_outcome("session_changed"),
-                details={
-                    "expected_session_id": expected,
-                    "actual_session_id": subscription.session.session_id,
-                    "subscription_id": subscription.subscription_id,
-                },
-            )
-        )
-    return subscription
+    raw_sub_id, raw_consumer_id = _extract_raw_subscribe_identity(sub_resp, consumer_id)
+    try:
+        subscription = _parse_subscription_or_raise(sub_resp)
+        _validate_consumer_identity(subscription, consumer_id)
+        _validate_subscribed_channels(subscription, channels)
+        _validate_expected_session(subscription, expected_session_id)
+        return subscription
+    except Exception:
+        if raw_sub_id is not None:
+            _best_effort_unsubscribe(client, raw_sub_id, raw_consumer_id, timeout_s=timeout_s)
+        raise
 
 
 def _parse_subscription_or_raise(sub_resp: Mapping[str, object]) -> BridgeSubscription:
@@ -969,6 +1168,10 @@ class BridgeLiveSource:
             max_boundaries=max_boundaries,
             max_retained_batches=0,
         )
+        self._max_transport_boundaries = max_boundaries
+        self._transport_boundaries: deque[SessionBoundary] = deque(maxlen=max_boundaries)
+        self._transport_boundaries_bytes = 0
+        self._transport_disconnected = False
         self._last_outcome: BridgeContinuationOutcome | None = None
         self._last_error: RealtimeFailureDiagnostic | None = None
         self._closed = False
@@ -1023,19 +1226,18 @@ class BridgeLiveSource:
                 expected_session_id=expected_session_id,
                 timeout_s=timeout_s,
             )
+            return cls(
+                rpc_client=client,
+                subscription=subscription,
+                owns_client=owns_client,
+                default_timeout_s=timeout_s,
+                max_history_entries=max_history_entries,
+                max_boundaries=max_boundaries,
+            )
         except Exception:
             if owns_client:
                 client.close()
             raise
-
-        return cls(
-            rpc_client=client,
-            subscription=subscription,
-            owns_client=owns_client,
-            default_timeout_s=timeout_s,
-            max_history_entries=max_history_entries,
-            max_boundaries=max_boundaries,
-        )
 
     @property
     def dataset_id(self) -> str | None:
@@ -1104,8 +1306,70 @@ class BridgeLiveSource:
 
     @property
     def state(self) -> str:
-        """返回当前连接或续读状态。"""
-        return "closed" if self._closed else self._tracker.state
+        """返回当前连接或续读状态（传输断线且未失效时为 disconnected）。"""
+        if self._closed:
+            return "closed"
+        if self._tracker.state != "active":
+            return self._tracker.state
+        return "disconnected" if self._transport_disconnected else "active"
+
+    @property
+    def transport_disconnected(self) -> bool:
+        """返回当前是否处于传输断线待核对恢复状态。"""
+        return self._transport_disconnected
+
+    @property
+    def boundaries(self) -> tuple[SessionBoundary, ...]:
+        """返回续读跟踪器边界与有界保留的传输断线边界。"""
+        return self._tracker.boundaries + tuple(self._transport_boundaries)
+
+    @property
+    def estimated_metadata_bytes(self) -> int:
+        """返回底层跟踪器与传输断线边界保留元数据的估算总字节数。"""
+        return self._tracker.estimated_metadata_bytes + self._transport_boundaries_bytes
+
+    @staticmethod
+    def _transport_boundary_bytes(boundary: SessionBoundary) -> int:
+        """估算单条传输故障边界占用的确定性字节数。"""
+        return (
+            ESTIMATED_TRANSPORT_BOUNDARY_BASE_BYTES
+            + len(boundary.kind.encode("utf-8"))
+            + len(boundary.reason.encode("utf-8"))
+        )
+
+    def _record_transport_fault(self, error_code: str, reason: str) -> SessionBoundary:
+        """记录真实传输故障边界（仅记录宿主时间，绝不虚构设备时间）并置断线态。"""
+        boundary = SessionBoundary(
+            kind="transport_disconnected",
+            timestamp=None,
+            received_at=time.time() * 1000.0,
+            reason=f"{error_code}: {reason}",
+            batch_seq=self._tracker.highest_accepted_seq,
+        )
+        if len(self._transport_boundaries) == self._max_transport_boundaries:
+            evicted = self._transport_boundaries.popleft()
+            self._transport_boundaries_bytes -= self._transport_boundary_bytes(evicted)
+        self._transport_boundaries.append(boundary)
+        self._transport_boundaries_bytes += self._transport_boundary_bytes(boundary)
+        self._transport_disconnected = True
+        return boundary
+
+    def tighten_transport_boundary_limit(self, max_boundaries: int) -> None:
+        """与总缓存预算对齐，收紧传输故障边界队列上限。"""
+        if max_boundaries < self._max_transport_boundaries:
+            self._max_transport_boundaries = max_boundaries
+            self._transport_boundaries = deque(self._transport_boundaries, maxlen=max_boundaries)
+            self._transport_boundaries_bytes = sum(
+                self._transport_boundary_bytes(b) for b in self._transport_boundaries
+            )
+
+    def evict_oldest_metadata_entry(self) -> bool:
+        """在总字节预算压力下淘汰最旧传输边界或跟踪器非必需元数据。"""
+        if self._transport_boundaries:
+            evicted = self._transport_boundaries.popleft()
+            self._transport_boundaries_bytes -= self._transport_boundary_bytes(evicted)
+            return True
+        return self._tracker.evict_oldest_metadata_entry()
 
     @property
     def retransmit_count(self) -> int:
@@ -1139,6 +1403,7 @@ class BridgeLiveSource:
         timeout_ms: int = DEFAULT_PULL_TIMEOUT_MS,
         cursor: str | None = None,
         request_timeout_s: float | None = None,
+        pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
     ) -> LivePullStepResult:
         """按当前游标（或显式重放游标）执行一次增量拉取并完成契约校验与去重。"""
         _validate_positive_int(max_batches, "max_batches")
@@ -1182,12 +1447,18 @@ class BridgeLiveSource:
             },
             timeout_s=http_timeout,
         )
-        return self._consume_envelope(envelope)
+        return self._consume_envelope(envelope, pre_commit_check=pre_commit_check)
 
-    def _consume_envelope(self, envelope: Mapping[str, object]) -> LivePullStepResult:
-        """将单次 lab.pull 响应交由有界续读跟踪器校验并封装结果。"""
+    def _consume_envelope(
+        self,
+        envelope: Mapping[str, object],
+        *,
+        pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
+    ) -> LivePullStepResult:
+        """将单次 lab.pull 响应交由有界续读跟踪器原子校验，真实传输故障留边界并置断线态。"""
         err = envelope.get("error") if isinstance(envelope, Mapping) else None
         if isinstance(err, Mapping) and err.get("code") == "BRIDGE_UNAVAILABLE":
+            reason = str(err.get("message") or "无法连接到本地 Agent Bridge 端点。")
             outcome = BridgeContinuationOutcome(
                 ok=False,
                 outcome_kind="unavailable",
@@ -1197,28 +1468,51 @@ class BridgeLiveSource:
                 subscription_id=self.subscription_id,
                 cursor=self.current_cursor,
                 next_cursor=self.current_cursor,
-                reason=str(err.get("message") or "无法连接到本地 Agent Bridge 端点。"),
+                retry_same_cursor_safe=True,
+                reason=reason,
             )
             diag = _diagnostic_from_outcome(outcome)
+            fault_boundary = self._record_transport_fault("BRIDGE_UNAVAILABLE", reason)
             self._last_outcome = outcome
             self._last_error = diag
-            return LivePullStepResult(outcome=outcome, batches=(), has_more=False, diagnostic=diag)
+            return LivePullStepResult(
+                outcome=outcome,
+                batches=(),
+                has_more=False,
+                diagnostic=diag,
+                transport_boundary=fault_boundary,
+            )
 
-        outcome, new_batches = self._tracker.consume_pull_envelope(envelope)
+        outcome, new_batches = self._tracker.consume_pull_envelope(
+            envelope,
+            pre_commit_check=pre_commit_check,
+        )
         self._last_outcome = outcome
         has_more = False
-        if outcome.ok and outcome.outcome_kind == "batches":
+        if outcome.ok:
+            # 仅在会话、订阅、历史代次、时钟与游标连续性全部校验通过后才解除断线态。
+            self._transport_disconnected = False
             raw_result = envelope.get("result")
-            if isinstance(raw_result, Mapping):
+            if outcome.outcome_kind == "batches" and isinstance(raw_result, Mapping):
                 has_more = bool(raw_result.get("has_more"))
-        diag = None if outcome.ok else _diagnostic_from_outcome(outcome)
-        if diag is not None:
-            self._last_error = diag
+            return LivePullStepResult(
+                outcome=outcome,
+                batches=new_batches,
+                has_more=has_more,
+                diagnostic=None,
+            )
+
+        diag = _diagnostic_from_outcome(outcome)
+        self._last_error = diag
+        fault_boundary: SessionBoundary | None = None
+        if outcome.error_code in TRANSPORT_FAULT_ERROR_CODES:
+            fault_boundary = self._record_transport_fault(outcome.error_code, outcome.reason)
         return LivePullStepResult(
             outcome=outcome,
-            batches=new_batches,
-            has_more=has_more,
+            batches=(),
+            has_more=False,
             diagnostic=diag,
+            transport_boundary=fault_boundary,
         )
 
     def status(self) -> LiveStreamStatus:
@@ -1257,11 +1551,13 @@ class BridgeLiveSource:
             tracker_evicted_history_count=self._tracker.evicted_history_count,
             tracker_evicted_cursor_count=self._tracker.evicted_cursor_count,
             tracker_evicted_boundary_count=self._tracker.evicted_boundary_count,
+            transport_disconnected=self._transport_disconnected,
+            transport_boundary_count=len(self._transport_boundaries),
             last_error=self._last_error,
         )
 
     def close(self) -> Mapping[str, object] | None:
-        """幂等释放当前独立订阅，不停止上游采样或其他消费者。"""
+        """幂等释放当前独立订阅并清理跟踪器保留结构，不停止上游采样或其他消费者。"""
         if self._closed:
             return None
         self._closed = True
@@ -1273,6 +1569,10 @@ class BridgeLiveSource:
                 timeout_s=self._default_timeout_s,
             )
         finally:
+            self._tracker.clear_retained_metadata()
+            self._transport_boundaries.clear()
+            self._transport_boundaries_bytes = 0
+            self._transport_disconnected = False
             if self._owns_client:
                 self._rpc_client.close()
 
@@ -1303,6 +1603,7 @@ class LiveDataStream(DataStream):
             max_history_entries=self._effective_max_dedup,
             max_boundaries=self._effective_max_boundaries,
         )
+        source.tighten_transport_boundary_limit(self._effective_max_boundaries)
 
     @property
     def live_source(self) -> BridgeLiveSource:
@@ -1329,11 +1630,30 @@ class LiveDataStream(DataStream):
         """返回最近一次拉取步骤结果。"""
         return self._last_pull_result
 
+    def _external_metadata_bytes(self) -> int:
+        """将底层续读跟踪器与传输故障边界保留元数据纳入总缓存字节预算。"""
+        return self._live_source.estimated_metadata_bytes
+
+    def _evict_one_unit(self) -> bool:
+        """先淘汰缓存样本与流元数据，必要时继续压缩跟踪器与传输边界元数据以守住总预算。"""
+        if super()._evict_one_unit():
+            return True
+        return self._live_source.evict_oldest_metadata_entry()
+
     def _extra_window_quality_flags(self) -> tuple[QualityFlag, ...]:
-        """当实时流因过期、清空或会话切换失效时，为后续冻结窗口附加 stale 标记。"""
-        if self._live_source.state in ("resubscribe_required", "reconfirm_required"):
+        """实时流处于传输断线、过期、清空或会话切换状态时，为后续冻结窗口附加 stale 标记。"""
+        stale_states = ("disconnected", "resubscribe_required", "reconfirm_required")
+        if self._live_source.state in stale_states:
             return ("stale",)
         return ()
+
+    def append_batch(self, batch: Batch) -> None:
+        """拒绝绕过订阅与游标校验的外部注入，保证实时窗口写入原子性。"""
+        del batch
+        raise ValueError(
+            "实时数据流禁止直接调用 append_batch 注入外部批次，"
+            "请通过 pull_once / pull_available 按契约游标拉取"
+        )
 
     def pull_once(
         self,
@@ -1344,20 +1664,25 @@ class LiveDataStream(DataStream):
         cursor: str | None = None,
         request_timeout_s: float | None = None,
     ) -> LivePullStepResult:
-        """拉取一轮增量批次并写入有界缓存，不改变任何既有冻结窗口。"""
+        """按两阶段原子校验拉取一轮增量批次并写入有界缓存，仅保留 O(1) 步骤摘要。"""
         step = self._live_source.pull_once(
             max_batches=max_batches,
             max_samples=max_samples,
             timeout_ms=timeout_ms,
             cursor=cursor,
             request_timeout_s=request_timeout_s,
+            pre_commit_check=self._validate_batches_for_append,
         )
-        self._last_pull_result = step
         for batch in step.batches:
-            self.append_batch(batch)
+            self._append_batch_impl(batch)
         if step.outcome.boundary is not None:
             self.record_boundary(step.outcome.boundary)
-        return step
+        if step.transport_boundary is not None:
+            self.record_boundary(step.transport_boundary)
+        self._enforce_budget()
+        summary = step.without_batches()
+        self._last_pull_result = summary
+        return summary
 
     def pull_available(
         self,
@@ -1393,8 +1718,11 @@ class LiveDataStream(DataStream):
         return self._live_source.status()
 
     def close(self) -> Mapping[str, object] | None:
-        """释放底层独立订阅并保留已冻结窗口不受影响。"""
-        return self._live_source.close()
+        """释放底层独立订阅并清理内存缓冲与拉取摘要，已冻结窗口不受影响。"""
+        result = self._live_source.close()
+        self._last_pull_result = None
+        self._clear_buffers()
+        return result
 
     def __enter__(self) -> LiveDataStream:
         """支持上下文管理器自动释放实时订阅。"""
@@ -1452,13 +1780,10 @@ def open_live_stream(
     transport: Any = None,
 ) -> LiveDataStream:
     """一站式创建绑定明确会话、带总缓存预算与有界元数据的实时数据流。"""
+    if cache_budget is not None and not isinstance(cache_budget, CacheBudget):
+        raise ValueError("cache_budget 必须为 CacheBudget 实例或 None")
     resolved_budget = cache_budget or CacheBudget()
-    dedup_limit = resolved_budget.effective_dedup_limit()
-    tracker_history = (
-        DEFAULT_TRACKER_MAX_HISTORY
-        if dedup_limit is None
-        else min(DEFAULT_TRACKER_MAX_HISTORY, dedup_limit)
-    )
+    tracker_history = min(DEFAULT_TRACKER_MAX_HISTORY, resolved_budget.effective_dedup_limit())
     tracker_boundaries = min(
         DEFAULT_TRACKER_MAX_BOUNDARIES,
         resolved_budget.effective_boundary_limit(),
@@ -1477,4 +1802,8 @@ def open_live_stream(
         max_history_entries=tracker_history,
         max_boundaries=tracker_boundaries,
     )
-    return LiveDataStream(source, cache_budget=resolved_budget)
+    try:
+        return LiveDataStream(source, cache_budget=resolved_budget)
+    except Exception:
+        source.close()
+        raise

@@ -34,6 +34,7 @@ INTEGER_VALUE_TYPES = frozenset(
 
 
 DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024
+MIN_CACHE_BYTES = 2048
 DEFAULT_MAX_DEDUP_ENTRIES = 100_000
 DEFAULT_MAX_BOUNDARIES = 4_096
 DEFAULT_MAX_BATCH_META = 100_000
@@ -41,6 +42,8 @@ ESTIMATED_SAMPLE_BASE_BYTES = 128
 ESTIMATED_BATCH_META_BASE_BYTES = 96
 ESTIMATED_BOUNDARY_BASE_BYTES = 96
 ESTIMATED_DEDUP_ENTRY_BYTES = 160
+ESTIMATED_COMBINED_HISTORY_SLOT_BYTES = 512
+ESTIMATED_COMBINED_BOUNDARY_SLOT_BYTES = 256
 
 
 def _validate_positive_int(value: object, label: str) -> int:
@@ -52,24 +55,30 @@ def _validate_positive_int(value: object, label: str) -> int:
 
 @dataclass(frozen=True)
 class CacheBudget:
-    """数据流总内存与元数据缓存预算配置。"""
+    """数据流总内存与元数据缓存预算配置（任何参数组合均保证有限上界）。"""
 
     max_bytes: int | None = DEFAULT_MAX_CACHE_BYTES
     max_samples: int | None = None
-    max_dedup_entries: int | None = DEFAULT_MAX_DEDUP_ENTRIES
-    max_boundaries: int = DEFAULT_MAX_BOUNDARIES
+    max_dedup_entries: int | None = None
+    max_boundaries: int | None = None
 
     def __post_init__(self) -> None:
-        """校验预算下界，确保至少存在一种总缓存上限。"""
+        """校验预算下界与最小可用字节门槛，禁止低于最小保留开销或无界配置。"""
         if self.max_bytes is not None:
-            _validate_positive_int(self.max_bytes, "max_bytes")
+            resolved_bytes = _validate_positive_int(self.max_bytes, "max_bytes")
+            if resolved_bytes < MIN_CACHE_BYTES:
+                raise ValueError(
+                    f"max_bytes ({resolved_bytes}) 低于最小可用缓存预算 {MIN_CACHE_BYTES} 字节，"
+                    "无法容纳最小游标/去重状态与样本缓存"
+                )
         if self.max_samples is not None:
             _validate_positive_int(self.max_samples, "max_samples")
         if self.max_bytes is None and self.max_samples is None:
             raise ValueError("CacheBudget 至少需要指定 max_bytes 或 max_samples 之一")
         if self.max_dedup_entries is not None:
             _validate_positive_int(self.max_dedup_entries, "max_dedup_entries")
-        _validate_positive_int(self.max_boundaries, "max_boundaries")
+        if self.max_boundaries is not None:
+            _validate_positive_int(self.max_boundaries, "max_boundaries")
 
     @classmethod
     def from_mb(
@@ -77,8 +86,8 @@ class CacheBudget:
         max_memory_mb: int,
         *,
         max_samples: int | None = None,
-        max_dedup_entries: int | None = DEFAULT_MAX_DEDUP_ENTRIES,
-        max_boundaries: int = DEFAULT_MAX_BOUNDARIES,
+        max_dedup_entries: int | None = None,
+        max_boundaries: int | None = None,
     ) -> CacheBudget:
         """按 MiB 单位构造总内存缓存预算。"""
         mb = _validate_positive_int(max_memory_mb, "max_memory_mb")
@@ -95,8 +104,8 @@ class CacheBudget:
         workspace: Path | str,
         *,
         max_samples: int | None = None,
-        max_dedup_entries: int | None = DEFAULT_MAX_DEDUP_ENTRIES,
-        max_boundaries: int = DEFAULT_MAX_BOUNDARIES,
+        max_dedup_entries: int | None = None,
+        max_boundaries: int | None = None,
     ) -> CacheBudget:
         """从工程目录 emberlab/lab.toml 的 [cache].max_memory_mb 加载总预算。"""
         lab_toml = Path(workspace).expanduser().resolve() / "emberlab" / "lab.toml"
@@ -114,24 +123,32 @@ class CacheBudget:
             max_boundaries=max_boundaries,
         )
 
-    def effective_dedup_limit(self) -> int | None:
-        """结合字节预算与显式上限计算生效的去重记录条数上限。"""
+    def effective_dedup_limit(self) -> int:
+        """结合字节/样本预算计算始终有限的去重与游标历史条数上限。"""
         if self.max_bytes is None:
-            return self.max_dedup_entries
-        byte_cap = max(1, self.max_bytes // (4 * ESTIMATED_DEDUP_ENTRY_BYTES))
-        if self.max_dedup_entries is None:
-            return byte_cap
-        return min(self.max_dedup_entries, byte_cap)
+            assert self.max_samples is not None
+            derived = max(4, min(DEFAULT_MAX_DEDUP_ENTRIES, self.max_samples * 4))
+            return derived if self.max_dedup_entries is None else self.max_dedup_entries
+        byte_cap = max(1, self.max_bytes // (4 * ESTIMATED_COMBINED_HISTORY_SLOT_BYTES))
+        target = (
+            DEFAULT_MAX_DEDUP_ENTRIES
+            if self.max_dedup_entries is None
+            else self.max_dedup_entries
+        )
+        return min(target, byte_cap)
 
     def effective_boundary_limit(self) -> int:
-        """结合字节预算与显式上限计算生效的动态边界事件上限。"""
+        """结合字节/样本预算计算始终有限的动态边界事件上限。"""
         if self.max_bytes is None:
-            return self.max_boundaries
-        byte_cap = max(1, self.max_bytes // (8 * ESTIMATED_BOUNDARY_BASE_BYTES))
-        return min(self.max_boundaries, byte_cap)
+            assert self.max_samples is not None
+            derived = max(4, min(DEFAULT_MAX_BOUNDARIES, self.max_samples * 2))
+            return derived if self.max_boundaries is None else self.max_boundaries
+        byte_cap = max(1, self.max_bytes // (8 * ESTIMATED_COMBINED_BOUNDARY_SLOT_BYTES))
+        target = DEFAULT_MAX_BOUNDARIES if self.max_boundaries is None else self.max_boundaries
+        return min(target, byte_cap)
 
     def effective_batch_meta_limit(self) -> int:
-        """结合样本、边界与字节预算计算生效的批次元数据上限。"""
+        """结合样本、边界与字节预算计算始终有限的批次元数据上限。"""
         boundary_cap = self.effective_boundary_limit()
         sample_cap = (
             None
@@ -156,7 +173,7 @@ class CacheBudget:
 
 @dataclass(frozen=True)
 class CacheUsage:
-    """数据流当前缓存占用、总预算与淘汰计数快照。"""
+    """数据流当前缓存占用、跟踪器元数据计费、总预算与淘汰计数快照。"""
 
     sample_count: int
     retained_batch_count: int
@@ -165,7 +182,7 @@ class CacheUsage:
     estimated_bytes: int
     max_bytes: int | None
     max_samples: int | None
-    max_dedup_entries: int | None
+    max_dedup_entries: int
     max_boundaries: int
     evicted_sample_count: int
     evicted_batch_count: int
@@ -174,6 +191,7 @@ class CacheUsage:
     total_accepted_batch_count: int
     total_accepted_sample_count: int
     retransmit_count: int
+    tracker_metadata_bytes: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的缓存统计字典。"""
@@ -183,6 +201,7 @@ class CacheUsage:
             "dedup_entry_count": self.dedup_entry_count,
             "boundary_count": self.boundary_count,
             "estimated_bytes": self.estimated_bytes,
+            "tracker_metadata_bytes": self.tracker_metadata_bytes,
             "max_bytes": self.max_bytes,
             "max_samples": self.max_samples,
             "max_dedup_entries": self.max_dedup_entries,
@@ -338,9 +357,14 @@ def _build_values_array(
     return _readonly_array(floats, np.float64)
 
 
+def _nullable_float_list(arr: np.ndarray) -> list[float | None]:
+    """将含 NaN 缺失标记的浮点数组转换为严格兼容 JSON（allow_nan=False）的列表。"""
+    return [None if math.isnan(v) else float(v) for v in arr.tolist()]
+
+
 @dataclass(frozen=True)
 class ChannelSeries:
-    """冻结窗口内单个通道的只读 NumPy 序列与无损原始值。"""
+    """冻结窗口内单个通道的只读 NumPy 序列、多时间来源数组与无损原始值。"""
 
     channel: Channel
     timestamps: np.ndarray
@@ -350,6 +374,7 @@ class ChannelSeries:
     missing_mask: np.ndarray
     batch_seqs: np.ndarray
     host_received_at: np.ndarray
+    probe_read_at: np.ndarray
 
     def _effective_valid_mask(self) -> np.ndarray:
         """返回同时满足 valid、非 missing 且值有限的布尔掩码。"""
@@ -401,8 +426,16 @@ class ChannelSeries:
             if keep and val is not None
         )
 
+    def time_records_dict(self) -> dict[str, object]:
+        """导出该通道全部时间来源（主时间戳、探针读取时间、宿主接收时间）的深拷贝列表。"""
+        return {
+            "timestamps": [float(v) for v in self.timestamps.tolist()],
+            "probe_read_at": _nullable_float_list(self.probe_read_at),
+            "host_received_at": _nullable_float_list(self.host_received_at),
+        }
+
     def to_numpy(self, *, valid_only: bool = False) -> dict[str, np.ndarray]:
-        """导出只读 NumPy 数组视图，区分设备时间戳与宿主接收时间。"""
+        """导出只读 NumPy 数组视图，区分主时间戳、探针读取时间与宿主接收时间。"""
         if not valid_only:
             return {
                 "timestamps": self.timestamps,
@@ -410,6 +443,7 @@ class ChannelSeries:
                 "valid": self.valid_mask,
                 "missing": self.missing_mask,
                 "batch_seqs": self.batch_seqs,
+                "probe_read_at": self.probe_read_at,
                 "host_received_at": self.host_received_at,
             }
         mask = self._effective_valid_mask()
@@ -423,6 +457,7 @@ class ChannelSeries:
             "valid": _readonly_array(self.valid_mask[mask], np.bool_),
             "missing": _readonly_array(self.missing_mask[mask], np.bool_),
             "batch_seqs": _readonly_array(self.batch_seqs[mask], np.int64),
+            "probe_read_at": _readonly_array(self.probe_read_at[mask], np.float64),
             "host_received_at": _readonly_array(self.host_received_at[mask], np.float64),
         }
 
@@ -488,6 +523,11 @@ class Window:
             "boundaries": [b.to_dict() for b in self.boundaries],
             "batch_seqs": list(self.batch_seqs),
             "spanned_batch_seqs": list(self.spanned_batch_seqs),
+            "time_sources": {
+                "clock_source": self.session.clock_source,
+                "time_unit": self.session.time_unit,
+                "channels": {cid: s.time_records_dict() for cid, s in self.series.items()},
+            },
             "selection": thaw_value(self.selection),
             "frozen": self.frozen,
         }
@@ -520,6 +560,13 @@ def _build_channel_series(channel: Channel, entries: Sequence[_StoredEntry]) -> 
         ],
         np.float64,
     )
+    probe_read = _readonly_array(
+        [
+            np.nan if e.sample.probe_read_at is None else e.sample.probe_read_at
+            for e in entries
+        ],
+        np.float64,
+    )
     return ChannelSeries(
         channel=channel,
         timestamps=timestamps,
@@ -529,6 +576,7 @@ def _build_channel_series(channel: Channel, entries: Sequence[_StoredEntry]) -> 
         missing_mask=missing_mask,
         batch_seqs=batch_seqs,
         host_received_at=host_received,
+        probe_read_at=probe_read,
     )
 
 
@@ -912,18 +960,28 @@ class DataStream:
         self._retransmit_count = 0
 
         for batch in source.read_batches():
-            self.append_batch(batch)
+            self._append_batch_impl(batch)
 
     @property
     def cache_budget(self) -> CacheBudget:
         """返回数据流生效的总缓存预算配置。"""
         return self._budget
 
+    def _external_metadata_bytes(self) -> int:
+        """返回关联外部跟踪器保留元数据的估算字节数（子类可覆盖）。"""
+        return 0
+
     @property
     def estimated_bytes(self) -> int:
-        """返回当前缓存样本、批次元数据、动态边界与去重摘要的估算总字节数。"""
+        """返回当前缓存样本、批次元数据、动态边界、去重摘要与外部跟踪器的估算总字节数。"""
         dedup_bytes = len(self._batch_digests_by_seq) * ESTIMATED_DEDUP_ENTRY_BYTES
-        return self._sample_bytes + self._batch_meta_bytes + self._boundary_bytes + dedup_bytes
+        return (
+            self._sample_bytes
+            + self._batch_meta_bytes
+            + self._boundary_bytes
+            + dedup_bytes
+            + self._external_metadata_bytes()
+        )
 
     @property
     def sample_count(self) -> int:
@@ -971,13 +1029,15 @@ class DataStream:
         return self._channels
 
     def cache_usage(self) -> CacheUsage:
-        """返回当前总缓存占用、元数据条数与淘汰统计快照。"""
+        """返回当前总缓存占用、跟踪器元数据计费与淘汰统计快照。"""
+        tracker_bytes = self._external_metadata_bytes()
         return CacheUsage(
             sample_count=len(self._global_sample_order),
             retained_batch_count=len(self._batches_meta),
             dedup_entry_count=len(self._batch_digests_by_seq),
             boundary_count=len(self._extra_boundaries),
             estimated_bytes=self.estimated_bytes,
+            tracker_metadata_bytes=tracker_bytes,
             max_bytes=self._budget.max_bytes,
             max_samples=self._budget.max_samples,
             max_dedup_entries=self._effective_max_dedup,
@@ -1079,10 +1139,7 @@ class DataStream:
 
     def _enforce_budget(self) -> None:
         """执行样本、批次元数据、动态边界与去重记录的有界淘汰。"""
-        while (
-            self._effective_max_dedup is not None
-            and len(self._batch_digests_by_seq) > self._effective_max_dedup
-        ):
+        while len(self._batch_digests_by_seq) > self._effective_max_dedup:
             self._pop_oldest_dedup_entry()
 
         while len(self._extra_boundaries) > self._effective_max_boundaries:
@@ -1098,14 +1155,32 @@ class DataStream:
             if not self._evict_one_unit():
                 break
 
+    def _clear_buffers(self) -> None:
+        """释放当前数据流持有的全部样本、批次元数据、边界与去重结构（不影响已冻结窗口）。"""
+        for entries in self._entries_by_channel.values():
+            entries.clear()
+        self._global_sample_order.clear()
+        self._batches_meta.clear()
+        self._batches_meta_by_index.clear()
+        self._extra_boundaries.clear()
+        self._batch_digests_by_seq.clear()
+        self._active_seq_heap.clear()
+        self._sample_bytes = 0
+        self._batch_meta_bytes = 0
+        self._boundary_bytes = 0
+
     def record_boundary(self, boundary: SessionBoundary) -> None:
         """记录运行期动态边界事件（如游标过期、历史清空或会话切换）并维持预算有界。"""
         self._extra_boundaries.append(boundary)
         self._boundary_bytes += _estimate_boundary_bytes(boundary)
         self._enforce_budget()
 
-    def append_batch(self, batch: Batch) -> None:
-        """校验会话、通道与幂等批次序号后追加数据，按总预算滚动淘汰且不影响已冻结窗口。"""
+    def _validate_single_batch(
+        self,
+        batch: Batch,
+        staged_digests: dict[int, str],
+    ) -> str | None:
+        """校验单条批次是否可安全提交；若为幂等重传返回 None，否则返回摘要。"""
         if batch.session_id != self._session.session_id:
             raise ValueError(
                 f"批次会话 {batch.session_id} 与当前数据流会话 {self._session.session_id} 不匹配"
@@ -1124,14 +1199,30 @@ class DataStream:
             )
 
         digest = batch_payload_signature(batch, self._channels)
-        existing_digest = self._batch_digests_by_seq.get(batch.batch_seq)
+        existing_digest = staged_digests.get(batch.batch_seq)
+        if existing_digest is None:
+            existing_digest = self._batch_digests_by_seq.get(batch.batch_seq)
         if existing_digest is not None:
             if existing_digest == digest:
-                self._retransmit_count += 1
-                return
+                return None
             raise ValueError(
                 f"重复批次序号 batch_seq={batch.batch_seq} 与已接收批次内容冲突"
             )
+        staged_digests[batch.batch_seq] = digest
+        return digest
+
+    def _validate_batches_for_append(self, batches: Sequence[Batch]) -> None:
+        """无副作用地预校验整批候选批次，供实时拉取提交前实现两阶段原子性。"""
+        staged_digests: dict[int, str] = {}
+        for batch in batches:
+            self._validate_single_batch(batch, staged_digests)
+
+    def _append_batch_impl(self, batch: Batch) -> None:
+        """校验会话、通道与幂等批次序号后追加数据，按总预算滚动淘汰且不影响已冻结窗口。"""
+        digest = self._validate_single_batch(batch, {})
+        if digest is None:
+            self._retransmit_count += 1
+            return
 
         self._batch_digests_by_seq[batch.batch_seq] = digest
         heapq.heappush(self._active_seq_heap, batch.batch_seq)
@@ -1168,6 +1259,10 @@ class DataStream:
             self._total_accepted_samples += 1
 
         self._enforce_budget()
+
+    def append_batch(self, batch: Batch) -> None:
+        """向数据流追加新批次（适用于离线录制或受控数据流）。"""
+        self._append_batch_impl(batch)
 
     def _extra_window_quality_flags(self) -> tuple[QualityFlag, ...]:
         """返回需附加到冻结窗口的流级质量标记（子类可覆盖以标记 stale）。"""

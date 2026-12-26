@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -34,6 +34,10 @@ UPSTREAM_BASELINE_COMMIT = "48c61bceabec9080f1e44303199e3cc0ba06beb1"
 BRIDGE_METHOD_NAME_RE = re.compile(r"^[a-z][a-zA-Z0-9.]*$")
 DEFAULT_TRACKER_MAX_HISTORY = 4_096
 DEFAULT_TRACKER_MAX_BOUNDARIES = 1_024
+ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES = 224
+ESTIMATED_TRACKER_CURSOR_BYTES = 96
+ESTIMATED_TRACKER_SEQ_BYTES = 32
+ESTIMATED_TRACKER_BOUNDARY_BASE_BYTES = 96
 
 PROPOSED_REALTIME_METHODS: tuple[str, ...] = (
     "lab.subscribe",
@@ -1192,6 +1196,7 @@ class BridgeContinuationTracker:
         self._accepted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
         self._retransmitted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
         self._boundaries: deque[SessionBoundary] = deque(maxlen=max_boundaries)
+        self._boundaries_bytes = 0
         self._total_accepted_batches = 0
         self._retransmit_count = 0
         self._evicted_history_count = 0
@@ -1231,6 +1236,11 @@ class BridgeContinuationTracker:
     def accepted_batch_seqs(self) -> tuple[int, ...]:
         """返回当前保留窗口内已计入的唯一批次序号序列。"""
         return tuple(self._accepted_batch_seqs)
+
+    @property
+    def highest_accepted_seq(self) -> int | None:
+        """返回已确认接受的最大批次序号，尚未收到批次时为 None。"""
+        return self._highest_accepted_seq
 
     @property
     def total_accepted_batches(self) -> int:
@@ -1282,11 +1292,74 @@ class BridgeContinuationTracker:
         """返回续读期间当前保留的断点与边界列表。"""
         return tuple(self._boundaries)
 
+    @property
+    def estimated_metadata_bytes(self) -> int:
+        """返回跟踪器当前保留的去重表、游标链、序号日志与边界估算总字节数。"""
+        history_bytes = len(self._seen_digests) * ESTIMATED_TRACKER_HISTORY_ENTRY_BYTES
+        cursor_bytes = len(self._cursor_order) * ESTIMATED_TRACKER_CURSOR_BYTES
+        seq_bytes = len(self._retransmitted_batch_seqs) * ESTIMATED_TRACKER_SEQ_BYTES
+        batch_bytes = sum(len(batch.samples) * 160 + 96 for batch in self._accepted_batches)
+        return history_bytes + cursor_bytes + seq_bytes + self._boundaries_bytes + batch_bytes
+
+    @staticmethod
+    def _boundary_bytes(boundary: SessionBoundary) -> int:
+        """估算单条边界对象占用的确定性字节数。"""
+        return (
+            ESTIMATED_TRACKER_BOUNDARY_BASE_BYTES
+            + len(boundary.kind.encode("utf-8"))
+            + len(boundary.reason.encode("utf-8"))
+        )
+
     def _record_boundary(self, boundary: SessionBoundary) -> None:
         """按有界上限记录会话或续读边界，超出时淘汰最旧边界并累计计数。"""
         if len(self._boundaries) == self._max_boundaries:
+            evicted = self._boundaries.popleft()
+            self._boundaries_bytes -= self._boundary_bytes(evicted)
             self._evicted_boundary_count += 1
         self._boundaries.append(boundary)
+        self._boundaries_bytes += self._boundary_bytes(boundary)
+
+    def evict_oldest_metadata_entry(self) -> bool:
+        """在总字节预算压力下淘汰一条最旧的非必需元数据，保留当前游标与最小水位线。"""
+        if self._boundaries:
+            evicted = self._boundaries.popleft()
+            self._boundaries_bytes -= self._boundary_bytes(evicted)
+            self._evicted_boundary_count += 1
+            return True
+        if self._retransmitted_batch_seqs:
+            self._retransmitted_batch_seqs.popleft()
+            return True
+        if len(self._history_key_order) > 1:
+            evicted_key = self._history_key_order.popleft()
+            self._seen_digests.pop(evicted_key, None)
+            self._batch_cursors.pop(evicted_key, None)
+            self._evicted_history_count += 1
+            self._advance_evicted_watermark(evicted_key[2])
+            return True
+        if len(self._cursor_order) > 2 and self._cursor_order[0] != self._current_cursor:
+            oldest_cursor = self._cursor_order.popleft()
+            self._cursor_ranks.pop(oldest_cursor, None)
+            self._evicted_cursor_count += 1
+            return True
+        return False
+
+    def clear_retained_metadata(self) -> None:
+        """关闭订阅时清理跟踪器保留的内部映射与队列，释放大对象内存。"""
+        self._seen_digests.clear()
+        self._batch_cursors.clear()
+        self._history_key_order.clear()
+        self._cursor_ranks.clear()
+        self._cursor_order.clear()
+        self._accepted_batches.clear()
+        self._accepted_batch_seqs.clear()
+        self._retransmitted_batch_seqs.clear()
+        self._boundaries.clear()
+        self._boundaries_bytes = 0
+
+    def _advance_evicted_watermark(self, seq: int) -> None:
+        """推进已淘汰历史批次序号水位线。"""
+        if self._evicted_seq_watermark is None or seq > self._evicted_seq_watermark:
+            self._evicted_seq_watermark = seq
 
     def tighten_metadata_limits(
         self,
@@ -1317,6 +1390,7 @@ class BridgeContinuationTracker:
             self._evicted_boundary_count += overflow
             self._max_boundaries = max_boundaries
             self._boundaries = deque(self._boundaries, maxlen=max_boundaries)
+            self._boundaries_bytes = sum(self._boundary_bytes(b) for b in self._boundaries)
         self._trim_history_metadata()
 
     def _trim_history_metadata(self) -> None:
@@ -1326,9 +1400,7 @@ class BridgeContinuationTracker:
             self._seen_digests.pop(evicted_key, None)
             self._batch_cursors.pop(evicted_key, None)
             self._evicted_history_count += 1
-            evicted_seq = evicted_key[2]
-            if self._evicted_seq_watermark is None or evicted_seq > self._evicted_seq_watermark:
-                self._evicted_seq_watermark = evicted_seq
+            self._advance_evicted_watermark(evicted_key[2])
 
         max_cursors = self._max_history_entries + 1
         while len(self._cursor_order) > max_cursors:
@@ -1563,6 +1635,16 @@ class BridgeContinuationTracker:
                 f"旧游标 {page.requested_cursor} 未桥接当前游标 {self._current_cursor}。",
                 page=page,
             )
+        if (
+            self._evicted_seq_watermark is not None
+            and batch.batch_seq <= self._evicted_seq_watermark
+        ):
+            return self._reject(
+                "BATCH_SEQ_EVICTED",
+                f"批次序号 batch_seq={batch.batch_seq} 低于已淘汰历史水位线 "
+                f"{self._evicted_seq_watermark}，无法判定重传或冲突，已 fail-closed 拒绝。",
+                page=page,
+            )
         if staged_highest is not None and batch.batch_seq <= staged_highest:
             return self._reject(
                 "BATCH_SEQ_REGRESSION",
@@ -1720,9 +1802,12 @@ class BridgeContinuationTracker:
         return (tuple(accepted_batches), tuple(retransmits))
 
     def consume_pull_envelope(
-        self, envelope: Mapping[str, object]
+        self,
+        envelope: Mapping[str, object],
+        *,
+        pre_commit_check: Callable[[tuple[Batch, ...]], None] | None = None,
     ) -> tuple[BridgeContinuationOutcome, tuple[Batch, ...]]:
-        """消费一次 lab.pull 响应，返回归一化结果与本次新接受的唯一批次元组。"""
+        """消费一次 lab.pull 响应，支持提交前原子校验并返回归一化结果与新接受批次。"""
         if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
             return (self._apply_error(envelope), ())
 
@@ -1776,6 +1861,21 @@ class BridgeContinuationTracker:
         validated = self._validate_page_batches(page)
         if isinstance(validated, BridgeContinuationOutcome):
             return (validated, ())
+
+        if pre_commit_check is not None:
+            candidate_batches = tuple(item[2] for item in validated[0])
+            try:
+                pre_commit_check(candidate_batches)
+            except ValueError as exc:
+                return (
+                    self._reject(
+                        "STREAM_COMMIT_CONFLICT",
+                        str(exc),
+                        outcome_kind="conflict",
+                        page=page,
+                    ),
+                    (),
+                )
 
         accepted_batches, retransmits = self._commit_staged_page(page, validated)
         accepted_seqs = tuple(batch.batch_seq for batch in accepted_batches)
