@@ -24,7 +24,7 @@
 
 ## 3. 安全边界与跨平台实现说明
 
-- **运行期 `sys.addaudithook` 边界**：`emberlab._kernel_launcher` 与 `emberlab._task_worker` 通过 PEP 578 审计钩子与底层句柄清理拦截 Python 层文件越界、进程派生（`subprocess`/`subprocess._fork_exec`/`_winapi.CreateProcess`/`os.system`/`fork`/`exec`/`spawn`/`os.startfile`）、跨进程信号（`os.kill`/`os.killpg`/`signal.pthread_kill`）、`_posixsubprocess` 及高危 `ctypes` 加载/调用事件（`ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function`/`cdata` 等），但该机制仍运行于同用户 Python 解释器进程内，**不等同于操作系统级容器/seccomp/AppArmor/独立用户强沙箱**，不含网络出站（`socket`/HTTP）拦截，亦无法阻止预先加载或恶意编译的原生 C 扩展直接发起内核系统调用。
+- **运行期 `sys.addaudithook` 边界**：`emberlab._kernel_launcher` 与 `emberlab._task_worker` 通过 PEP 578 审计钩子与底层句柄清理拦截 Python 层文件越界、进程派生（`subprocess`/`subprocess._fork_exec`/`_winapi.CreateProcess`/`os.system`/`fork`/`exec`/`spawn`/`os.startfile`）、跨进程信号（`os.kill`/`os.killpg`/`signal.pthread_kill`）、`_posixsubprocess` 及高危 `ctypes` 加载/调用事件（`ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function`/`cdata`/`string_at` 等；放行 Windows `ipykernel.compiler` 每次编译单元格所需的无害 `ctypes.create_unicode_buffer` 缓冲分配），但该机制仍运行于同用户 Python 解释器进程内，**不等同于操作系统级容器/seccomp/AppArmor/独立用户强沙箱**，不含网络出站（`socket`/HTTP）拦截，亦无法阻止预先加载或恶意编译的原生 C 扩展直接发起内核系统调用。
 - **跨平台暂停语义**：POSIX（Linux）使用 `SIGSTOP`/`SIGCONT` 对隔离任务子进程执行抢占式挂起与恢复（对非协作循环同样生效，`pause_mode = "preemptive_signal"`）；Windows 下因缺少原生 `SIGSTOP`，暂停为检查点协作式（`pause_mode = "cooperative_checkpoint"`，仅在任务调用 `emberlab_checkpoint()`/`emberlab_sleep()` 时生效）。
 - **跨平台内存上限机制**：Linux 下在 `ipykernel` 事件循环就绪后按 `VmSize + max_memory_mb` 将 `RLIMIT_AS` 的 soft 与 hard 上限同时锁定（并同时锁定 `RLIMIT_CPU` hard limit）；Windows 下在真实内核进程初始化后通过 64 位 Win32 Job Object（`JOB_OBJECT_LIMIT_PROCESS_MEMORY`）限制提交内存。
 

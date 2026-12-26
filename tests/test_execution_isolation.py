@@ -95,6 +95,25 @@ def _spawn_cli(
     )
 
 
+def _read_tick(path: Path) -> int | None:
+    """安全读取心跳文件中的整数计数值，遇并发截断空文本时返回 None 重试。"""
+    if not path.is_file():
+        return None
+    raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    return int(raw) if raw.isdigit() else None
+
+
+def _wait_tick_value(path: Path, timeout_s: float = 5.0) -> int:
+    """等待心跳文件可读出有效整数并返回该值。"""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        val = _read_tick(path)
+        if val is not None:
+            return val
+        time.sleep(0.02)
+    raise AssertionError(f"心跳文件在 {timeout_s:.1f}s 内未读出有效整数：{path}")
+
+
 def _wait_until(predicate: object, *, timeout_s: float = 15.0, interval_s: float = 0.05) -> None:
     """轮询等待指定条件在超时前成立。"""
     assert callable(predicate)
@@ -404,15 +423,18 @@ def test_dual_project_parallel_isolation_variables_tasks_artifacts_credentials(
     paused = emberlab.control_project_task(ws_a, task_a_id, "pause")
     assert paused.status == "paused"
     time.sleep(0.15)
-    a_paused_step = int(tick_a.read_text(encoding="utf-8"))
-    b_before = int(tick_b.read_text(encoding="utf-8"))
+    a_paused_step = _wait_tick_value(tick_a)
+    b_before = _wait_tick_value(tick_b)
     time.sleep(0.25)
-    assert int(tick_a.read_text(encoding="utf-8")) == a_paused_step
-    assert int(tick_b.read_text(encoding="utf-8")) > b_before
+    assert _wait_tick_value(tick_a) == a_paused_step
+    assert _wait_tick_value(tick_b) > b_before
 
     resumed = emberlab.control_project_task(ws_a, task_a_id, "resume")
     assert resumed.status == "running"
-    _wait_until(lambda: int(tick_a.read_text(encoding="utf-8")) > a_paused_step, timeout_s=5.0)
+    _wait_until(
+        lambda: (v := _read_tick(tick_a)) is not None and v > a_paused_step,
+        timeout_s=5.0,
+    )
 
     stopped_a = emberlab.control_project_task(ws_a, task_a_id, "stop")
     assert stopped_a.status == "stopped"
@@ -1017,11 +1039,14 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
         paused_nc = emberlab.control_project_task(ws_a, orphan_task.task_id, "pause")
         assert paused_nc.pause_mode == "preemptive_signal"
         time.sleep(0.1)
-        frozen_n = int(orphan_tick.read_text(encoding="utf-8"))
+        frozen_n = _wait_tick_value(orphan_tick)
         time.sleep(0.2)
-        assert int(orphan_tick.read_text(encoding="utf-8")) == frozen_n
+        assert _wait_tick_value(orphan_tick) == frozen_n
         emberlab.control_project_task(ws_a, orphan_task.task_id, "resume")
-        _wait_until(lambda: int(orphan_tick.read_text(encoding="utf-8")) > frozen_n, timeout_s=5.0)
+        _wait_until(
+            lambda: (v := _read_tick(orphan_tick)) is not None and v > frozen_n,
+            timeout_s=5.0,
+        )
 
     backend_a_pid = json.loads(_run_cli("status", str(ws_a), "--json", cwd=ws_a).stdout)["pid"]
     kill_sig = signal.SIGTERM if os.name == "nt" else signal.SIGKILL
@@ -1035,9 +1060,9 @@ def test_restart_crash_and_resource_exhaustion_isolation_across_projects(
     from emberlab.bridge import _is_pid_alive
 
     _wait_until(lambda: not _is_pid_alive(orphan_task.pid), timeout_s=10.0)
-    stopped_n = int(orphan_tick.read_text(encoding="utf-8"))
+    stopped_n = _wait_tick_value(orphan_tick)
     time.sleep(0.25)
-    assert int(orphan_tick.read_text(encoding="utf-8")) == stopped_n
+    assert _wait_tick_value(orphan_tick) == stopped_n
 
     b_still_alive = json.loads(_run_cli("status", str(ws_b), "--json", cwd=ws_b).stdout)
     assert b_still_alive["running"] is True
