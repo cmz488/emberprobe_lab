@@ -197,8 +197,9 @@ def _collect_task_alerts(
                 title="待确认提示：跨会话或断连边界需人工核对",
                 message=(
                     f"触发原因={trigger}；未确认前不自动拼接旧段与新段数据。"
-                    f"请核对后执行 emberlab tasks confirm-recovery {detail.workspace} "
-                    f"--task-id {detail.task_id} --by <姓名> --expected-session <新会话ID>。"
+                    f"请核对后执行 emberlab tasks {detail.workspace} "
+                    f"--task-id {detail.task_id} --action confirm-recovery "
+                    "--confirmed-by <姓名> --expected-session-id <新会话ID>。"
                 ),
                 details=dict(pending),
             )
@@ -228,7 +229,7 @@ def _collect_task_alerts(
             )
         )
 
-    if not results:
+    if not results and detail.raw_result is None:
         alerts.append(
             ExportAlert(
                 severity="warning",
@@ -312,6 +313,55 @@ def _format_optional_range(time_range: tuple[float, float] | None) -> str:
     return f"[{time_range[0]}, {time_range[1]}]"
 
 
+def _render_task_results_section(
+    detail: BackgroundTaskDetail,
+    results: Sequence[BackgroundTaskResult],
+) -> list[str]:
+    """将后台任务的窗口结果明细或通用隔离任务输出渲染为 Markdown 区块。"""
+    lines = ["## 窗口分析结果明细", ""]
+    if not results and detail.raw_result is not None:
+        lines.extend(
+            [
+                "通用隔离任务执行输出：",
+                "",
+                "```json",
+                json.dumps(dict(detail.raw_result), ensure_ascii=False, indent=2),
+                "```",
+                "",
+            ]
+        )
+        return lines
+    if not results:
+        lines.extend(["当前任务暂无已产出的窗口结果。", ""])
+        return lines
+
+    lines.append(
+        "| 序号 | 结果 ID | 分段 | 会话 | 时间区间 | 有效/总样本 "
+        "| 覆盖率 | 质量标记 | 过期 | 自定义输出 |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for res in results:
+        cov_text = (
+            f"{res.coverage:.4f}"
+            if res.coverage is not None and res.coverage_computable
+            else "不可计算"
+        )
+        custom_text = (
+            json.dumps(dict(res.custom_output), ensure_ascii=False)
+            if res.custom_output is not None
+            else "-"
+        )
+        tr_text = _format_optional_range(res.time_range)
+        lines.append(
+            f"| {res.sequence} | `{res.result_id}` | `{res.segment_id}` | `{res.session_id}` | "
+            f"{tr_text} | {res.valid_count}/{res.sample_count} | "
+            f"{cov_text} | `{','.join(res.quality_flags) or '-'}` | "
+            f"{'是' if res.is_stale else '否'} | `{custom_text}` |"
+        )
+    lines.append("")
+    return lines
+
+
 def _render_task_markdown(
     detail: BackgroundTaskDetail,
     results: Sequence[BackgroundTaskResult],
@@ -324,12 +374,13 @@ def _render_task_markdown(
         "",
         f"- 导出时间：`{exported_at}` | 导出方式：本地无 AI 独立导出（`ai_used=false`）",
         f"- 工程：`{detail.project_name}`（`{detail.workspace}`）",
-        f"- 模式与策略：`mode={detail.mode}` | `source_kind={detail.source_kind}` | "
-        f"`gap_policy={detail.gap_policy}` | `batch_size={detail.batch_size}`",
+        f"- 模式与策略：`kind={detail.kind}` | `mode={detail.mode or '-'}` | "
+        f"`source_kind={detail.source_kind or '-'}` | "
+        f"`gap_policy={detail.gap_policy or '-'}` | `batch_size={detail.batch_size or '-'}`",
         f"- 当前状态：`{detail.state}` | 暂停原因：`{detail.pause_reason or '-'}` | "
         f"是否过期：`{'是 (STALE)' if detail.is_stale else '否'}`",
-        f"- 代码快照：`{detail.source_script_path}` -> `{detail.code_snapshot_file}` "
-        f"（`sha256={detail.code_sha256}`）",
+        f"- 代码快照：`{detail.source_script_path or '<snippet>'}` -> "
+        f"`{detail.code_snapshot_file}`（`sha256={detail.code_sha256 or '-'}`）",
         f"- 会话与分段：`session_id={detail.session_id or '-'}` | "
         f"`firmware={detail.firmware or '-'}` | "
         f"`segment={detail.segment_id or '-'}`（总段数 {detail.segment_count}）",
@@ -368,36 +419,7 @@ def _render_task_markdown(
             )
         lines.append("")
 
-    lines.extend(["## 窗口分析结果明细", ""])
-    if not results:
-        lines.append("当前任务暂无已产出的窗口结果。")
-        lines.append("")
-    else:
-        lines.append(
-            "| 序号 | 结果 ID | 分段 | 会话 | 时间区间 | 有效/总样本 "
-            "| 覆盖率 | 质量标记 | 过期 | 自定义输出 |"
-        )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-        for res in results:
-            cov_text = (
-                f"{res.coverage:.4f}"
-                if res.coverage is not None and res.coverage_computable
-                else "不可计算"
-            )
-            custom_text = (
-                json.dumps(dict(res.custom_output), ensure_ascii=False)
-                if res.custom_output is not None
-                else "-"
-            )
-            tr_text = _format_optional_range(res.time_range)
-            lines.append(
-                f"| {res.sequence} | `{res.result_id}` | `{res.segment_id}` | `{res.session_id}` | "
-                f"{tr_text} | {res.valid_count}/{res.sample_count} | "
-                f"{cov_text} | `{','.join(res.quality_flags) or '-'}` | "
-                f"{'是' if res.is_stale else '否'} | `{custom_text}` |"
-            )
-        lines.append("")
-
+    lines.extend(_render_task_results_section(detail, results))
     lines.extend(["## 审计事件轨迹", ""])
     for ev in detail.events:
         lines.append(f"- `{ev.timestamp}` [{ev.actor}] `{ev.kind}`：{ev.message}")

@@ -15,6 +15,7 @@ from emberlab.bridge_contract import (
 )
 from emberlab.channels import ChannelDeclaration, ChannelMap, load_channel_map
 from emberlab.doctor import CheckResult
+from emberlab.isolation import redact_mapping, redact_text
 from emberlab.kernel_backend import (
     ProjectAuthorizationError,
     validate_authorized_project,
@@ -107,12 +108,12 @@ def _safe_rpc_call(
     try:
         envelope = client.call(method, params or {}, timeout_s=timeout_s)
     except Exception as exc:
-        warnings.append(f"只读方法 {method} 调用异常：{exc}")
+        warnings.append(f"只读方法 {method} 调用异常：{redact_text(str(exc))}")
         return (False, None, "RPC_EXCEPTION")
     ok, result, err_code, err_text = _extract_result_payload(envelope)
     if not ok:
         if err_code not in suppress_error_codes:
-            warnings.append(f"只读方法 {method} 不可用或返回错误（{err_text}）")
+            warnings.append(f"只读方法 {method} 不可用或返回错误（{redact_text(str(err_text))}）")
         return (False, None, err_code)
     return (True, result, None)
 
@@ -442,7 +443,7 @@ class VariableInspectionReport:
             "variables": [item.to_dict() for item in self.variables],
             "warnings": list(self.warnings),
             "summary": self.summary,
-            "details": dict(self.details),
+            "details": redact_mapping(dict(self.details)),
         }
 
 

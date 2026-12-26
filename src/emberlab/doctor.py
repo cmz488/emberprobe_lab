@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from emberlab.channels import validate_channels_toml_data
+from emberlab.isolation import (
+    BoundaryViolationError,
+    ResourceLimitError,
+    validate_limits_config,
+    validate_project_paths,
+)
 from emberlab.project import PROJECT_DIR_NAME, PROJECT_SUBDIRS
 
 CheckStatus = Literal["ok", "warn", "error"]
@@ -208,8 +214,12 @@ def _read_toml_file(path: Path) -> tuple[dict[str, object] | None, str | None]:
     return (data, None)
 
 
-def _validate_lab_paths(paths_sec: object) -> tuple[list[str], list[str]]:
-    """校验 lab.toml 的 [paths] 配置段。"""
+def _validate_lab_paths(
+    paths_sec: object,
+    *,
+    workspace: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """校验 lab.toml 的 [paths] 配置段及工程路径归属边界。"""
     if not isinstance(paths_sec, dict):
         return (["lab.toml:paths"], ["lab.toml 缺少或类型错误的 [paths] 配置段"])
     missing: list[str] = []
@@ -219,11 +229,32 @@ def _validate_lab_paths(paths_sec: object) -> tuple[list[str], list[str]]:
         if not isinstance(value, str) or not value.strip():
             missing.append(f"lab.toml:paths.{key}")
             errors.append(f"lab.toml 的 paths.{key} 必须为非空字符串")
+    if missing or workspace is None:
+        return (missing, errors)
+    try:
+        validate_project_paths(workspace, paths_sec)
+    except BoundaryViolationError as exc:
+        return (["lab.toml:paths"], [str(exc)])
     return (missing, errors)
 
 
-def _validate_lab_config(data: dict[str, object]) -> tuple[list[str], list[str]]:
-    """校验 lab.toml 的必需配置段类型与 schema_version。"""
+def _validate_lab_limits(limits_sec: object) -> tuple[list[str], list[str]]:
+    """校验 lab.toml 可选 [limits] 资源配额段。"""
+    if limits_sec is None:
+        return ([], [])
+    try:
+        validate_limits_config(limits_sec)
+    except ResourceLimitError as exc:
+        return (["lab.toml:limits"], [str(exc)])
+    return ([], [])
+
+
+def _validate_lab_config(
+    data: dict[str, object],
+    *,
+    workspace: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """校验 lab.toml 的必需配置段类型、路径边界、资源配额与 schema_version。"""
     missing: list[str] = []
     errors: list[str] = []
 
@@ -251,9 +282,12 @@ def _validate_lab_config(data: dict[str, object]) -> tuple[list[str], list[str]]
             missing.append("lab.toml:cache.max_memory_mb")
             errors.append("lab.toml 的 cache.max_memory_mb 必须为正整数")
 
-    paths_missing, paths_errors = _validate_lab_paths(data.get("paths"))
+    paths_missing, paths_errors = _validate_lab_paths(data.get("paths"), workspace=workspace)
     missing.extend(paths_missing)
     errors.extend(paths_errors)
+    lim_missing, lim_errors = _validate_lab_limits(data.get("limits"))
+    missing.extend(lim_missing)
+    errors.extend(lim_errors)
     return (missing, errors)
 
 
@@ -266,8 +300,9 @@ def _check_project_configs(project_dir: Path) -> tuple[list[str], list[str]]:
     """逐个读取并校验已存在的工程 TOML 配置文件。"""
     missing: list[str] = []
     errors: list[str] = []
+    workspace = project_dir.parent
     validators = (
-        ("lab.toml", _validate_lab_config),
+        ("lab.toml", lambda data: _validate_lab_config(data, workspace=workspace)),
         ("channels.toml", _validate_channels_config),
     )
     for filename, validator in validators:

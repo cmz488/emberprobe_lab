@@ -15,11 +15,20 @@ from emberlab._cli_takeover import (
     register_takeover_subcommands,
     run_export,
     run_inspect_vars,
-    run_tasks,
+)
+from emberlab.background_tasks import (
+    confirm_background_task_recovery,
+    get_background_task,
+    get_background_task_results,
+    list_background_tasks,
+    pause_background_task,
+    resume_background_task,
+    stop_background_task,
+    submit_background_task,
 )
 from emberlab.doctor import CheckResult, DiagnosticReport, diagnose
+from emberlab.isolation import AuditEvent
 from emberlab.kernel_backend import (
-    DEFAULT_EXECUTE_TIMEOUT_S,
     DEFAULT_START_TIMEOUT_S,
     DEFAULT_STOP_TIMEOUT_S,
     BackendStatus,
@@ -31,13 +40,17 @@ from emberlab.kernel_backend import (
     PersistentKernelClient,
     ProjectAuthorizationError,
     connect_kernel,
+    control_project_task,
+    get_audit_log,
     get_backend_status,
     interrupt_kernel,
     restart_kernel,
     runtime_dir_path,
     start_backend,
     stop_backend,
+    submit_project_task,
 )
+from emberlab.mcp_bridge import run_mcp_dispatch_stdio
 from emberlab.project import InitResult, init_project
 from emberlab.raw_verification import (
     RawAcceptanceReport,
@@ -164,6 +177,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="执行单段 Python 代码（传 '-' 从标准输入读取整段代码）；省略则进入交互会话",
     )
     connect_parser.add_argument(
+        "--script",
+        default=None,
+        help="提交并执行当前工程受控目录内的 Python 脚本路径（与 -c 互斥）",
+    )
+    connect_parser.add_argument(
+        "--artifact",
+        default=None,
+        help="可选：将执行脱敏记录写入工程 runs 目录内的产物路径",
+    )
+    connect_parser.add_argument(
         "--auto-start",
         action="store_true",
         help="若工程后端尚未运行，连接前先按需启动",
@@ -171,8 +194,138 @@ def _build_parser() -> argparse.ArgumentParser:
     connect_parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_EXECUTE_TIMEOUT_S,
-        help="单次代码执行超时秒数",
+        default=None,
+        help="单次代码执行超时秒数（省略时自动按工程配额与默认值取较小值）",
+    )
+
+    tasks_parser = subparsers.add_parser(
+        "tasks",
+        help="提交、查询或控制当前工程隔离后台任务（通用隔离任务与快照/滚动/累积分析任务）",
+    )
+    _add_workspace_and_json_args(tasks_parser, "已初始化的工程工作区目录（默认当前目录）")
+    tasks_parser.add_argument(
+        "--submit-code",
+        default=None,
+        help="提交一段代码作为工程隔离后台任务",
+    )
+    tasks_parser.add_argument(
+        "--submit-script",
+        default=None,
+        help="提交工程内受控脚本作为后台任务",
+    )
+    tasks_parser.add_argument(
+        "--mode",
+        choices=("snapshot", "rolling", "cumulative"),
+        default=None,
+        help="可选：以快照、滚动或累积流式分析模式提交后台任务（接入 T17 策略与 T15 快照）",
+    )
+    tasks_parser.add_argument("--name", default=None, help="可选：后台分析任务显示名称")
+    tasks_parser.add_argument(
+        "--channels",
+        default=None,
+        help="可选：逗号分隔的实时或录制通道标识列表（如 temp,current）",
+    )
+    tasks_parser.add_argument(
+        "--input",
+        default=None,
+        help="可选：工程内录制 JSON 数据路径（省略时连接当前工程实时 Bridge）",
+    )
+    tasks_parser.add_argument(
+        "--gap-policy",
+        choices=("latest", "complete", "stop"),
+        default="latest",
+        help="实时流缺失处理策略（默认 latest）",
+    )
+    tasks_parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="每批处理组包含的批次数（默认 1）",
+    )
+    tasks_parser.add_argument(
+        "--window-size",
+        type=int,
+        default=None,
+        help="可选：单次冻结窗口最大样本数",
+    )
+    tasks_parser.add_argument(
+        "--start-time",
+        type=float,
+        default=None,
+        help="可选：快照固定输入范围起始时间",
+    )
+    tasks_parser.add_argument(
+        "--end-time",
+        type=float,
+        default=None,
+        help="可选：快照固定输入范围结束时间",
+    )
+    tasks_parser.add_argument(
+        "--batch-interval",
+        type=float,
+        default=0.0,
+        help="可选：录制源批次推进间隔秒数（默认 0.0）",
+    )
+    tasks_parser.add_argument(
+        "--stale-after",
+        type=float,
+        default=None,
+        help="可选：实时结果过期判定阈值秒数",
+    )
+    tasks_parser.add_argument(
+        "--config",
+        default=None,
+        help="可选：JSON 对象字符串，或工程内 JSON/TOML 配置文件路径",
+    )
+    tasks_parser.add_argument(
+        "--artifact",
+        default=None,
+        help="可选：指定工程 runs 目录内的任务产物路径",
+    )
+    tasks_parser.add_argument("--task-id", default=None, help="要查询或控制的单工程任务标识")
+    tasks_parser.add_argument(
+        "--action",
+        choices=("get", "results", "pause", "resume", "confirm-recovery", "stop"),
+        default=None,
+        help="对指定 --task-id 执行的操作",
+    )
+    tasks_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="配合 --action results 使用，返回末尾最多 N 条结果",
+    )
+    tasks_parser.add_argument("--reason", default=None, help="暂停或停止原因说明")
+    tasks_parser.add_argument("--actor", default="human", help="操作者标识（默认 human）")
+    tasks_parser.add_argument("--confirmed-by", default=None, help="跨会话恢复确认人标识")
+    tasks_parser.add_argument(
+        "--expected-session-id",
+        default=None,
+        help="人工核对的目标会话标识（提交实时任务或确认恢复时使用）",
+    )
+    tasks_parser.add_argument(
+        "--expected-firmware",
+        default=None,
+        help="固件变化时人工核对的目标固件版本",
+    )
+    tasks_parser.add_argument("--note", default="", help="确认恢复备注")
+    tasks_parser.add_argument("--bridge-instance", default=None, help="可选：显式 Bridge 实例 ID")
+    tasks_parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="提交任务时若工程后端未运行则先按需启动",
+    )
+
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="查看当前工程最近的安全拒绝与生命周期脱敏审计日志",
+    )
+    _add_workspace_and_json_args(audit_parser, "已初始化的工程工作区目录（默认当前目录）")
+    audit_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="最多返回的最近审计事件条数（默认 50）",
     )
 
     interrupt_parser = subparsers.add_parser(
@@ -234,8 +387,8 @@ def _build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_EXECUTE_TIMEOUT_S,
-        help="单次脚本或代码执行超时秒数",
+        default=None,
+        help="单次脚本或代码执行超时秒数（省略时遵循工程上限默认）",
     )
 
     runs_parser = subparsers.add_parser(
@@ -277,6 +430,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-hardware",
         action="store_true",
         help="启用真机验收门禁：若缺少真实 MCU/普通传感器成对验证则返回非零退出码",
+    )
+
+    mcp_dispatch_parser = subparsers.add_parser(
+        "mcp-dispatch",
+        help="供现有 EmberProbe Agent Bridge 调用的 Lab 计算转发子命令（从 stdin 读取 JSON 参数）",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--workspace",
+        required=True,
+        help="由 EmberProbe Bridge 锁定的选中授权工程路径",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--method",
+        required=True,
+        help="目标 Lab Bridge 方法名（如 lab.status / lab.execute）",
     )
     register_takeover_subcommands(subparsers)
     return parser
@@ -350,13 +518,6 @@ def _format_backend_status_text(status: BackendStatus) -> str:
         )
     if status.active_execution_id:
         lines.append(f"活动前台执行：{status.active_execution_id}")
-    if status.task_summary:
-        ts = status.task_summary
-        lines.append(
-            f"后台任务：总数 {ts.get('total', 0)} | 运行中 {ts.get('running', 0)} | "
-            f"已暂停 {ts.get('paused', 0)} | 待确认 {ts.get('awaiting_reconfirm', 0)} | "
-            f"失败 {ts.get('failed', 0)} | 过期 {ts.get('stale', 0)}"
-        )
     if status.last_state_change:
         lines.append(f"最近状态变化：{status.last_state_change}")
     if status.summary:
@@ -576,7 +737,11 @@ def _run_restart(args: argparse.Namespace) -> int:
     return 0
 
 
-def _handle_repl_command(client: PersistentKernelClient, stripped: str, timeout_s: float) -> bool:
+def _handle_repl_command(
+    client: PersistentKernelClient,
+    stripped: str,
+    timeout_s: float | None,
+) -> bool:
     """处理交互会话内的单行控制指令或代码执行，返回 False 表示退出会话。"""
     if stripped in (":quit", ":exit"):
         return False
@@ -617,7 +782,7 @@ def _is_source_complete(source: str) -> bool:
 def _flush_repl_buffer(
     client: PersistentKernelClient,
     buffer: list[str],
-    timeout_s: float,
+    timeout_s: float | None,
 ) -> None:
     """提交当前交互缓冲区中的多行代码并清空缓冲。"""
     if not buffer:
@@ -636,7 +801,7 @@ def _process_repl_line(
     client: PersistentKernelClient,
     buffer: list[str],
     raw: str,
-    timeout_s: float,
+    timeout_s: float | None,
 ) -> bool:
     """处理单行交互输入（控制指令、单行语句或多行复合语句缓冲）。"""
     stripped = raw.strip()
@@ -658,7 +823,7 @@ def _process_repl_line(
     return True
 
 
-def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
+def _run_repl_session(client: PersistentKernelClient, timeout_s: float | None) -> int:
     """运行持久化 Kernel 交互连接会话，支持多行语句，退出时仅断开终端而不停止后端。"""
     status = client.status()
     print(
@@ -693,12 +858,23 @@ def _run_repl_session(client: PersistentKernelClient, timeout_s: float) -> int:
 
 
 def _execute_connect_session(args: argparse.Namespace) -> int:
-    """在建立持久化 Kernel 连接后分派交互会话或单次代码执行。"""
+    """在建立持久化 Kernel 连接后分派交互会话、受控脚本或单次代码执行。"""
     with connect_kernel(Path(args.workspace), auto_start=args.auto_start) as client:
-        if args.code is None:
+        if args.script is None and args.code is None:
             return _run_repl_session(client, args.timeout)
-        snippet = sys.stdin.read() if args.code == "-" else args.code
-        result = client.execute(snippet, timeout_s=args.timeout)
+        if args.script is not None:
+            result = client.execute_script(
+                args.script,
+                timeout_s=args.timeout,
+                artifact_path=args.artifact,
+            )
+        else:
+            snippet = sys.stdin.read() if args.code == "-" else args.code
+            result = client.execute(
+                snippet,
+                timeout_s=args.timeout,
+                artifact_path=args.artifact,
+            )
 
     if args.as_json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
@@ -708,10 +884,15 @@ def _execute_connect_session(args: argparse.Namespace) -> int:
 
 
 def _run_connect(args: argparse.Namespace) -> int:
-    """执行 emberlab connect 子命令（单次代码片段或交互连接会话）。"""
-    if args.code is None and args.as_json:
+    """执行 emberlab connect 子命令（单次代码片段、受控脚本或交互连接会话）。"""
+    if args.code is not None and args.script is not None:
         return _print_error(
-            ValueError("交互会话模式不支持 --json，请通过 -c/--code 提交单次代码片段。"),
+            ValueError("-c/--code 与 --script 不能同时指定。"),
+            as_json=args.as_json,
+        )
+    if args.code is None and args.script is None and args.as_json:
+        return _print_error(
+            ValueError("交互会话模式不支持 --json，请通过 -c/--code 或 --script 提交执行。"),
             as_json=True,
         )
 
@@ -719,6 +900,225 @@ def _run_connect(args: argparse.Namespace) -> int:
         return _execute_connect_session(args)
     except (KernelBackendError, ValueError) as exc:
         return _print_error(exc, as_json=args.as_json)
+
+
+def _format_task_dict_text(payload: dict[str, object]) -> str:
+    """将单条任务或控制结果字典渲染为简洁中文说明。"""
+    task_data = payload["task"] if isinstance(payload.get("task"), dict) else payload
+    tid = task_data.get("task_id", "")
+    state = task_data.get("state") or task_data.get("status") or ""
+    mode = task_data.get("mode")
+    kind = task_data.get("kind", "")
+    header = f"任务标识：{tid} | 状态：{state} | 类型：{kind}"
+    if mode:
+        header += f" | 模式：{mode}"
+    lines = [header]
+    if task_data.get("script_path") or task_data.get("source_script_path"):
+        lines.append(f"脚本：{task_data.get('script_path') or task_data.get('source_script_path')}")
+    if task_data.get("artifact_path"):
+        lines.append(f"产物：{task_data['artifact_path']}")
+    if task_data.get("result_count") is not None:
+        lines.append(f"结果数：{task_data['result_count']}")
+    if task_data.get("is_stale"):
+        lines.append(
+            f"[过期数据提示] {task_data.get('stale_reason') or '结果已过期'} "
+            f"(最后有效样本={task_data.get('last_valid_sample_time')}, "
+            f"最后有效结果={task_data.get('last_valid_result_at')})"
+        )
+    if task_data.get("pending_confirmation") is not None or state == "awaiting_reconfirm":
+        lines.append(
+            "[待确认恢复] 检测到断连或会话/固件切换边界，"
+            "请人工核对后使用 --action confirm-recovery 确认开启独立分段。"
+        )
+    if task_data.get("last_error"):
+        lines.append(f"[错误提示] {task_data['last_error']}")
+    impact = payload.get("impact_summary") or task_data.get("summary")
+    if impact:
+        lines.append(f"说明：{impact}")
+    return "\n".join(lines)
+
+
+def _format_audit_text(events: tuple[AuditEvent, ...]) -> str:
+    """将脱敏审计事件列表渲染为简洁中文文本。"""
+    if not events:
+        return "当前工程暂无审计事件记录。"
+    return "\n".join(
+        f"[{ev.timestamp}] {ev.outcome.upper()} {ev.event_type} ({ev.code}) "
+        f"target={ev.target} | {ev.summary}"
+        for ev in events
+    )
+
+
+def _parse_channels_arg(raw: str | None) -> list[str] | None:
+    """将逗号分隔通道参数解析为非空通道列表。"""
+    if raw is None or not raw.strip():
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _dispatch_task_submit_cli(ws: Path, args: argparse.Namespace) -> dict[str, object]:
+    """根据是否指定 --mode 分发 T16 流式任务提交或 T18 通用隔离任务提交。"""
+    if args.mode is None:
+        task = submit_project_task(
+            ws,
+            code=args.submit_code,
+            script_path=args.submit_script,
+            artifact_path=args.artifact,
+            auto_start=args.auto_start,
+        )
+        return task.to_dict()
+    cfg = _parse_cli_config(args.config, ws)
+    input_arg = (
+        _resolve_cli_workspace_path(ws, args.input)
+        if args.input is not None and str(args.input).strip()
+        else None
+    )
+    script_arg = (
+        _resolve_cli_workspace_path(ws, args.submit_script)
+        if args.submit_script is not None
+        else None
+    )
+    detail = submit_background_task(
+        ws,
+        script_path=script_arg,
+        code=args.submit_code,
+        mode=args.mode,
+        name=args.name,
+        channels=_parse_channels_arg(args.channels),
+        input_path=input_arg,
+        gap_policy=args.gap_policy,
+        batch_size=args.batch_size,
+        window_size=args.window_size,
+        start_time=args.start_time,
+        end_time=args.end_time,
+        batch_interval_s=args.batch_interval,
+        stale_after_s=args.stale_after,
+        bridge_instance=args.bridge_instance,
+        expected_session_id=args.expected_session_id,
+        config=cfg,
+        auto_start=args.auto_start,
+    )
+    return detail.to_dict()
+
+
+def _dispatch_task_by_id_cli(ws: Path, args: argparse.Namespace) -> dict[str, object]:
+    """按 --action 分发单个任务的查询、结果读取、暂停、恢复、确认恢复或停止。"""
+    action = args.action or "get"
+    task_id = str(args.task_id)
+    if action == "results":
+        items = get_background_task_results(ws, task_id, limit=args.limit)
+        return {"task_id": task_id, "results": [item.to_dict() for item in items]}
+    if action == "get":
+        return get_background_task(ws, task_id).to_dict()
+    if action == "confirm-recovery":
+        res = confirm_background_task_recovery(
+            ws,
+            task_id,
+            confirmed_by=str(args.confirmed_by or ""),
+            expected_session_id=str(args.expected_session_id or ""),
+            note=str(args.note or ""),
+            expected_firmware=args.expected_firmware,
+            bridge_instance=args.bridge_instance,
+        )
+        return res.to_dict()
+    if args.reason is not None or args.actor != "human":
+        if action == "pause":
+            return pause_background_task(
+                ws, task_id, reason=args.reason or "人工请求暂停任务", actor=args.actor
+            ).to_dict()
+        if action == "resume":
+            return resume_background_task(ws, task_id, actor=args.actor).to_dict()
+        return stop_background_task(
+            ws, task_id, reason=args.reason or "人工请求停止任务", actor=args.actor
+        ).to_dict()
+    return control_project_task(ws, task_id, action).to_dict()
+
+
+def _dispatch_tasks_action(args: argparse.Namespace) -> dict[str, object] | list[dict[str, object]]:
+    """根据子命令参数执行后台任务提交、查询、结果读取、控制或列表。"""
+    ws = Path(args.workspace)
+    if args.submit_code is not None or args.submit_script is not None:
+        return _dispatch_task_submit_cli(ws, args)
+    if args.task_id:
+        return _dispatch_task_by_id_cli(ws, args)
+    return [item.to_dict() for item in list_background_tasks(ws)]
+
+
+def _format_task_list_line(item: dict[str, object]) -> str:
+    """将统一任务列表中的单条摘要格式化为带错误/过期/待确认标记的文本行。"""
+    tags: list[str] = []
+    if item.get("has_error") or item.get("last_error"):
+        tags.append("【错误】")
+    if item.get("is_stale"):
+        tags.append("【过期】")
+    if item.get("pending_reconfirm") or item.get("state") == "awaiting_reconfirm":
+        tags.append("【待确认】")
+    prefix = "".join(tags)
+    mode_tag = f"/{item['mode']}" if item.get("mode") else ""
+    state = item.get("state") or item.get("status")
+    art = item.get("artifact_path") or ""
+    return f"{prefix}{item['task_id']} [{state}] {item['kind']}{mode_tag} -> {art}"
+
+
+def _print_tasks_text_output(payload: dict[str, object] | list[dict[str, object]]) -> None:
+    """以简洁中文文本打印任务列表、结果列表或单任务详情。"""
+    if isinstance(payload, list):
+        if not payload:
+            print("当前工程暂无隔离后台任务。")
+            return
+        for item in payload:
+            print(_format_task_list_line(item))
+        return
+    if "results" in payload and isinstance(payload["results"], list):
+        print(f"任务 {payload['task_id']} 共返回 {len(payload['results'])} 条结果。")
+        return
+    print(_format_task_dict_text(payload))
+
+
+def _run_tasks(args: argparse.Namespace) -> int:
+    """执行 emberlab tasks 子命令。"""
+    if args.submit_code is not None and args.submit_script is not None:
+        return _print_error(
+            ValueError("--submit-code 与 --submit-script 不能同时指定。"),
+            as_json=args.as_json,
+        )
+    try:
+        payload = _dispatch_tasks_action(args)
+    except (KernelBackendError, ValueError, OSError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    is_submit = args.submit_code is not None or args.submit_script is not None
+    exit_code = (
+        1
+        if is_submit and isinstance(payload, dict) and payload.get("state") == "failed"
+        else 0
+    )
+    if args.as_json:
+        output = {"tasks": payload} if isinstance(payload, list) else payload
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return exit_code
+    _print_tasks_text_output(payload)
+    return exit_code
+
+
+def _run_audit(args: argparse.Namespace) -> int:
+    """执行 emberlab audit 子命令，输出脱敏审计日志。"""
+    try:
+        events = get_audit_log(Path(args.workspace), limit=args.limit)
+    except (KernelBackendError, ValueError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {"events": [ev.to_dict() for ev in events]},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(_format_audit_text(events))
+    return 0
 
 
 def _resolve_cli_workspace_path(workspace: Path, raw_path: str) -> Path:
@@ -899,9 +1299,12 @@ def _run_runs(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_tasks_cli(args: argparse.Namespace) -> int:
-    """转发 emberlab tasks 子命令并注入工作区路径与配置解析器。"""
-    return run_tasks(args, _parse_cli_config, _resolve_cli_workspace_path)
+def _run_mcp_dispatch(args: argparse.Namespace) -> int:
+    """执行 emberlab mcp-dispatch 子命令，面向现有 EmberProbe Bridge 转发单次计算请求。"""
+    raw = sys.stdin.read()
+    sys.stdout.write(run_mcp_dispatch_stdio(args.workspace, args.method, raw) + "\n")
+    sys.stdout.flush()
+    return 0
 
 
 COMMAND_DISPATCH = {
@@ -911,14 +1314,16 @@ COMMAND_DISPATCH = {
     "status": _run_status,
     "stop": _run_stop,
     "connect": _run_connect,
+    "tasks": _run_tasks,
+    "audit": _run_audit,
     "interrupt": _run_interrupt,
     "restart": _run_restart,
     "submit": _run_submit,
     "runs": _run_runs,
     "inspect-vars": run_inspect_vars,
-    "tasks": _run_tasks_cli,
     "export": run_export,
     "verify-raw": _run_verify_raw,
+    "mcp-dispatch": _run_mcp_dispatch,
 }
 
 

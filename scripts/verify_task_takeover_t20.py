@@ -1,7 +1,8 @@
 """EmberProbe Lab v0.1 T20 本地无设备回环与人工接管验证脚本（对应 Issue #21 / A3、A4 软件项）。
 
-全程仅在 /tmp 临时目录使用隔离测试工程与本地 127.0.0.1 回环 HTTP Bridge，不操作真实设备、
-不使用真实凭据、不修改其他工程或现有用户服务。
+全程仅在系统临时目录（Linux 为 /tmp）使用隔离测试工程与本地 127.0.0.1 回环 HTTP Bridge，
+复用已合入 main 的 T16/T18 统一进程隔离任务管理、权限守卫与 T19 真实 MCP 计算工具；
+可选通过 --dev-dir 只读联调本地上游 T11+T19 开发副本。
 明确声明 hardware_executed = False、hardware_verified = False，模拟与回环绝不等于真机实测。
 """
 
@@ -24,7 +25,11 @@ from pathlib import Path
 from typing import Any
 
 import emberlab
+from emberlab.bridge import CURRENT_POINTER_REL
 from emberlab.kernel_backend import stop_backend
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HARNESS_T20_PATH = REPO_ROOT / "scripts" / "upstream_t20_takeover_harness.cjs"
 
 PENDING_REAL_HARDWARE_ITEMS: tuple[str, ...] = (
     (
@@ -72,6 +77,18 @@ def _run_cli(
     )
 
 
+def _run_cli_json(
+    *args: str,
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """执行 emberlab CLI 并断言返回码为 0，解析 JSON 输出。"""
+    proc = _run_cli(*args, cwd=cwd, extra_env=extra_env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"CLI 命令失败（rc={proc.returncode}）：{args}\n{proc.stderr}")
+    return dict(json.loads(proc.stdout))
+
+
 def _wait_until(predicate: Any, *, timeout_s: float = 12.0, desc: str) -> Any:
     """短间隔轮询等待条件满足，超时抛出 RuntimeError。"""
     deadline = time.monotonic() + timeout_s
@@ -84,7 +101,7 @@ def _wait_until(predicate: Any, *, timeout_s: float = 12.0, desc: str) -> Any:
 
 
 class _LocalLoopbackBridge:
-    """隔离在本地 127.0.0.1 的无硬件回环 Bridge，用于 T20 软件端到端复演。"""
+    """隔离在本地 127.0.0.1 的无硬件回环 Bridge，对齐真实上游响应形状。"""
 
     def __init__(self, workspace: Path, registry_dir: Path) -> None:
         self.workspace = workspace
@@ -135,7 +152,7 @@ class _LocalLoopbackBridge:
         return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
 
     def start(self) -> None:
-        """启动本地回环监听并写入隔离注册表条目。"""
+        """启动本地回环监听并写入隔离注册表与测试工程内指针。"""
         self._thread.start()
         self.registry_dir.mkdir(parents=True, exist_ok=True)
         entry = {
@@ -154,11 +171,32 @@ class _LocalLoopbackBridge:
             json.dumps(entry, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        pointer = self.workspace / CURRENT_POINTER_REL
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(
+            json.dumps(
+                {
+                    "host": "127.0.0.1",
+                    "port": self.port,
+                    "token": self.token,
+                    "protocol": 2,
+                    "minClientProtocol": 1,
+                    "workspace": str(self.workspace),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     def stop(self) -> None:
-        """关闭本地回环监听。"""
+        """关闭本地回环监听并清理测试工作区指针。"""
         self._server.shutdown()
         self._server.server_close()
+        pointer = self.workspace / CURRENT_POINTER_REL
+        with contextlib.suppress(OSError):
+            if pointer.is_file():
+                pointer.unlink()
 
     def push_sample(self, *, timestamp: float, value: float, session_id: str | None = None) -> int:
         """向目标会话注入单条有效测试样本。"""
@@ -180,7 +218,7 @@ class _LocalLoopbackBridge:
             self._batches.setdefault(new_session_id, [])
 
     def _readonly_response(self, method: str) -> dict[str, object] | None:
-        """响应现有基线只读方法。"""
+        """按真实上游响应形状响应基线只读方法。"""
         if method == "capabilities":
             return {
                 "ok": True,
@@ -453,13 +491,11 @@ class _LocalLoopbackBridge:
         return {"ok": False, "error": {"code": "METHOD_NOT_FOUND", "message": method}}
 
 
-def _prepare_isolated_workspace(root: Path) -> Path:
-    """在 /tmp 下初始化隔离测试工程并写入 channels.toml。"""
-    ws = root / "isolated_t20_project"
+def _prepare_isolated_workspace(root: Path, name: str = "isolated_t20_project") -> Path:
+    """在临时目录下初始化隔离测试工程并写入 channels.toml。"""
+    ws = root / name
     ws.mkdir(parents=True, exist_ok=True)
-    proc = _run_cli("init", str(ws), "--json", cwd=ws)
-    if proc.returncode != 0:
-        raise RuntimeError(f"初始化隔离工程失败：{proc.stderr}")
+    _run_cli_json("init", str(ws), "--json", cwd=ws)
     (ws / "emberlab" / "channels.toml").write_text(
         'schema_version = 1\n\n'
         '[channels.speed]\n'
@@ -483,7 +519,121 @@ def _cleanup_loopback(ws: Path, bridge: _LocalLoopbackBridge) -> None:
     bridge.stop()
 
 
-def run_loopback_verification() -> dict[str, object]:
+def _send_harness_cmd(proc: subprocess.Popen[str], payload: dict[str, object]) -> dict[str, Any]:
+    """向上游联调 Node.js 宿主发送单条 JSON 命令并读取结果。"""
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError("上游开发副本联调宿主意外退出")
+    parsed = json.loads(line)
+    if not parsed.get("ok"):
+        raise RuntimeError(f"上游联调指令失败：{parsed}")
+    return dict(parsed["result"])
+
+
+def _verify_upstream_dev_copy(dev_dir: Path, tmp_dir: Path) -> dict[str, object]:
+    """只读加载本地上游 T11+T19 开发副本验证真实 MCP 工具与 T16/T20 接管闭环。"""
+    ws = _prepare_isolated_workspace(tmp_dir, "isolated_t20_upstream_dev")
+    reg_dir = tmp_dir / "upstream_dev_registry"
+    script_path = ws / "emberlab" / "scripts" / "up_rolling.py"
+    script_path.write_text(
+        "def analyze(window, state, config):\n"
+        "    vals = window.series['speed'].to_numpy(valid_only=True)['values']\n"
+        "    return {'mean_speed': round(float(vals.mean()), 4), 'n': int(vals.size)}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    proc = subprocess.Popen(
+        [
+            "node",
+            str(HARNESS_T20_PATH),
+            str(dev_dir),
+            str(reg_dir),
+            str(ws),
+            str(_emberlab_exe()),
+            json.dumps(["mcp-dispatch"]),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        assert proc.stdout is not None
+        ready = json.loads(proc.stdout.readline())
+        env = {"EMBERPROBE_BRIDGE_REGISTRY": str(reg_dir)}
+        vlist = _send_harness_cmd(proc, {"action": "call_tool", "tool": "variables_list"})
+        inspect_data = _run_cli_json("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
+        exec_res = _send_harness_cmd(
+            proc,
+            {
+                "action": "call_tool",
+                "tool": "lab_execute",
+                "args": {
+                    "code": (
+                        "upstream_agent_note = 'from_real_mcp_lab_execute'\n"
+                        "emberlab_ctx.record_result({'note': upstream_agent_note})\n"
+                    ),
+                    "autoStart": True,
+                },
+            },
+        )
+        run_id = str(exec_res["structuredContent"]["run_id"])
+        res_query = _send_harness_cmd(
+            proc,
+            {"action": "call_tool", "tool": "lab_results", "args": {"runId": run_id}},
+        )
+        task_detail = _run_cli_json(
+            "tasks", str(ws), "--submit-script", "emberlab/scripts/up_rolling.py",
+            "--mode", "rolling", "--channels", "motor.speed",
+            "--json", cwd=ws, extra_env=env,
+        )
+        task_id = str(task_detail["task_id"])
+        _send_harness_cmd(proc, {"action": "push_sample", "timestamp": 1.0, "value": 80.0})
+        _send_harness_cmd(proc, {"action": "push_sample", "timestamp": 2.0, "value": 100.0})
+        _wait_until(
+            lambda: len(emberlab.get_background_task_results(ws, task_id)) >= 2,
+            desc="上游开发副本联调任务产出 2 个窗口结果",
+        )
+        conn = _run_cli_json(
+            "connect", str(ws), "-c", "print(upstream_agent_note)", "--json",
+            cwd=ws, extra_env=env,
+        )
+        _run_cli_json(
+            "tasks", str(ws), "--task-id", task_id, "--action", "stop", "--json",
+            cwd=ws, extra_env=env,
+        )
+        _run_cli_json("stop", str(ws), "--json", cwd=ws)
+        exp_out = _run_cli_json(
+            "export", str(ws), "--task-id", task_id, "--format", "markdown",
+            "-o", str(tmp_dir / "exports" / "upstream_dev.md"), "--json", cwd=ws,
+        )
+        stats = _send_harness_cmd(proc, {"action": "stats"})
+        _send_harness_cmd(proc, {"action": "shutdown"})
+        return {
+            "verified": True,
+            "package_version": ready.get("package_version"),
+            "build_version_label": ready.get("build_version_label"),
+            "variables_list_ok": not vlist.get("isError"),
+            "inspect_session_id": inspect_data["active_session_id"],
+            "mcp_lab_execute_status": exec_res["structuredContent"]["status"],
+            "mcp_lab_results_note": res_query["structuredContent"]["custom_result"]["note"],
+            "human_read_mcp_kernel_context": conn["stdout"].strip() == "from_real_mcp_lab_execute",
+            "offline_export_ai_used": exp_out["ai_used"],
+            "unsubscribed_count": len(stats.get("unsubscribed_ids", [])),
+        }
+    finally:
+        with contextlib.suppress(Exception):
+            stop_backend(ws, timeout_s=8.0)
+        with contextlib.suppress(Exception):
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def run_loopback_verification(*, dev_dir: Path | None = None) -> dict[str, object]:
     """在系统临时目录（Linux 为 /tmp）执行完整 T20 本地回环任务接管与无 AI 导出验证。"""
     temp_root = tempfile.gettempdir()
     with tempfile.TemporaryDirectory(prefix="emberlab-t20-verify-", dir=temp_root) as tmp_raw:
@@ -494,9 +644,12 @@ def run_loopback_verification() -> dict[str, object]:
         bridge.start()
         env = {"EMBERPROBE_BRIDGE_REGISTRY": str(reg_dir)}
         try:
-            return _execute_takeover_scenario(ws, tmp_dir, bridge, env)
+            report = _execute_takeover_scenario(ws, tmp_dir, bridge, env)
         finally:
             _cleanup_loopback(ws, bridge)
+        if dev_dir is not None:
+            report["upstream_t19_dev_copy_check"] = _verify_upstream_dev_copy(dev_dir, tmp_dir)
+        return report
 
 
 def _execute_takeover_scenario(
@@ -505,9 +658,8 @@ def _execute_takeover_scenario(
     bridge: _LocalLoopbackBridge,
     env: dict[str, str],
 ) -> dict[str, object]:
-    """依次验证变量只读查验、Agent 提交退出、人工接管与离线无 AI 导出。"""
-    inspect_proc = _run_cli("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
-    inspect_data = json.loads(inspect_proc.stdout)
+    """依次验证变量只读查验、T19 MCP + T16/T18 统一任务提交、人工接管与离线无 AI 导出。"""
+    inspect_data = _run_cli_json("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
 
     script_path = ws / "emberlab" / "scripts" / "rolling_speed.py"
     v1_code = (
@@ -530,29 +682,40 @@ def _execute_takeover_scenario(
         encoding="utf-8",
     )
 
-    _run_cli(
-        "submit", str(ws), "-c", "handoff_note = 'agent_context_ok'", "--auto-start", "--json",
-        cwd=ws, extra_env=env,
+    # T19 lab.status + lab.execute 建立持久化 Kernel 上下文
+    st0 = emberlab.dispatch_lab_bridge_call(ws, "lab.status", {})
+    mcp_exec = emberlab.dispatch_lab_bridge_call(
+        ws,
+        "lab.execute",
+        {
+            "code": (
+                "handoff_note = 'agent_context_ok'\n"
+                "emberlab_ctx.record_result({'handoff': handoff_note})\n"
+            ),
+            "experimentName": "t20-agent-setup",
+            "autoStart": True,
+        },
     )
-    roll_detail = json.loads(
-        _run_cli(
-            "tasks", "submit", str(ws), "-s", "emberlab/scripts/rolling_speed.py",
-            "--mode", "rolling", "--channels", "motor.speed",
-            "--stale-after", "0.25", "--poll-interval", "0.02", "--pull-timeout-ms", "30",
-            "--json", cwd=ws, extra_env=env,
-        ).stdout
-    )
-    roll_id = roll_detail["task_id"]
+    assert st0.ok and st0.result is not None
+    assert mcp_exec.ok and mcp_exec.result is not None
+    setup_run_id = str(mcp_exec.result["run_id"])
+    mcp_res = emberlab.dispatch_lab_bridge_call(ws, "lab.results", {"runId": setup_run_id})
+    assert mcp_res.ok and mcp_res.result is not None
 
-    fail_detail = json.loads(
-        _run_cli(
-            "tasks", "submit", str(ws), "-s", "emberlab/scripts/fail_task.py",
-            "--mode", "cumulative", "--channels", "motor.speed",
-            "--poll-interval", "0.02", "--pull-timeout-ms", "30",
-            "--json", cwd=ws, extra_env=env,
-        ).stdout
+    # 通过统一 T16/T18 emberlab tasks 提交后台任务
+    roll_detail = _run_cli_json(
+        "tasks", str(ws), "--submit-script", "emberlab/scripts/rolling_speed.py",
+        "--mode", "rolling", "--channels", "motor.speed",
+        "--stale-after", "0.25", "--json", cwd=ws, extra_env=env,
     )
-    fail_id = fail_detail["task_id"]
+    roll_id = str(roll_detail["task_id"])
+
+    fail_detail = _run_cli_json(
+        "tasks", str(ws), "--submit-script", "emberlab/scripts/fail_task.py",
+        "--mode", "cumulative", "--channels", "motor.speed",
+        "--json", cwd=ws, extra_env=env,
+    )
+    fail_id = str(fail_detail["task_id"])
 
     bridge.push_sample(timestamp=1.0, value=100.0)
     bridge.push_sample(timestamp=2.0, value=120.0)
@@ -564,22 +727,20 @@ def _execute_takeover_scenario(
         desc="初始两窗结果与报错任务失败状态落地",
     )
 
-    # 人工无 AI 接管：读取 Kernel 上下文、编辑脚本提交 V2、暂停/恢复、等待过期与跨会话确认
-    ctx_proc = _run_cli(
+    # 人工无 AI 接管：读取 Kernel 上下文、重置 Kernel、编辑脚本提交 V2、独立控制与跨会话确认
+    ctx_stdout = _run_cli_json(
         "connect", str(ws), "-c", "print(handoff_note)", "--json", cwd=ws, extra_env=env
-    )
-    ctx_stdout = json.loads(ctx_proc.stdout)["stdout"].strip()
-    _run_cli("restart", str(ws), "--json", cwd=ws, extra_env=env)
+    )["stdout"].strip()
+    _run_cli_json("restart", str(ws), "--json", cwd=ws, extra_env=env)
 
-    script_path.write_text(v1_code.replace("'v1'", "'v2'"), encoding="utf-8")
-    v2_id = json.loads(
-        _run_cli(
-            "tasks", "submit", str(ws), "-s", "emberlab/scripts/rolling_speed.py",
+    script_path.write_text(v1_code.replace("'v1'", "'v2'"), encoding="utf-8", newline="\n")
+    v2_id = str(
+        _run_cli_json(
+            "tasks", str(ws), "--submit-script", "emberlab/scripts/rolling_speed.py",
             "--mode", "rolling", "--channels", "motor.speed",
-            "--poll-interval", "0.02", "--pull-timeout-ms", "30",
             "--json", cwd=ws, extra_env=env,
-        ).stdout
-    )["task_id"]
+        )["task_id"]
+    )
 
     bridge.push_sample(timestamp=3.0, value=140.0)
     _wait_until(
@@ -596,9 +757,15 @@ def _execute_takeover_scenario(
     old_latest_ver = old_latest.custom_output["version"]
     new_latest_ver = new_latest.custom_output["version"]
 
-    _run_cli("tasks", "pause", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
-    _run_cli("tasks", "resume", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
-    _run_cli("tasks", "stop", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
+    _run_cli_json(
+        "tasks", str(ws), "--task-id", v2_id, "--action", "pause", "--json", cwd=ws, extra_env=env
+    )
+    _run_cli_json(
+        "tasks", str(ws), "--task-id", v2_id, "--action", "resume", "--json", cwd=ws, extra_env=env
+    )
+    _run_cli_json(
+        "tasks", str(ws), "--task-id", v2_id, "--action", "stop", "--json", cwd=ws, extra_env=env
+    )
 
     _wait_until(
         lambda: emberlab.get_background_task(ws, roll_id).is_stale is True,
@@ -611,14 +778,12 @@ def _execute_takeover_scenario(
         timeout_s=5.0,
         desc="会话切换进入 awaiting_reconfirm",
     )
-    confirm_out = json.loads(
-        _run_cli(
-            "tasks", "confirm-recovery", str(ws), "--task-id", roll_id,
-            "--by", "engineer_human",
-            "--expected-session", "sess-t20-verify-02",
-            "--expected-firmware", "loopback-fw@2.0.0",
-            "--json", cwd=ws, extra_env=env,
-        ).stdout
+    confirm_out = _run_cli_json(
+        "tasks", str(ws), "--task-id", roll_id, "--action", "confirm-recovery",
+        "--confirmed-by", "engineer_human",
+        "--expected-session-id", "sess-t20-verify-02",
+        "--expected-firmware", "loopback-fw@2.0.0",
+        "--json", cwd=ws, extra_env=env,
     )
     bridge.push_sample(timestamp=1.0, value=250.0, session_id="sess-t20-verify-02")
     _wait_until(
@@ -634,20 +799,20 @@ def _execute_takeover_scenario(
         desc="新段再次超时以便离线导出检验过期提示",
     )
 
-    # 停机后完全离线无 AI 导出
-    _run_cli("stop", str(ws), "--json", cwd=ws)
+    # 停机后完全离线无 AI 导出（Markdown / JSON / CSV）
+    _run_cli_json("stop", str(ws), "--json", cwd=ws)
     out_dir = tmp_dir / "exports"
-    roll_exp = json.loads(
-        _run_cli(
-            "export", str(ws), "--task-id", roll_id, "--format", "markdown",
-            "-o", str(out_dir / "roll.md"), "--json", cwd=ws,
-        ).stdout
+    roll_exp = _run_cli_json(
+        "export", str(ws), "--task-id", roll_id, "--format", "markdown",
+        "-o", str(out_dir / "roll.md"), "--json", cwd=ws,
     )
-    fail_exp = json.loads(
-        _run_cli(
-            "export", str(ws), "--task-id", fail_id, "--format", "json",
-            "-o", str(out_dir / "fail.json"), "--json", cwd=ws,
-        ).stdout
+    fail_exp = _run_cli_json(
+        "export", str(ws), "--task-id", fail_id, "--format", "json",
+        "-o", str(out_dir / "fail.json"), "--json", cwd=ws,
+    )
+    fail_csv_exp = _run_cli_json(
+        "export", str(ws), "--task-id", fail_id, "--format", "csv",
+        "-o", str(out_dir / "fail.csv"), "--json", cwd=ws,
     )
 
     return {
@@ -655,6 +820,7 @@ def _execute_takeover_scenario(
         "issue": "#21",
         "platform": platform.platform(),
         "python_version": platform.python_version(),
+        "unified_with_main_t16_t18_t19": True,
         "hardware_executed": False,
         "hardware_verified": False,
         "a3_hardware_status": "unverified",
@@ -662,6 +828,12 @@ def _execute_takeover_scenario(
         "real_credentials_used": False,
         "permissions_modified": False,
         "bridge_write_methods_called": list(bridge.write_methods_called),
+        "t19_mcp_compute_bridge": {
+            "initial_status_running": st0.result["running"],
+            "lab_execute_auto_started": mcp_exec.result["auto_started"],
+            "lab_execute_status": mcp_exec.result["status"],
+            "lab_results_handoff": mcp_res.result["custom_result"],
+        },
         "variable_inspection": {
             "bridge_connected": inspect_data["bridge_connected"],
             "realtime_capable": inspect_data["realtime_capable"],
@@ -696,6 +868,11 @@ def _execute_takeover_scenario(
                 "has_error": fail_exp["has_error"],
                 "alert_codes": [a["code"] for a in fail_exp["alerts"]],
             },
+            "failed_task_csv_export": {
+                "ai_used": fail_csv_exp["ai_used"],
+                "has_error": fail_csv_exp["has_error"],
+                "alert_codes": [a["code"] for a in fail_csv_exp["alerts"]],
+            },
         },
         "pending_real_hardware_items": list(PENDING_REAL_HARDWARE_ITEMS),
     }
@@ -705,9 +882,15 @@ def main(argv: list[str] | None = None) -> int:
     """运行 T20 本地无设备回环验证并可选写入 JSON 证据文件。"""
     parser = argparse.ArgumentParser(description="T20 本地无设备回环任务接管验证脚本")
     parser.add_argument("--output", default="", help="可选：写入结构化 JSON 证据文件路径")
+    parser.add_argument(
+        "--dev-dir",
+        default="",
+        help="可选：只读联调本地上游 T11+T19 开发副本路径（不修改源目录）",
+    )
     args = parser.parse_args(argv)
 
-    report = run_loopback_verification()
+    dev_dir = Path(args.dev_dir).expanduser().resolve() if args.dev_dir else None
+    report = run_loopback_verification(dev_dir=dev_dir)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
         out_path = Path(args.output).expanduser().resolve()

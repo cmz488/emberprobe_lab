@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "description": "T19 跨语言共享 MCP/Bridge 计算转发契约样例（含正常按需启动、片段/脚本、异常、隔离及未安装降级）",
+  "cases": [
+    {
+      "id": "status_stopped_authorized",
+      "mcp_tool": "lab_status",
+      "bridge_method": "lab.status",
+      "params": {},
+      "expected_ok": true,
+      "expected_fields": {
+        "running": false,
+        "state": "stopped",
+        "lab_installed": true,
+        "authorized": true,
+        "on_demand_available": true
+      }
+    },
+    {
+      "id": "execute_snippet_on_demand_start",
+      "mcp_tool": "lab_execute",
+      "bridge_method": "lab.execute",
+      "params": {
+        "code": "gain = 2.5\nprint('mcp_snippet_ok')\ngain * 4",
+        "experimentName": "mcp-snippet-demo",
+        "autoStart": true
+      },
+      "expected_ok": true,
+      "expected_fields": {
+        "mode": "snippet",
+        "status": "completed",
+        "auto_started": true,
+        "result_text": "10.0"
+      }
+    },
+    {
+      "id": "execute_script_with_recorded_input_and_artifacts",
+      "mcp_tool": "lab_execute",
+      "bridge_method": "lab.execute",
+      "params": {
+        "scriptPath": "emberlab/scripts/analyze.py",
+        "inputPath": "emberlab/recorded_temp.json",
+        "config": { "scale": 2.0 },
+        "autoStart": true
+      },
+      "expected_ok": true,
+      "expected_fields": {
+        "mode": "script",
+        "status": "completed",
+        "auto_started": false
+      }
+    },
+    {
+      "id": "execute_runtime_error_traceable",
+      "mcp_tool": "lab_execute",
+      "bridge_method": "lab.execute",
+      "params": {
+        "code": "1 / 0",
+        "experimentName": "mcp-error-demo"
+      },
+      "expected_ok": true,
+      "expected_fields": {
+        "mode": "snippet",
+        "status": "failed",
+        "error": {
+          "ename": "ZeroDivisionError"
+        }
+      }
+    },
+    {
+      "id": "reject_both_code_and_script_path",
+      "mcp_tool": "lab_execute",
+      "bridge_method": "lab.execute",
+      "params": {
+        "code": "x = 1",
+        "scriptPath": "emberlab/scripts/analyze.py"
+      },
+      "expected_ok": false,
+      "expected_error_code": "INVALID_PARAMS"
+    },
+    {
+      "id": "reject_workspace_override_param",
+      "mcp_tool": "lab_status",
+      "bridge_method": "lab.status",
+      "params": {
+        "workspace": "/tmp/other-project"
+      },
+      "expected_ok": false,
+      "expected_error_code": "INVALID_PARAMS"
+    },
+    {
+      "id": "reject_out_of_workspace_script",
+      "mcp_tool": "lab_execute",
+      "bridge_method": "lab.execute",
+      "params": {
+        "scriptPath": "../outside.py",
+        "autoStart": true
+      },
+      "expected_ok": false,
+      "expected_error_code": "SCRIPT_OUT_OF_WORKSPACE"
+    },
+    {
+      "id": "reject_uninitialized_project",
+      "mcp_tool": "lab_start",
+      "bridge_method": "lab.start",
+      "params": {},
+      "expected_ok": false,
+      "expected_error_code": "PROJECT_NOT_AUTHORIZED"
+    },
+    {
+      "id": "degrade_when_lab_not_installed",
+      "mcp_tool": "lab_status",
+      "bridge_method": "lab.status",
+      "params": {},
+      "lab_installed": false,
+      "expected_ok": false,
+      "expected_error_code": "LAB_NOT_INSTALLED",
+      "upstream_methods_must_remain_ok": ["capabilities", "config.get", "variables.list"]
+    }
+  ]
+}

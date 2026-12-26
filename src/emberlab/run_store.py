@@ -1708,10 +1708,12 @@ def _submit_via_backend(
     config: Mapping[str, object] | None = None,
     selection: Mapping[str, object] | None = None,
     auto_start: bool = False,
-    timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    timeout_s: float | None = None,
 ) -> SolidifiedRunResult:
     """先在本地校验边界，再向工程持久化 Kernel 后端提交并固化运行。"""
-    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0:
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0
+    ):
         raise ValueError("timeout_s 必须为正有限数值")
 
     validated = validate_submission(
@@ -1733,8 +1735,9 @@ def _submit_via_backend(
         "experiment_name": validated.experiment_name,
         "config": validated.user_config,
         "selection": validated.selection,
-        "timeout_s": float(timeout_s),
     }
+    if timeout_s is not None:
+        body["timeout_s"] = float(timeout_s)
     if mode == "snippet":
         body["code"] = validated.code_text
     else:
@@ -1742,12 +1745,13 @@ def _submit_via_backend(
     if validated.input_source_path is not None:
         body["input_path"] = str(validated.input_source_path)
 
+    http_timeout = (DEFAULT_EXECUTE_TIMEOUT_S if timeout_s is None else float(timeout_s)) + 15.0
     data = _request_backend(
         record,
         "POST",
         "/v1/runs/submit",
         json_body=body,
-        timeout_s=float(timeout_s) + 15.0,
+        timeout_s=http_timeout,
     )
     return _deserialize_solidified_run(data)
 
@@ -1761,7 +1765,7 @@ def submit_snippet(
     config: Mapping[str, object] | None = None,
     selection: Mapping[str, object] | None = None,
     auto_start: bool = False,
-    timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    timeout_s: float | None = None,
 ) -> SolidifiedRunResult:
     """在授权工程的持久化 Kernel 中执行临时代码片段并固化完整运行记录。"""
     return _submit_via_backend(
@@ -1786,7 +1790,7 @@ def submit_script(
     config: Mapping[str, object] | None = None,
     selection: Mapping[str, object] | None = None,
     auto_start: bool = False,
-    timeout_s: float = DEFAULT_EXECUTE_TIMEOUT_S,
+    timeout_s: float | None = None,
 ) -> SolidifiedRunResult:
     """在授权工程的持久化 Kernel 中执行正式脚本并固化独立快照与运行记录。"""
     return _submit_via_backend(
