@@ -79,7 +79,7 @@ _SIM_MARKER_RE = re.compile(
 
 
 _RUN_INPUT_PATH_RE = re.compile(
-    r".*[/\\]runs[/\\][A-Za-z0-9._-]+[/\\]input[/\\]([^/\\]+)$"
+    r".*[/\\]runs[/\\]([A-Za-z0-9._-]+)[/\\]input[/\\]([^/\\]+)$"
 )
 
 _TRANSIENT_ID_KEYS = frozenset(
@@ -132,7 +132,8 @@ def _normalize_transient_scalar(
     if key in ("source_ref", "fit_source_ref", "validation_source_ref") and isinstance(value, str):
         matched = _RUN_INPUT_PATH_RE.match(value)
         if matched is not None:
-            return f"run-input://{matched.group(1)}"
+            run_tok = _canonical_id_token(matched.group(1), id_table)
+            return f"run-input://{run_tok}/{matched.group(2)}"
     return value
 
 

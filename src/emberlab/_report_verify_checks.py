@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -43,6 +44,22 @@ _OVERLAP_REASON_TOKENS = frozenset(
         "duplicate_sample_data",
     }
 )
+VALID_OVERLAP_SCOPES = frozenset(
+    {
+        "none",
+        "same_io_validation",
+        "same_window_snapshot",
+        "same_run",
+        "same_dataset",
+        "same_session",
+        "same_source_ref",
+        "duplicate_samples",
+    }
+)
+VALID_CANDIDATE_GENERATION_STAGES = frozenset(
+    {"baseline", "imc_anchor", "lhs_explore", "local_refine", "random_bounded", "external"}
+)
+_CAND_ORDER_RE = re.compile(r"^cand-(\d+)$")
 _BASELINE_ONLY_SUMMARY = "仅执行基线闭环仿真，尚未运行自动候选搜索。"
 
 _SIM_SCAN_KEYS = frozenset(
@@ -289,13 +306,14 @@ def check_evidence_anti_spoofing(
         )
 
     has_sim = payload_contains_simulation_markers(payload)
-    if (origin_raw == "real_hardware_measurement" or hw_measured) and has_sim:
+    if has_sim and (origin_raw != "simulated_recording" or hw_measured):
         fail_check(
             checks,
             mismatches,
             "evidence.anti_spoofing",
             "evidence",
-            "检测到仿真或内置样例标识，报告却宣称真机实测，已拦截模拟伪装为实测。",
+            "检测到仿真或内置样例标识，evidence_origin 必须为 'simulated_recording' 且 "
+            "hardware_measured=False，禁止伪装为真机实测或降级标为未核验录制。",
         )
     elif origin_valid and hw_measured == expected_hw:
         checks.append(
@@ -405,6 +423,61 @@ def _verify_layer_descriptions_block(
     return True
 
 
+def _verify_unverified_evidence_block(
+    ev: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    origin: ReportEvidenceOrigin,
+    hw_measured: bool,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """校验 unverified_evidence 非空壳且覆盖必要的真机/控制仿真未验证主题。"""
+    raw_unv = ev.get("unverified_evidence")
+    valid_unv = (
+        isinstance(raw_unv, Sequence)
+        and not isinstance(raw_unv, (str, bytes))
+        and all(isinstance(x, str) and len(x.strip()) >= 8 for x in raw_unv)
+    )
+    if not valid_unv:
+        return fail_check(
+            checks,
+            mismatches,
+            "evidence.unverified_type",
+            "evidence",
+            "unverified_evidence 必须为包含有效中文/英文说明（每条 >= 8 字符）的字符串列表。",
+        )
+    items = [str(x).strip() for x in raw_unv]
+    if _requires_nonempty_unverified(payload, origin, hw_measured) and not items:
+        return fail_check(
+            checks,
+            mismatches,
+            "evidence.unverified_empty",
+            "evidence",
+            "当前报告包含非真机实测、未留出验证或控制仿真内容，unverified_evidence 不可为空。",
+        )
+    joined = " ".join(items)
+    if (not hw_measured or origin != "real_hardware_measurement") and not any(
+        tok in joined for tok in ("真实", "实测", "硬件", "MCU")
+    ):
+        return fail_check(
+            checks,
+            mismatches,
+            "evidence.unverified_hardware_topic",
+            "evidence",
+            "非真机报告的 unverified_evidence 缺少明确的真实硬件未实测说明。",
+        )
+    has_pid = payload.get("pid_tuning") is not None or payload.get("pid_baseline") is not None
+    if has_pid and not any(tok in joined for tok in ("仿真", "闭环", "硬件", "MCU")):
+        return fail_check(
+            checks,
+            mismatches,
+            "evidence.unverified_pid_topic",
+            "evidence",
+            "含 PID 控制仿真的报告必须在 unverified_evidence 中明确说明未在真实硬件闭环验证。",
+        )
+    return True
+
+
 def check_evidence_layers_consistency(
     payload: Mapping[str, Any],
     checks: list[ReportVerificationCheck],
@@ -477,30 +550,11 @@ def check_evidence_layers_consistency(
             "simulation_not_equal_measurement_notice 被篡改或缺失，不得弱化模拟不等于实测声明。",
         )
 
-    raw_unv = ev.get("unverified_evidence")
-    valid_unv = (
-        isinstance(raw_unv, Sequence)
-        and not isinstance(raw_unv, (str, bytes))
-        and all(isinstance(x, str) and bool(x.strip()) for x in raw_unv)
+    eff_hw = bool(ev.get("hardware_measured")) if hw_measured is None else hw_measured
+    ok = (
+        _verify_unverified_evidence_block(ev, payload, eff_origin, eff_hw, checks, mismatches)
+        and ok
     )
-    if not valid_unv:
-        ok = fail_check(
-            checks,
-            mismatches,
-            "evidence.unverified_type",
-            "evidence",
-            "unverified_evidence 必须为非空字符串列表。",
-        )
-    else:
-        eff_hw = bool(ev.get("hardware_measured")) if hw_measured is None else hw_measured
-        if _requires_nonempty_unverified(payload, eff_origin, eff_hw) and len(raw_unv) == 0:
-            ok = fail_check(
-                checks,
-                mismatches,
-                "evidence.unverified_empty",
-                "evidence",
-                "当前报告包含非真机实测、未留出验证或控制仿真内容，unverified_evidence 不可为空。",
-            )
     return ok
 
 
@@ -639,6 +693,48 @@ def _derive_first_order_required_retests(
     return items
 
 
+def _index_retest_items_strict(
+    raw: Sequence[Any],
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> dict[str, Mapping[str, Any]]:
+    """索引并校验 retest_requirements 每条记录均含非空 code/category/reason/suggested_action。"""
+    by_code: dict[str, Mapping[str, Any]] = {}
+    for idx, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            fail_check(
+                checks,
+                mismatches,
+                f"evidence.retest_requirements.item_{idx}",
+                "evidence",
+                f"retest_requirements[{idx}] 非字典。",
+            )
+            continue
+        code = item.get("code")
+        prio = item.get("priority")
+        empty_fields = [
+            f
+            for f in ("category", "reason", "suggested_action")
+            if not isinstance(item.get(f), str) or not str(item.get(f)).strip()
+        ]
+        if (
+            not isinstance(code, str)
+            or not code.strip()
+            or prio not in ("required", "recommended")
+            or empty_fields
+        ):
+            fail_check(
+                checks,
+                mismatches,
+                f"evidence.retest_requirements.item_{idx}.schema",
+                "evidence",
+                f"retest_requirements[{idx}] 缺少有效字段或存在空壳说明（{empty_fields}）。",
+            )
+            continue
+        by_code[code] = item
+    return by_code
+
+
 def verify_required_retests(
     payload: Mapping[str, Any],
     *,
@@ -647,7 +743,7 @@ def verify_required_retests(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
 ) -> tuple[RetestRequirement, ...]:
-    """独立推导并核验报告 retest_requirements 是否完整保留全部必需补测项。"""
+    """独立推导并核验报告 retest_requirements 是否完整保留全部必需补测项及可执行说明。"""
     eff_hw = hw_measured and origin == "real_hardware_measurement"
     derived = (
         _derive_damping_required_retests(payload, eff_hw)
@@ -665,19 +761,16 @@ def verify_required_retests(
         )
         return tuple(derived)
 
-    rep_prio: dict[str, str] = {}
-    for item in raw:
-        if isinstance(item, Mapping) and isinstance(item.get("code"), str):
-            rep_prio[item["code"]] = str(item.get("priority") or "")
-
+    by_code = _index_retest_items_strict(raw, checks, mismatches)
     for req in derived:
-        if rep_prio.get(req.code) != "required":
+        entry = by_code.get(req.code)
+        if entry is None or entry.get("priority") != "required":
             fail_check(
                 checks,
                 mismatches,
                 f"evidence.retest_requirements.{req.code}",
                 "evidence",
-                f"报告遗漏或降级了必需补测需求：{req.code}（期望 priority='required'）。",
+                f"报告遗漏、清空或降级了必需补测需求：{req.code}（期望 priority='required'）。",
             )
     return tuple(derived)
 
@@ -1014,31 +1107,279 @@ def _intervals_overlap(a: tuple[float, float] | None, b: tuple[float, float] | N
     return max(a[0], b[0]) <= min(a[1], b[1])
 
 
+def _intervals_close(
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+    tol: ReplayToleranceConfig,
+) -> bool:
+    """判断两个可选闭区间在容差范围内是否一致。"""
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return (
+        within_tol(a[0], b[0], tol, "interval.start")[0]
+        and within_tol(a[1], b[1], tol, "interval.end")[0]
+    )
+
+
+def _validate_overlap_schema_and_ranges(
+    ov: Mapping[str, Any],
+    hv: Mapping[str, Any],
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> tuple[bool, set[str], tuple[float, float] | None, tuple[float, float] | None]:
+    """强校验 overlap 必需字段完整性，以及 overlap 区间与 holdout 顶层区间双向一致。"""
+    ok = True
+    required_bools = (
+        "independent_runs",
+        "same_source_stream",
+        "overlap_detected",
+        "leakage_detected",
+    )
+    for bkey in required_bools:
+        if not isinstance(ov.get(bkey), bool):
+            ok = fail_check(
+                checks, mismatches, f"{prefix}.overlap.{bkey}", "gate", f"overlap.{bkey} 非布尔。"
+            )
+    scope = ov.get("overlap_scope")
+    if not isinstance(scope, str) or scope not in VALID_OVERLAP_SCOPES:
+        ok = fail_check(
+            checks, mismatches, f"{prefix}.overlap.scope", "gate", f"overlap_scope 非法：{scope!r}"
+        )
+    summary = ov.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        ok = fail_check(
+            checks, mismatches, f"{prefix}.overlap.summary", "gate", "overlap.summary 缺失或为空。"
+        )
+    raw_reasons = ov.get("reasons")
+    if not isinstance(raw_reasons, Sequence) or isinstance(raw_reasons, (str, bytes)):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.reasons",
+            "gate",
+            "overlap.reasons 缺失或非列表。",
+        )
+        reasons_set: set[str] = set()
+    else:
+        reasons_set = {str(r) for r in raw_reasons if str(r).strip()}
+
+    hv_fit = _parse_interval(hv.get("fit_time_range"))
+    hv_val = _parse_interval(hv.get("validation_time_range"))
+    ov_fit = _parse_interval(ov.get("fit_time_range"))
+    ov_val = _parse_interval(ov.get("validation_time_range"))
+    ov_fit_span = _parse_interval(ov.get("fit_effective_span"))
+    ov_val_span = _parse_interval(ov.get("validation_effective_span"))
+
+    if not _intervals_close(ov_fit, hv_fit, tol):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.fit_time_range",
+            "gate",
+            f"overlap.fit_time_range ({ov_fit}) 与 holdout.fit_time_range ({hv_fit}) 不一致。",
+        )
+    if not _intervals_close(ov_val, hv_val, tol):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.validation_time_range",
+            "gate",
+            f"overlap.validation_time_range ({ov_val}) 与 holdout.validation_time_range "
+            f"({hv_val}) 不一致。",
+        )
+    if (hv_fit is not None and ov_fit_span is None) or (
+        hv_val is not None and ov_val_span is None
+    ):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.effective_spans",
+            "gate",
+            "overlap 缺少与非空区间对应的 fit_effective_span 或 validation_effective_span。",
+        )
+    raw_interval = ov.get("overlap_interval")
+    if raw_interval is not None and _parse_interval(raw_interval) is None:
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.interval_format",
+            "gate",
+            f"overlap.overlap_interval 格式非法：{raw_interval!r}。",
+        )
+    return (ok, reasons_set, ov_fit_span, ov_val_span)
+
+
+def _verify_fit_session_sync(
+    hv: Mapping[str, Any],
+    primary: Mapping[str, Any],
+    prefix: str,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对 holdout.fit_session 与主拟合块 session 的关键标识字段一致。"""
+    hv_fs = hv.get("fit_session")
+    pri_s = primary.get("session")
+    if not isinstance(hv_fs, Mapping) or not isinstance(pri_s, Mapping):
+        return True
+    ok = True
+    for skey in ("session_id", "source_id", "source_kind"):
+        if hv_fs.get(skey) != pri_s.get(skey):
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.fit_session.{skey}",
+                "gate",
+                f"holdout.fit_session.{skey} 与主拟合块 session.{skey} 不一致。",
+            )
+    return ok
+
+
+def _verify_hv_matches_primary_fit(
+    hv: Mapping[str, Any],
+    primary: Mapping[str, Any] | None,
+    prefix: str,
+    tol: ReplayToleranceConfig,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对 holdout 顶层 fit_* 溯源字段与 primary（identification/estimation）严格一致。"""
+    if not isinstance(primary, Mapping):
+        return True
+    ok = True
+    id_pairs = (
+        ("fit_run_id", "run_id"),
+        ("fit_io_validation_id", "io_validation_id"),
+        ("fit_window_snapshot_id", "window_snapshot_id"),
+        ("fit_dataset_id", "dataset_id"),
+        ("fit_source_ref", "source_ref"),
+    )
+    for hv_key, pri_key in id_pairs:
+        if hv.get(hv_key) != primary.get(pri_key):
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"{prefix}.overlap.{hv_key}_sync",
+                "gate",
+                f"holdout.{hv_key} ({hv.get(hv_key)!r}) 与主拟合块 {pri_key} "
+                f"({primary.get(pri_key)!r}) 不一致。",
+            )
+    hv_fit_r = _parse_interval(hv.get("fit_time_range"))
+    pri_r = _parse_interval(primary.get("time_range"))
+    if not _intervals_close(hv_fit_r, pri_r, tol):
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.primary_fit_range",
+            "gate",
+            f"holdout.fit_time_range ({hv_fit_r}) 与主拟合块 time_range ({pri_r}) 不一致。",
+        )
+    return _verify_fit_session_sync(hv, primary, prefix, checks, mismatches) and ok
+
+
+def _infer_same_stream_and_overlap(
+    hv: Mapping[str, Any],
+    ov_fit_span: tuple[float, float] | None,
+    ov_val_span: tuple[float, float] | None,
+) -> tuple[bool, bool, bool]:
+    """直接从 holdout 顶层溯源与区间独立推导 (independent_runs, same_stream, inferred_overlap)。"""
+    fit_run = hv.get("fit_run_id")
+    val_run = hv.get("run_id")
+    indep_runs = (fit_run != val_run) if (fit_run is not None and val_run is not None) else True
+    same_io = (
+        hv.get("fit_io_validation_id") is not None
+        and hv.get("fit_io_validation_id") == hv.get("validation_io_id")
+    )
+    same_win = (
+        hv.get("fit_window_snapshot_id") is not None
+        and hv.get("fit_window_snapshot_id") == hv.get("validation_window_snapshot_id")
+    )
+    fit_ds = hv.get("fit_dataset_id")
+    val_ds = hv.get("validation_dataset_id")
+    same_ds = fit_ds is not None and val_ds is not None and fit_ds == val_ds
+
+    fs = hv.get("fit_session") if isinstance(hv.get("fit_session"), Mapping) else {}
+    vs = hv.get("validation_session") if isinstance(hv.get("validation_session"), Mapping) else {}
+    same_sess = (
+        fs.get("session_id") is not None
+        and fs.get("session_id") == vs.get("session_id")
+        and fs.get("source_id") == vs.get("source_id")
+    )
+    both_rec = fs.get("source_kind") == "recording" and vs.get("source_kind") == "recording"
+    f_ref = str(hv.get("fit_source_ref") or "").strip()
+    v_ref = str(hv.get("validation_source_ref") or "").strip()
+    same_ref = bool(f_ref) and f_ref == v_ref and (
+        both_rec or fs.get("session_id") == vs.get("session_id")
+    )
+    same_rec_src = (
+        both_rec and fs.get("source_id") is not None and fs.get("source_id") == vs.get("source_id")
+    )
+    same_stream = (
+        same_io
+        or same_win
+        or (not indep_runs)
+        or same_ds
+        or same_sess
+        or same_ref
+        or same_rec_src
+    )
+
+    hv_fit_r = _parse_interval(hv.get("fit_time_range"))
+    hv_val_r = _parse_interval(hv.get("validation_time_range"))
+    ranges_hit = _intervals_overlap(hv_fit_r, hv_val_r) or _intervals_overlap(
+        ov_fit_span, ov_val_span
+    )
+    inferred_ov = same_io or same_win or (same_stream and ranges_hit)
+    return (indep_runs, same_stream, inferred_ov)
+
+
 def verify_holdout_overlap_consistency(
     hv: Mapping[str, Any],
     prefix: str,
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
+    *,
+    primary: Mapping[str, Any] | None = None,
+    tol: ReplayToleranceConfig | None = None,
 ) -> tuple[bool, bool]:
-    """交叉校验 overlap 布尔标志与区间/原因/范围证据自洽，返回 (校验是否通过, 是否阻断)。"""
+    """独立从顶层溯源/主拟合块与区间推导重叠和泄漏，拦截 overlap 洗白与顶层 ID 篡改。"""
+    eff_tol = tol if tol is not None else ReplayToleranceConfig()
     ov = hv.get("overlap")
-    if (
-        not isinstance(ov, Mapping)
-        or not isinstance(ov.get("overlap_detected"), bool)
-        or not isinstance(ov.get("leakage_detected"), bool)
-    ):
-        fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.overlap.missing",
-            "gate",
-            "留出验证缺少合法的 overlap（overlap_detected/leakage_detected 布尔字段）。",
-        )
+    if not isinstance(ov, Mapping):
+        fail_check(checks, mismatches, f"{prefix}.overlap.missing", "gate", "缺少 overlap 对象。")
         return (False, True)
 
-    ov_det = ov["overlap_detected"]
-    leak_det = ov["leakage_detected"]
-    ok = True
+    ok, reasons_set, ov_fit_span, ov_val_span = _validate_overlap_schema_and_ranges(
+        ov, hv, prefix, eff_tol, checks, mismatches
+    )
+    ok = _verify_hv_matches_primary_fit(hv, primary, prefix, eff_tol, checks, mismatches) and ok
+
+    indep_runs, inferred_stream, inferred_ov = _infer_same_stream_and_overlap(
+        hv, ov_fit_span, ov_val_span
+    )
+    if isinstance(ov.get("independent_runs"), bool) and ov["independent_runs"] != indep_runs:
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.independent_runs_sync",
+            "gate",
+            f"overlap.independent_runs ({ov['independent_runs']}) 与 run_id 推导 "
+            f"({indep_runs}) 不一致。",
+        )
+    if inferred_stream and ov.get("same_source_stream") is not True:
+        ok = fail_check(
+            checks,
+            mismatches,
+            f"{prefix}.overlap.same_source_stream_sync",
+            "gate",
+            "顶层溯源字段指示拟合与留出同数据源，但 overlap.same_source_stream=False。",
+        )
+
+    ov_det = ov.get("overlap_detected") is True
+    leak_det = ov.get("leakage_detected") is True
     if ov_det and not leak_det:
         ok = fail_check(
             checks,
@@ -1048,46 +1389,9 @@ def verify_holdout_overlap_consistency(
             "overlap_detected=True 时 leakage_detected 必须同步为 True。",
         )
 
-    raw_reasons = ov.get("reasons", ())
-    if not isinstance(raw_reasons, Sequence) or isinstance(raw_reasons, (str, bytes)):
-        ok = fail_check(
-            checks, mismatches, f"{prefix}.overlap.reasons_type", "gate", "overlap.reasons 非列表。"
-        )
-        reasons_set: set[str] = set()
-    else:
-        reasons_set = {str(r) for r in raw_reasons if str(r).strip()}
-
-    raw_interval = ov.get("overlap_interval")
-    parsed_ov_interval = _parse_interval(raw_interval)
-    if raw_interval is not None and parsed_ov_interval is None:
-        ok = fail_check(
-            checks,
-            mismatches,
-            f"{prefix}.overlap.interval_format",
-            "gate",
-            f"overlap.overlap_interval 格式非法：{raw_interval!r}。",
-        )
-
-    same_stream = ov.get("same_source_stream") is True
-    fit_range = _parse_interval(ov.get("fit_time_range"))
-    val_range = _parse_interval(ov.get("validation_time_range"))
-    fit_span = _parse_interval(ov.get("fit_effective_span"))
-    val_span = _parse_interval(ov.get("validation_effective_span"))
-    same_id_leak = (
-        hv.get("fit_io_validation_id") is not None
-        and hv.get("fit_io_validation_id") == hv.get("validation_io_id")
-    ) or (
-        hv.get("fit_window_snapshot_id") is not None
-        and hv.get("fit_window_snapshot_id") == hv.get("validation_window_snapshot_id")
-    )
-    inferred_ov = same_id_leak or (
-        same_stream
-        and (_intervals_overlap(fit_range, val_range) or _intervals_overlap(fit_span, val_span))
-    )
-
     scope = str(ov.get("overlap_scope") or "none")
     has_ov_evidence = (
-        raw_interval is not None
+        ov.get("overlap_interval") is not None
         or inferred_ov
         or bool(reasons_set & _OVERLAP_REASON_TOKENS)
     )
@@ -1099,7 +1403,7 @@ def verify_holdout_overlap_consistency(
             mismatches,
             f"{prefix}.overlap.contradicted",
             "gate",
-            "overlap 区间/原因证据明确指示区间重叠或同窗复用，但 overlap_detected=False。",
+            "顶层溯源/区间/原因证据指示区间重叠或同窗复用，但 overlap_detected=False。",
         )
     if has_leak_evidence and not leak_det:
         ok = fail_check(
@@ -1107,7 +1411,7 @@ def verify_holdout_overlap_consistency(
             mismatches,
             f"{prefix}.overlap.leakage_contradicted",
             "gate",
-            "overlap 区间/原因/范围证据明确指示数据泄漏，但 leakage_detected=False。",
+            "顶层溯源/区间/原因/范围证据指示数据泄漏，但 leakage_detected=False。",
         )
 
     blocked = ov_det or leak_det or has_leak_evidence
@@ -1134,6 +1438,7 @@ def verify_holdout_thresholds_and_gate(
     tol: ReplayToleranceConfig,
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
+    primary: Mapping[str, Any] | None = None,
 ) -> bool:
     """全面核验留出验证阈值、threshold_checks、overlap、dynamic_evidence 与门禁自洽性。"""
     thresholds = _validate_thresholds_schema(hv.get("thresholds"), prefix, checks, mismatches)
@@ -1147,7 +1452,9 @@ def verify_holdout_thresholds_and_gate(
         hv, expected_map, calc, prefix, tol, checks, mismatches
     )
 
-    ov_ok, overlap_blocked = verify_holdout_overlap_consistency(hv, prefix, checks, mismatches)
+    ov_ok, overlap_blocked = verify_holdout_overlap_consistency(
+        hv, prefix, checks, mismatches, primary=primary, tol=tol
+    )
     ok = ok and ov_ok
 
     dyn_ok, dyn_passed = _verify_dynamic_evidence_block(
@@ -2217,6 +2524,183 @@ def _verify_raw_tuning_entry_sync(
     return ok
 
 
+def _allowed_stages_for_strategy(strategy: object) -> frozenset[str]:
+    """根据 search_config.strategy 返回非基线候选允许的生成阶段枚举集合。"""
+    if strategy == "random_bounded":
+        return frozenset({"random_bounded", "external"})
+    if strategy == "latin_hypercube_local_refine":
+        return frozenset({"imc_anchor", "lhs_explore", "local_refine", "external"})
+    return VALID_CANDIDATE_GENERATION_STAGES - {"baseline"}
+
+
+def _verify_single_stage_value(
+    stage: object,
+    *,
+    cid: str,
+    is_baseline: bool,
+    strategy: object,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """校验单个候选的 generation_stage 属于合法枚举并与基线角色和搜索策略一致。"""
+    if not isinstance(stage, str) or stage not in VALID_CANDIDATE_GENERATION_STAGES:
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.generation_stage.enum",
+            "ranking",
+            f"候选表 {cid} generation_stage 非法或缺失：{stage!r}。",
+        )
+    if is_baseline and stage != "baseline":
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.generation_stage.baseline",
+            "ranking",
+            f"基线候选表行 generation_stage 必须为 'baseline'，实际={stage!r}。",
+        )
+    if not is_baseline and stage not in _allowed_stages_for_strategy(strategy):
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.generation_stage.strategy",
+            "ranking",
+            f"非基线候选 {cid} generation_stage={stage!r} 与搜索策略 {strategy!r} 不符。",
+        )
+    return True
+
+
+def _verify_single_order_value(
+    order: object,
+    *,
+    cid: str,
+    is_baseline: bool,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """校验单个候选的 evaluation_order 为合法整数并与基线角色及 cand-NNN 编号一致。"""
+    if isinstance(order, bool) or not isinstance(order, int) or order < 0:
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.evaluation_order.type",
+            "ranking",
+            f"候选表 {cid} evaluation_order 必须为非负整数，实际={order!r}。",
+        )
+    if is_baseline and order != 0:
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.evaluation_order.baseline",
+            "ranking",
+            f"基线行 evaluation_order 必须为 0，实际={order!r}。",
+        )
+    if not is_baseline and order < 1:
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.evaluation_order.positive",
+            "ranking",
+            f"非基线候选 {cid} evaluation_order 必须 >= 1，实际={order!r}。",
+        )
+    matched_cid = _CAND_ORDER_RE.match(cid)
+    if not is_baseline and matched_cid is not None and order != int(matched_cid.group(1)):
+        return fail_check(
+            checks,
+            mismatches,
+            f"pid.{cid}.table.evaluation_order.cid_sync",
+            "ranking",
+            f"候选 {cid} 的 evaluation_order={order} 与候选编号不符。",
+        )
+    return True
+
+
+def _verify_stage_and_order_fields(
+    row: Mapping[str, Any],
+    raw_entry: Mapping[str, Any] | None,
+    *,
+    cid: str,
+    is_baseline: bool,
+    strategy: object,
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """强校验候选表行与 pid_tuning 条目的 generation_stage 和 evaluation_order 合法性及一致性。"""
+    ok = _verify_single_stage_value(
+        row.get("generation_stage"),
+        cid=cid,
+        is_baseline=is_baseline,
+        strategy=strategy,
+        checks=checks,
+        mismatches=mismatches,
+    )
+    ok = (
+        _verify_single_order_value(
+            row.get("evaluation_order"),
+            cid=cid,
+            is_baseline=is_baseline,
+            checks=checks,
+            mismatches=mismatches,
+        )
+        and ok
+    )
+    if isinstance(raw_entry, Mapping):
+        if "generation_stage" not in raw_entry or row.get("generation_stage") != raw_entry.get(
+            "generation_stage"
+        ):
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"pid.{cid}.table.generation_stage",
+                "ranking",
+                f"候选表 {cid} generation_stage 与 pid_tuning 不一致或缺失。",
+            )
+        if "evaluation_order" not in raw_entry or row.get("evaluation_order") != raw_entry.get(
+            "evaluation_order"
+        ):
+            ok = fail_check(
+                checks,
+                mismatches,
+                f"pid.{cid}.table.evaluation_order",
+                "ranking",
+                f"候选表 {cid} evaluation_order 与 pid_tuning 不一致或缺失。",
+            )
+    return ok
+
+
+def verify_tuning_evaluation_orders(
+    raw_cands: Sequence[Any],
+    checks: list[ReportVerificationCheck],
+    mismatches: list[str],
+) -> bool:
+    """核对全部非基线候选的 evaluation_order 严格构成连续唯一序列 1..N。"""
+    orders: list[int] = []
+    for idx, item in enumerate(raw_cands):
+        if not isinstance(item, Mapping):
+            continue
+        order = item.get("evaluation_order")
+        if isinstance(order, bool) or not isinstance(order, int):
+            return fail_check(
+                checks,
+                mismatches,
+                f"pid.cand_{idx}.evaluation_order.missing",
+                "ranking",
+                f"pid_tuning.candidates[{idx}] 缺少整数 evaluation_order。",
+            )
+        orders.append(order)
+    expected = list(range(1, len(orders) + 1))
+    if sorted(orders) != expected:
+        return fail_check(
+            checks,
+            mismatches,
+            "pid.candidates.evaluation_order.sequence",
+            "ranking",
+            f"非基线候选 evaluation_order 必须唯一连续覆盖 1..{len(orders)}，"
+            f"实际={sorted(orders)}。",
+        )
+    return True
+
+
 def verify_candidate_row_extended(
     row: Mapping[str, Any],
     recomp: Any,
@@ -2224,6 +2708,8 @@ def verify_candidate_row_extended(
     tol: ReplayToleranceConfig,
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
+    *,
+    strategy: object = None,
 ) -> tuple[bool, bool]:
     """核对候选表行的扩展元数据、状态、文本说明、目标值、差值、违约与淘汰原因。"""
     cid = str(row.get("candidate_id") or "")
@@ -2320,17 +2806,19 @@ def verify_candidate_row_extended(
         and ranking_ok
     )
 
+    ranking_ok = (
+        _verify_stage_and_order_fields(
+            row,
+            raw_entry,
+            cid=cid,
+            is_baseline=bool(recomp.is_baseline),
+            strategy=strategy,
+            checks=checks,
+            mismatches=mismatches,
+        )
+        and ranking_ok
+    )
     if isinstance(raw_entry, Mapping):
-        if row.get("generation_stage") != raw_entry.get("generation_stage"):
-            ranking_ok = fail_check(
-                checks, mismatches, f"pid.{cid}.table.generation_stage", "ranking",
-                f"候选表 {cid} generation_stage 与 pid_tuning 不一致。",
-            )
-        if row.get("evaluation_order") != raw_entry.get("evaluation_order"):
-            ranking_ok = fail_check(
-                checks, mismatches, f"pid.{cid}.table.evaluation_order", "ranking",
-                f"候选表 {cid} evaluation_order 与 pid_tuning 不一致。",
-            )
         ranking_ok = (
             _verify_raw_tuning_entry_sync(raw_entry, recomp, cid, tol, checks, mismatches)
             and ranking_ok

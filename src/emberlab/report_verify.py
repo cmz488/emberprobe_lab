@@ -27,6 +27,7 @@ from emberlab._report_verify_checks import (
     verify_holdout_thresholds_and_gate,
     verify_pid_entry_grid_and_resimulate,
     verify_required_retests,
+    verify_tuning_evaluation_orders,
 )
 from emberlab.damping import evaluate_free_decay
 from emberlab.identification import FirstOrderModel, simulate_first_order_zoh
@@ -340,9 +341,10 @@ def _verify_damping_holdout(
         return _verify_missing_damping_holdout(payload, checks, mismatches)
     if not isinstance(hv, Mapping):
         return fail_check(checks, mismatches, "damping.holdout", "metrics", "holdout 格式非法。")
+    primary = payload.get("estimation") if isinstance(payload.get("estimation"), Mapping) else None
     if not isinstance(hv.get("metrics"), Mapping):
         ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
-            hv, "damping.holdout", checks, mismatches
+            hv, "damping.holdout", checks, mismatches, primary=primary, tol=tol
         )
         if hv.get("status") == "validated":
             return fail_check(
@@ -422,6 +424,7 @@ def _verify_damping_holdout(
             tol=tol,
             checks=checks,
             mismatches=mismatches,
+            primary=primary,
         )
         and ok
     )
@@ -795,9 +798,11 @@ def _verify_first_order_holdout(
         return fail_check(
             checks, mismatches, "holdout.type", "metrics", "holdout_validation 非法。"
         )
+    raw_ident = payload.get("identification")
+    primary = raw_ident if isinstance(raw_ident, Mapping) else None
     if not isinstance(hv.get("metrics"), Mapping):
         ov_ok, _ov_blocked = verify_holdout_overlap_consistency(
-            hv, "first_order.holdout", checks, mismatches
+            hv, "first_order.holdout", checks, mismatches, primary=primary, tol=tol
         )
         if hv.get("status") == "validated" or hv.get("ready_for_tuning") or ready:
             return fail_check(
@@ -880,6 +885,7 @@ def _verify_first_order_holdout(
             tol=tol,
             checks=checks,
             mismatches=mismatches,
+            primary=primary,
         )
         and ok
     )
@@ -893,6 +899,7 @@ def _compare_candidate_row(
     checks: list[ReportVerificationCheck],
     mismatches: list[str],
     raw_entry: Mapping[str, Any] | None = None,
+    strategy: object = None,
 ) -> tuple[bool, bool]:
     """比对单个候选表行的控制器参数、单位、全量指标、状态、说明与排名。"""
     cid = str(row.get("candidate_id") or "")
@@ -981,7 +988,7 @@ def _compare_candidate_row(
         )
 
     ext_m_ok, ext_r_ok = verify_candidate_row_extended(
-        row, recomp, raw_entry, tol, checks, mismatches
+        row, recomp, raw_entry, tol, checks, mismatches, strategy=strategy
     )
     return (metrics_ok and ext_m_ok, ranking_ok and ext_r_ok)
 
@@ -1313,6 +1320,10 @@ def _verify_pid_tuning_and_ranking(
         )
         return (False, False)
 
+    search_cfg = tuning.get("search_config")
+    strategy = search_cfg.get("strategy") if isinstance(search_cfg, Mapping) else None
+    ranking_ok = verify_tuning_evaluation_orders(raw_cands, checks, mismatches) and ranking_ok
+
     seen_cids: set[str] = set()
     for idx, row in enumerate(table_rows):
         if not isinstance(row, Mapping):
@@ -1332,7 +1343,13 @@ def _verify_pid_tuning_and_ranking(
             continue
         seen_cids.add(cid)
         m_ok, r_ok = _compare_candidate_row(
-            row, recomp_by_id[cid], tol, checks, mismatches, raw_entry=raw_by_id.get(cid)
+            row,
+            recomp_by_id[cid],
+            tol,
+            checks,
+            mismatches,
+            raw_entry=raw_by_id.get(cid),
+            strategy=strategy,
         )
         metrics_ok = metrics_ok and m_ok
         ranking_ok = ranking_ok and r_ok

@@ -1521,3 +1521,120 @@ def test_review_round3_five_residual_tamper_defects() -> None:
             pid_doc,
             lambda d, k=field, v=bad_val: d["candidate_table"][1].__setitem__(k, v),
         )
+
+
+def _scrub_overlap_block(doc: dict[str, object], *, rewrite_fit_ids: bool = False) -> None:
+    """将 holdout_validation.overlap 洗白为无重叠状态，可选同步改写顶层 fit_* ID。"""
+    hv = doc["holdout_validation"]
+    assert isinstance(hv, dict)
+    hv["overlap"] = {
+        "independent_runs": True,
+        "same_source_stream": False,
+        "overlap_detected": False,
+        "leakage_detected": False,
+        "overlap_scope": "none",
+        "fit_time_range": None,
+        "validation_time_range": None,
+        "fit_effective_span": None,
+        "validation_effective_span": None,
+        "overlap_interval": None,
+        "reasons": [],
+        "summary": "伪造无重叠",
+    }
+    if rewrite_fit_ids:
+        hv["fit_io_validation_id"] = "x-fit-io"
+        hv["fit_window_snapshot_id"] = "x-fit-win"
+
+
+def _weaken_origin_to_recorded(doc: dict[str, object]) -> None:
+    """将模拟报告降级标为 recorded_unverified_hardware 并同步改写 measured 层描述。"""
+    ev = doc["evidence"]
+    assert isinstance(ev, dict)
+    ev["evidence_origin"] = "recorded_unverified_hardware"
+    ev["layer_descriptions"]["measured"] = (
+        "录制数据观测序列（尚未附真机采集证明，不得标为已真机实测）。"
+    )
+
+
+def test_review_round4_overlap_scrub_tandem_and_origin_defects() -> None:
+    """回归覆盖第四轮独立复审全部 4 组缺口：overlap 洗白、双改/双删、模拟降级与空壳补测。"""
+    ident, validation, tuning = _build_sample_thermal_chain(budget=8)
+    pid_doc = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning
+    ).to_dict()
+    damp_doc = emberlab.build_damping_report(_build_sample_damping_estimation()).to_dict()
+    assert emberlab.verify_first_order_pid_report(pid_doc).passed is True
+    assert emberlab.verify_damping_report(damp_doc).passed is True
+
+    # 1) 同运行与跨运行同数据源重叠报告洗白 overlap 块（含同步改顶层 ID）必须拦截。
+    cmap = _thermal_channel_map()
+    fit_ds = emberlab.load_recording(emberlab.sample_thermal_step_fit_recording_path())
+    fit_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r4-fit")
+    fit_io = fit_run.validate_io(
+        fit_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    ov_ident = fit_run.identify_first_order(fit_io)
+    thresh = emberlab.ValidationThresholds(
+        max_rmse=0.6, max_abs_bias=0.25, unit="degC", source="preregistered://ov-r4"
+    )
+    same_run_doc = emberlab.build_first_order_pid_report(
+        ov_ident, holdout_validation=fit_run.validate_model(ov_ident, fit_io, thresholds=thresh)
+    ).to_dict()
+    assert emberlab.verify_first_order_pid_report(same_run_doc).passed is True
+    _assert_pid_mutation_rejected(same_run_doc, lambda d: _scrub_overlap_block(d))
+    _assert_pid_mutation_rejected(
+        same_run_doc, lambda d: _scrub_overlap_block(d, rewrite_fit_ids=True)
+    )
+
+    cross_run = emberlab.create_run(emberlab.RecordingSource(fit_ds), name="ov-r4-cross")
+    cross_io = cross_run.validate_io(
+        cross_run.freeze_window(),
+        input_channel="heater_pwm_ccr",
+        output_channel="block_temp_adc",
+        channel_map=cmap,
+        loop_mode="open_loop",
+    )
+    cross_doc = emberlab.build_first_order_pid_report(
+        ov_ident, holdout_validation=cross_run.validate_model(ov_ident, cross_io, thresholds=thresh)
+    ).to_dict()
+    assert emberlab.verify_first_order_pid_report(cross_doc).passed is True
+    _assert_pid_mutation_rejected(cross_doc, lambda d: _scrub_overlap_block(d))
+    _assert_pid_mutation_rejected(
+        cross_doc, lambda d: _scrub_overlap_block(d, rewrite_fit_ids=True)
+    )
+
+    # 2) candidate_table 与 pid_tuning 同步双改或双删 generation_stage / evaluation_order 必须拦截。
+    def _tandem_set(d: dict[str, object], key: str, val: object) -> None:
+        d["candidate_table"][1][key] = val  # type: ignore[index]
+        d["pid_tuning"]["candidates"][0][key] = val  # type: ignore[index]
+
+    def _tandem_del(d: dict[str, object], key: str) -> None:
+        d["candidate_table"][1].pop(key, None)  # type: ignore[index]
+        d["pid_tuning"]["candidates"][0].pop(key, None)  # type: ignore[index]
+
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _tandem_set(d, "generation_stage", "forged"))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _tandem_set(d, "generation_stage", "baseline"))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _tandem_set(d, "evaluation_order", 999))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _tandem_del(d, "generation_stage"))
+    _assert_pid_mutation_rejected(pid_doc, lambda d: _tandem_del(d, "evaluation_order"))
+
+    # 3) 模拟源降级标为 recorded_unverified_hardware（即使同步改 layer_descriptions）必须拦截。
+    _assert_pid_mutation_rejected(pid_doc, _weaken_origin_to_recorded)
+    damp_weak = json.loads(json.dumps(damp_doc))
+    _weaken_origin_to_recorded(damp_weak)
+    assert emberlab.verify_damping_report(damp_weak).passed is False
+
+    # 4) 空壳补测说明与空壳 unverified_evidence 必须拦截。
+    def _empty_retest_shell(d: dict[str, object]) -> None:
+        d["retest_requirements"][0]["category"] = ""  # type: ignore[index]
+        d["retest_requirements"][0]["reason"] = ""  # type: ignore[index]
+        d["retest_requirements"][0]["suggested_action"] = ""  # type: ignore[index]
+
+    _assert_pid_mutation_rejected(pid_doc, _empty_retest_shell)
+    _assert_pid_mutation_rejected(
+        pid_doc, lambda d: d["evidence"].__setitem__("unverified_evidence", ["x"])
+    )
