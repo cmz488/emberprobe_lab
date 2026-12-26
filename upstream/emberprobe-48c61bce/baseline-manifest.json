@@ -1,0 +1,21 @@
+{
+  "upstream_repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+  "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+  "package_version": "0.9.7",
+  "files_sha256": {
+    "LICENSE": "1e85031cc4904ebfa17f4e731314e65a5fc0d7d851066c2d97696f44bc87a167",
+    "package.json": "9e691c93f2da1522be831af13a0ac275a1151de7c871bcf09b81a02fce0e964a",
+    "scripts/test-groups.js": "4fdb82d022fe7302d0dbf1c4789fdf7bcade663b26046d5b0e0e63528aeb3d77",
+    "src/agentBridge.js": "87991b5665fd784399b90678062f27b90062d64c20e35914224f7aa450af8706",
+    "src/composition.js": "850dcdb0c40a5c832dc0ea898f672764cbd35259ea4c1d56ed9d0a64dce21521",
+    "src/mainViewProvider.js": "c40fe49ba0fe2e309a6de797af77395eaf521c75f059e216a639ae7e4b4d73ca",
+    "src/services/agentRoutes.js": "7c5b78a4460cf7166f157a9b0b3488dfd166676ca4d99196fcbb65aa80c08cf4",
+    "src/services/agentService.js": "68a49e7db802945ce0b746057261c944e10a9baa00ec82f6dadb957f3e16906c",
+    "src/services/batchedFrameDelivery.js": "7fce74ffa1ec5a56e3f45a2b1b80adb46721061c6465cf0697cfac2b35ce65f4",
+    "src/services/chartHistoryFeed.js": "4bbc0b3fff52a569818f8a3a8fb40807ab03db3200a88138ee32dfb72798ae6e",
+    "src/services/elfViewController.js": "7101d5c1f8afa03065e03baeec3f4f68d6c04b951fba58fb6d818fda1981f873",
+    "src/services/liveWatchController.js": "e7d68964dfa545055bfd5e80edc6d86e31984cc4ba1e026d59f4b0870ae12891",
+    "src/services/samplingSessionLauncher.js": "76411867e38c1053daa99b31e2112d128578b373dd624f8dc8b1317ffbf724d6",
+    "test/agent-routes.test.js": "dac2cf7737b09a00a0c1f91c164057aef8ebbc551ce92459a5dfa2d90b0f0ca9"
+  }
+}

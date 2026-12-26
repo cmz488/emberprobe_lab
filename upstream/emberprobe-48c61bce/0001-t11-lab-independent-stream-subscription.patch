@@ -1,0 +1,2056 @@
+--- a/scripts/test-groups.js
++++ b/scripts/test-groups.js
+@@ -82,6 +82,7 @@
+         "java-properties.test.js",
+         "jlink-driver-choice.test.js",
+         "jlink-probe-ready.test.js",
++        "lab-stream-service.test.js",
+         "large-object-read-budget.test.js",
+         "layered-sampling.test.js",
+         "layout-expansion-host.test.js",
+--- a/src/composition.js
++++ b/src/composition.js
+@@ -30,6 +30,7 @@
+ const { AgentFlashService } = require("./services/agentFlashService");
+ const { FaultService } = require("./services/faultService");
+ const { AgentService } = require("./services/agentService");
++const { LabStreamService } = require("./services/labStreamService");
+ const { AgentPermissions } = require("./services/agentPermissions");
+ const { createAgentRoutes } = require("./services/agentRoutes");
+ const { ElfService } = require("./services/elfService");
+@@ -663,6 +664,7 @@
+             flashAuthorization,
+             nativeFlash
+         }),
++        labStreamService: new LabStreamService(host),
+         backendRegistry,
+         backendRouter,
+         runtimeSampleHold: new RuntimeSampleHold(),
+--- a/src/mainViewProvider.js
++++ b/src/mainViewProvider.js
+@@ -222,6 +222,7 @@
+         this._agentFlashService = services.agentFlashService;
+         this._bridgeRegistry = services.bridgeRegistry;
+         this._agentService = services.agentService;
++        this._labStreamService = services.labStreamService;
+         this._mcpRegistration = services.mcpRegistration;
+         this._legacySkillsCleanup = services.legacySkillsCleanup;
+         this._latestSidebarSamples = this._liveWatchService.latestSidebarSamples;
+@@ -637,6 +638,7 @@
+         this._sampling.flushSidebarSamples(true);
+         this._webviewView?.webview.postMessage({ type: "debugSessionChanged", sessionId });
+         this._historyFeed?.resetSessionTimestamps?.();
++        this._labStreamService?.notifySessionChanged?.("debug_session_changed");
+         for (const entry of this._livePanels?.values() || []) {
+             entry.latestSamples?.clear();
+             if (entry._batchTimer) clearTimeout(entry._batchTimer);
+@@ -1207,6 +1209,7 @@
+             // new OpenOCD process after sampling and debugging have already been stopped.
+             this._probeCoordinator?.close();
+             this._agentService?.close();
++            this._labStreamService?.dispose?.();
+             await this._agentService?.stop().catch(() => {});
+             this._agentOps._cancelSharedSamples();
+             const agentStopped = this._agentOps.stopReadIfRunning();
+--- a/src/services/agentRoutes.js
++++ b/src/services/agentRoutes.js
+@@ -15,6 +15,7 @@
+     "variables.write": "variables",
+     "variables.read": "variables",
+     "variables.sample": "sampling",
++    "lab.subscribe": "sampling",
+     "chip.read": "chip",
+     "target.control": "targetControl",
+     "fault.read": "fault",
+@@ -207,6 +208,11 @@
+         "sampling.configure": (params) => host._sampling.configure(params),
+         "sampling.start": (params) => host._agentOps.controlSampling("start", params),
+         "sampling.stop": (params) => host._agentOps.controlSampling("stop", params),
++        // Lab 独立订阅与增量读取路由，复用既有 Bridge 鉴权与采样管理。
++        "lab.subscribe": (params) => host._labStreamService.subscribe(params || {}),
++        "lab.pull": (params, context) => host._labStreamService.pull(params || {}, context),
++        "lab.history.query": (params) => host._labStreamService.historyQuery(params || {}),
++        "lab.unsubscribe": (params) => host._labStreamService.unsubscribe(params || {}),
+         "rtt.status": (params) => rtt.status(params),
+         "rtt.configure": (params) => rtt.configure(params),
+         "rtt.record": (params) => rtt.record(params),
+--- a/src/services/batchedFrameDelivery.js
++++ b/src/services/batchedFrameDelivery.js
+@@ -12,8 +12,25 @@
+  * @param {Array<{ t: number, samples: any[] }>} frames
+  * @param {{ graphNames?: Iterable<string>, sidebarNames?: Iterable<string> }} [consumers]
+  */
++function deliverLabFrames(controller, frames) {
++    try {
++        controller.host._labStreamService?.onRawSampleFrames?.(frames);
++    } catch {
++        // 独立消费者异常不得阻塞原有图表、侧栏与归档采样链路。
++    }
++}
++
++function deliverLabSamples(controller, samples, t) {
++    try {
++        controller.host._labStreamService?.onRawSamples?.(samples, t);
++    } catch {
++        // 独立消费者异常不得阻塞原有图表、侧栏与归档采样链路。
++    }
++}
++
+ function deliverRawSampleFrames(controller, frames, consumers) {
+     if (!Array.isArray(frames) || !frames.length) return;
++    deliverLabFrames(controller, frames);
+     const types = controller.cachedConsumerTypes();
+     const graphNames = consumers && new Set(consumers.graphNames);
+     const sidebarNames = consumers && new Set(consumers.sidebarNames);
+@@ -187,6 +204,7 @@
+     // Every source (managed sampling, worker, paused DAP reads) passes the same hold, so a runtime
+     // object keeps its last consistent tree through transient misses (see runtimeSampleHold.js).
+     samples = (controller.host._runtimeSampleHold ||= new RuntimeSampleHold()).apply(samples, t);
++    deliverLabSamples(controller, samples, t);
+     let maxSampleT = -Infinity;
+     for (const sample of samples) {
+         const sampleT = sample.t ?? t;
+--- a/src/services/chartHistoryFeed.js
++++ b/src/services/chartHistoryFeed.js
+@@ -81,6 +81,7 @@
+         this.discardAppend(entry);
+         entry.historyClearedAt = cutoff;
+         entry.historyRevision = revision;
++        this.host._labStreamService?.notifyHistoryCleared?.({ clearedAtHostMs: this.clock.now() });
+         if (entry.historyItems) {
+             entry.historyItems = entry.historyItems.map(({ historyFromMs: _from, ...item }) => item);
+             this.itemsByScope.set(scope, entry.historyItems);
+--- a/src/services/elfViewController.js
++++ b/src/services/elfViewController.js
+@@ -207,6 +207,7 @@
+             .filter((entry) => entry.ready)
+             .map((entry) => entry.post);
+         if (phase === "metadata") {
++            this.host._labStreamService?.notifyElfChanged?.(result?.elf?.sha256 || null);
+             this.host._watchLists.invalidate();
+             sidebarPost({
+                 type: "availableVariablesReset",
+--- /dev/null
++++ b/src/services/labStreamService.js
+@@ -0,0 +1,1059 @@
++"use strict";
++
++const crypto = require("crypto");
++const path = require("path");
++const elfSymbols = require("../elfSymbols");
++const { SYSTEM_CLOCK } = require("../samplingClock");
++
++const CLOCK_SOURCE = "host_monotonic_aligned";
++const TIME_SOURCE_ROLE = "host_received";
++const TIME_UNIT = "ms";
++
++const DEFAULT_MAX_SUBSCRIPTIONS = 8;
++const DEFAULT_MAX_CHANNELS = 64;
++const DEFAULT_MAX_BATCHES_PER_SUB = 512;
++const DEFAULT_MAX_TIMEOUT_MS = 30000;
++const DEFAULT_TIMEOUT_MS = 1500;
++const DEFAULT_MAX_PULL_BATCHES = 8;
++const DEFAULT_MAX_PULL_SAMPLES = 1024;
++
++const FLOAT_VALUE_TYPES = new Set(["f32", "f64", "float", "float32", "float64"]);
++const CURSOR_RE = /^cur:([^:]+):([^:]+):rev(\d+):seq(\d+)$/;
++
++/**
++ * 构造带机器可读错误码的规范错误对象，沿用 Bridge errorEnvelope 字段约定。
++ * @param {string} code
++ * @param {string} message
++ * @param {Record<string, any>} [extras]
++ */
++function codedError(code, message, extras = {}) {
++    return Object.assign(new Error(message), { code, ...extras });
++}
++
++function isPlainObject(value) {
++    return value !== null && typeof value === "object" && !Array.isArray(value);
++}
++
++function formatCursor(sessionId, subscriptionId, historyRevision, seq) {
++    return `cur:${sessionId}:${subscriptionId}:rev${historyRevision}:seq${seq}`;
++}
++
++function parseCursor(cursor) {
++    if (typeof cursor !== "string") return null;
++    const match = CURSOR_RE.exec(cursor.trim());
++    if (!match) return null;
++    const rev = Number(match[3]);
++    const seq = Number(match[4]);
++    if (!Number.isSafeInteger(rev) || !Number.isSafeInteger(seq)) return null;
++    return { sessionId: match[1], subscriptionId: match[2], historyRevision: rev, seq };
++}
++
++function requirePositiveInt(value, fallback, min, max, label) {
++    if (value === undefined) return fallback;
++    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
++        throw codedError("INVALID_PARAMS", `${label} must be an integer between ${min} and ${max}`);
++    }
++    return value;
++}
++
++function normalizeChannelInput(entry) {
++    if (typeof entry === "string") {
++        const variable = entry.trim();
++        if (!variable) throw codedError("INVALID_PARAMS", "Channel variable must be a non-empty string");
++        return { variable, channelId: null, name: null, unit: null, quantity: null };
++    }
++    if (!isPlainObject(entry)) {
++        throw codedError("INVALID_PARAMS", "Each channel entry must be a string or object");
++    }
++    const variable = typeof entry.variable === "string" ? entry.variable.trim() : "";
++    if (!variable) throw codedError("INVALID_PARAMS", "Channel object requires a non-empty variable field");
++    const optStr = (field) => (typeof entry[field] === "string" && entry[field].trim() ? entry[field].trim() : null);
++    return {
++        variable,
++        channelId: optStr("channel_id"),
++        name: optStr("name"),
++        unit: optStr("unit"),
++        quantity: optStr("quantity")
++    };
++}
++
++function resolveCompositeLeaf(symbol, parsed, variable) {
++    const expanded = elfSymbols.expandedStaticLeaves(symbol, parsed);
++    if (expanded.length === 1 && !expanded[0].isReference) return expanded[0];
++    if (!symbol.isComposite || !symbol.compositeLayout) {
++        throw codedError("INVALID_VARIABLE_PATH", `Invalid member path: ${variable}`);
++    }
++    const leaves = elfSymbols.expandCompositeLeaves(symbol, symbol.compositeLayout, parsed);
++    if (leaves.length !== 1 || leaves[0].isReference) {
++        throw codedError("INVALID_VARIABLE_PATH", `Member path must resolve to a single scalar: ${variable}`);
++    }
++    return leaves[0];
++}
++
++function resolveWatchItem(variable, resolveSymbol) {
++    const parsed = elfSymbols.parseMemberPath(variable);
++    const baseName = parsed ? parsed.base : variable;
++    const symbol = resolveSymbol(baseName, variable);
++    if (parsed && parsed.segments.length) {
++        const leaf = resolveCompositeLeaf(symbol, parsed, variable);
++        return {
++            name: leaf.path,
++            address: Number(leaf.address) >>> 0,
++            size: Number(leaf.size) || elfSymbols.typeByteLength(leaf.type),
++            type: leaf.type,
++            ...(Number.isInteger(leaf.bitSize) ? { bitSize: leaf.bitSize, bitOffset: leaf.bitOffset } : {}),
++            ...(leaf.isBoolean ? { isBoolean: true } : {}),
++            ...(symbol.isComposite ? { parentName: symbol.name, parentAddress: Number(symbol.address) >>> 0 } : {})
++        };
++    }
++    if (symbol.isComposite || !symbol.watchType) {
++        throw codedError("UNSUPPORTED_VARIABLE", `Variable is not a supported scalar: ${variable}`);
++    }
++    return {
++        name: symbol.name,
++        address: Number(symbol.address) >>> 0,
++        size: Number(symbol.size) || elfSymbols.typeByteLength(symbol.watchType),
++        type: symbol.watchType,
++        ...(symbol.isBoolean ? { isBoolean: true } : {})
++    };
++}
++
++function buildWireSample(channel, decoded, sampleTime, hostReceivedAt) {
++    if (!decoded || decoded.diagnostic || decoded.value === null || decoded.value === undefined) {
++        return {
++            channel_id: channel.channelId,
++            timestamp: sampleTime,
++            value: null,
++            valid: false,
++            missing: true,
++            probe_read_at: null,
++            host_received_at: hostReceivedAt
++        };
++    }
++    const raw = decoded.value;
++    if (channel.valueType === "bool") {
++        return {
++            channel_id: channel.channelId,
++            timestamp: sampleTime,
++            value: typeof raw === "boolean" ? raw : raw !== 0,
++            valid: true,
++            missing: false,
++            probe_read_at: null,
++            host_received_at: hostReceivedAt
++        };
++    }
++    const isFloat = FLOAT_VALUE_TYPES.has(channel.valueType);
++    const valueOk =
++        typeof raw === "number" && (isFloat ? Number.isFinite(raw) : Number.isSafeInteger(raw));
++    return {
++        channel_id: channel.channelId,
++        timestamp: sampleTime,
++        value: valueOk ? (Object.is(raw, -0) ? 0 : raw) : null,
++        valid: valueOk,
++        missing: false,
++        probe_read_at: null,
++        host_received_at: hostReceivedAt
++    };
++}
++
++function extractParentMemberSample(rawMap, watchItem, t) {
++    if (!watchItem.parentName) return null;
++    const parent = rawMap.get(watchItem.parentName);
++    if (!parent) return null;
++    const offset = watchItem.address - watchItem.parentAddress;
++    const width = Number.isInteger(watchItem.bitSize)
++        ? Math.ceil((Number(watchItem.bitOffset) + watchItem.bitSize) / 8)
++        : elfSymbols.typeByteLength(watchItem.type);
++    const hasBytes = parent.bytes && offset >= 0 && offset + width <= parent.bytes.length;
++    return {
++        name: watchItem.name,
++        t: Number.isFinite(parent.t) ? parent.t : t,
++        diagnostic: parent.diagnostic,
++        bytes: hasBytes ? parent.bytes.slice(offset, offset + width) : null
++    };
++}
++
++function sliceBatchesForPull(batches, requestedSeq, maxBatches, maxSamples) {
++    const selected = [];
++    let sampleTotal = 0;
++    let remaining = 0;
++    for (const batch of batches) {
++        if (batch.batch_seq <= requestedSeq) continue;
++        const exceedsBatch = selected.length >= maxBatches;
++        const exceedsSamples = selected.length > 0 && sampleTotal + batch.samples.length > maxSamples;
++        if (exceedsBatch || exceedsSamples) {
++            remaining++;
++            continue;
++        }
++        selected.push(batch);
++        sampleTotal += batch.samples.length;
++    }
++    return { selected, hasMore: remaining > 0 };
++}
++
++function filterHistoryBatch(batch, channelFilter, startTime, endTime) {
++    const samples = batch.samples.filter((sample) => {
++        if (channelFilter && !channelFilter.has(sample.channel_id)) return false;
++        if (startTime !== null && sample.timestamp < startTime) return false;
++        if (endTime !== null && sample.timestamp > endTime) return false;
++        return true;
++    });
++    if (!samples.length) return null;
++    return { ...batch, samples };
++}
++
++/**
++ * 面向 EmberProbe Lab 的独立订阅与增量拉取服务。
++ * 独立于 Live Watch 面板显隐与关闭，复用现有采样计划与原始样本解码链路，
++ * 通过有界每订阅环形缓冲实现慢消费者隔离，不阻塞上游原有采样。
++ */
++class LabStreamService {
++    /**
++     * @param {any} host MainViewProvider 实例
++     * @param {{
++     *   clock?: typeof SYSTEM_CLOCK,
++     *   maxSubscriptions?: number,
++     *   maxChannelsPerSubscription?: number,
++     *   maxBatchesPerSubscription?: number,
++     *   maxTimeoutMs?: number,
++     *   defaultTimeoutMs?: number
++     * }} [options]
++     */
++    constructor(host, options = {}) {
++        this.host = host;
++        this.clock = options.clock || SYSTEM_CLOCK;
++        this.maxSubscriptions = options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS;
++        this.maxChannelsPerSubscription = options.maxChannelsPerSubscription ?? DEFAULT_MAX_CHANNELS;
++        this.maxBatchesPerSubscription = options.maxBatchesPerSubscription ?? DEFAULT_MAX_BATCHES_PER_SUB;
++        this.maxTimeoutMs = options.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS;
++        this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
++
++        this.sessionGeneration = 1;
++        this.sessionId = "sess-live-1";
++        this.historyRevision = 0;
++        this.sessionActive = false;
++        this.hasPriorRun = false;
++        this.currentElfSha256 = null;
++        this.observedSinceByName = new Map();
++        this.subscriptionCounter = 0;
++        /** @type {Map<string, any>} */
++        this.subscriptions = new Map();
++    }
++
++    _workspaceSourceId() {
++        const folder = this.host._commandContext?.().cwd || this.host._agentService?.folders?.()?.[0] || "workspace";
++        return `emberprobe://workspace/${path.basename(folder) || "default"}`;
++    }
++
++    _firmwareIdentity() {
++        const elf = this.host._elfService?.cache?.elf;
++        if (!elf?.path && !elf?.sha256) return null;
++        const name = elf.path ? path.basename(elf.path) : "firmware.elf";
++        const digest = typeof elf.sha256 === "string" ? elf.sha256.slice(0, 12) : "";
++        return digest ? `${name}@${digest}` : name;
++    }
++
++    _isChannelVisibleInChart(rawName) {
++        for (const entry of this.host._livePanels?.values?.() || []) {
++            if (entry.disposed) continue;
++            const watched = this.host._scalarWatchList?.(entry.watchKey) || [];
++            const inChart = watched.some((item) => item?.name === rawName);
++            const hidden = this.host._curveVisibility?.(entry.watchKey)?.[rawName] === true;
++            if (inChart && !hidden) return true;
++        }
++        return false;
++    }
++
++    _expectedIntervalMs() {
++        const sampling = this.host._sampling;
++        if (!sampling || sampling.unlimitedEnabled?.()) return null;
++        const interval = sampling.intervalMs;
++        return typeof interval === "number" && Number.isFinite(interval) && interval > 0 ? interval : null;
++    }
++
++    _validateSubscribeParams(params) {
++        if (!isPlainObject(params)) {
++            throw codedError("INVALID_PARAMS", "lab.subscribe expects an object");
++        }
++        if (params.independent_of_chart_ui !== true) {
++            throw codedError(
++                "CHART_DEPENDENT_SUBSCRIPTION_REJECTED",
++                "Lab subscriptions must explicitly declare independent_of_chart_ui=true"
++            );
++        }
++        const consumerId = typeof params.consumer_id === "string" ? params.consumer_id.trim() : "";
++        if (!consumerId) {
++            throw codedError("INVALID_PARAMS", "consumer_id must be a non-empty string");
++        }
++        const startPosition = params.start_position === undefined ? "latest" : params.start_position;
++        if (startPosition !== "latest" && startPosition !== "earliest") {
++            throw codedError("INVALID_PARAMS", "start_position must be latest or earliest");
++        }
++        if (!Array.isArray(params.channels) || !params.channels.length) {
++            throw codedError("NO_VARIABLES", "channels must be a non-empty array");
++        }
++        return { consumerId, startPosition, rawChannels: params.channels };
++    }
++
++    _assertCapacity(consumerId, channelCount) {
++        const activeCount = this.subscriptions.size;
++        if (activeCount < this.maxSubscriptions && channelCount <= this.maxChannelsPerSubscription) return;
++        throw codedError("SUBSCRIPTION_CAPACITY_EXCEEDED", "Active Lab subscription capacity limit reached", {
++            category: "resource_conflict",
++            stage: "subscribe",
++            retryable: true,
++            details: {
++                session_id: this.sessionId,
++                consumer_id: consumerId,
++                clock_source: CLOCK_SOURCE,
++                time_source_role: TIME_SOURCE_ROLE,
++                time_unit: TIME_UNIT,
++                max_subscriptions: this.maxSubscriptions,
++                active_subscriptions: activeCount,
++                max_channels_per_subscription: this.maxChannelsPerSubscription,
++                requested_channels: channelCount
++            }
++        });
++    }
++
++    _resolveSingleChannel(entry, resolveSymbol, symbols, seenChannelIds) {
++        const normalized = normalizeChannelInput(entry);
++        try {
++            const watchItem = resolveWatchItem(normalized.variable, resolveSymbol);
++            const channelId = normalized.channelId || watchItem.name;
++            if (seenChannelIds.has(channelId)) {
++                throw codedError("DUPLICATE_VARIABLE", `Duplicate channel_id in subscription: ${channelId}`);
++            }
++            seenChannelIds.add(channelId);
++            const displayName =
++                normalized.name || this.host._variableDisplayName?.(watchItem, symbols) || watchItem.name;
++            return {
++                accepted: {
++                    channelId,
++                    name: displayName,
++                    variable: normalized.variable,
++                    rawName: watchItem.name,
++                    valueType: watchItem.isBoolean ? "bool" : watchItem.type,
++                    unit: normalized.unit,
++                    quantity: normalized.quantity,
++                    watchItem
++                }
++            };
++        } catch (error) {
++            if (!error?.code) throw error;
++            return {
++                error,
++                rejected: { variable: normalized.variable, code: error.code, reason: error.message }
++            };
++        }
++    }
++
++    _resolveChannels(rawChannels) {
++        const elfResult = this.host.readElfSymbols();
++        const symbols = elfResult.symbols || [];
++        const resolveSymbol = elfSymbols.createSymbolResolver(symbols);
++        const accepted = [];
++        const rejected = [];
++        const seenChannelIds = new Set();
++        let firstError = null;
++        for (const entry of rawChannels) {
++            const outcome = this._resolveSingleChannel(entry, resolveSymbol, symbols, seenChannelIds);
++            if (outcome.accepted) {
++                accepted.push(outcome.accepted);
++                continue;
++            }
++            if (!firstError) firstError = outcome.error;
++            rejected.push(outcome.rejected);
++        }
++        if (!accepted.length) {
++            const failure = firstError || codedError("NO_VARIABLES", "No resolvable channels in subscription");
++            failure.details = { ...(failure.details || {}), rejected_channels: rejected };
++            throw failure;
++        }
++        return { elfResult, accepted, rejected };
++    }
++
++    /**
++     * 创建独立数据订阅，不修改 Live Watch 图表列表或可见性布局。
++     * @param {Record<string, any>} params
++     */
++    async subscribe(params = {}) {
++        const { consumerId, startPosition, rawChannels } = this._validateSubscribeParams(params);
++        this._assertCapacity(consumerId, rawChannels.length);
++        const { elfResult, accepted, rejected } = this._resolveChannels(rawChannels);
++
++        const elfSha = elfResult?.elf?.sha256 || null;
++        if (elfSha && !this.currentElfSha256) this.currentElfSha256 = elfSha;
++
++        const subscriptionId = `sub-lab-${String(++this.subscriptionCounter).padStart(4, "0")}-${crypto
++            .randomBytes(3)
++            .toString("hex")}`;
++        const initialCursor = formatCursor(this.sessionId, subscriptionId, this.historyRevision, 0);
++        const typeMap = new Map();
++        const channelsByRawName = new Map();
++        for (const ch of accepted) {
++            if (!typeMap.has(ch.rawName)) typeMap.set(ch.rawName, ch.watchItem);
++            const bucket = channelsByRawName.get(ch.rawName) || [];
++            bucket.push(ch);
++            channelsByRawName.set(ch.rawName, bucket);
++        }
++        const sub = {
++            subscriptionId,
++            consumerId,
++            startPosition,
++            sessionId: this.sessionId,
++            historyRevision: this.historyRevision,
++            clockSource: CLOCK_SOURCE,
++            timeSourceRole: TIME_SOURCE_ROLE,
++            timeUnit: TIME_UNIT,
++            initialCursor,
++            lastSeq: 0,
++            evictedCount: 0,
++            batches: [],
++            channels: accepted,
++            typeMap,
++            channelsByRawName,
++            latestSamples: new Map(),
++            pendingGapReason: null,
++            ended: false,
++            endReason: null,
++            historyCleared: false,
++            clearedAtHostMs: null,
++            clearedToRevision: null,
++            sessionChanged: false,
++            changedToSessionId: null,
++            sessionChangeReason: null,
++            waiters: new Set()
++        };
++        this.subscriptions.set(subscriptionId, sub);
++        try {
++            await this._syncSamplingPlanOnSubscribe();
++        } catch (error) {
++            this._rollbackFailedSubscribe(subscriptionId, sub);
++            throw error;
++        }
++
++        const expectedInterval = this._expectedIntervalMs();
++        const isRunning = Boolean(this.host._sampling?.running || this.host._sampling?.session || this.sessionActive);
++        return {
++            interface_status: "proposed",
++            subscription_id: subscriptionId,
++            consumer_id: consumerId,
++            history_revision: sub.historyRevision,
++            initial_cursor: initialCursor,
++            independent_of_chart_ui: true,
++            session: {
++                session_id: sub.sessionId,
++                source_id: this._workspaceSourceId(),
++                source_kind: "bridge_live",
++                version: "1",
++                clock_source: CLOCK_SOURCE,
++                time_source_role: TIME_SOURCE_ROLE,
++                time_unit: TIME_UNIT,
++                status: isRunning ? "active" : "idle",
++                firmware: this._firmwareIdentity(),
++                boundaries: []
++            },
++            channels: accepted.map((ch) => ({
++                channel_id: ch.channelId,
++                name: ch.name,
++                variable: ch.variable,
++                value_type: ch.valueType,
++                unit: ch.unit,
++                quantity: ch.quantity,
++                observed_since: this.observedSinceByName.get(ch.rawName) ?? null,
++                expected_interval: expectedInterval,
++                chart_visible: this._isChannelVisibleInChart(ch.rawName),
++                available: true
++            })),
++            rejected_channels: rejected
++        };
++    }
++
++    async _syncSamplingPlanOnSubscribe() {
++        const sampling = this.host._sampling;
++        if (!sampling) return;
++        sampling.invalidateConsumerTypes?.();
++        if (sampling.session || this.host._debugBridge?.hasSession) {
++            await sampling.refreshSamplingPlan?.();
++        }
++    }
++
++    _applyCurrentPlanBestEffort(sampling) {
++        if (!sampling.session || sampling.closing || sampling.exitUnconfirmed || sampling.session.stopped) return;
++        try {
++            sampling.applySamplingPlan?.(sampling.session, sampling.activeReadPlan?.() || []);
++        } catch {
++            // 回滚阶段仅恢复剩余消费者的采样计划，保留主错误向上抛出。
++        }
++    }
++
++    _syncPlanAfterInvalidation() {
++        const sampling = this.host._sampling;
++        if (!sampling) return;
++        sampling.invalidateConsumerTypes?.();
++        this._applyCurrentPlanBestEffort(sampling);
++    }
++
++    _rollbackFailedSubscribe(subscriptionId, sub) {
++        this.subscriptions.delete(subscriptionId);
++        this._wakeWaiters(sub);
++        sub.batches = [];
++        const sampling = this.host._sampling;
++        if (!sampling) return;
++        sampling.invalidateConsumerTypes?.();
++        this._applyCurrentPlanBestEffort(sampling);
++    }
++
++    _collectSubWatchItems(sub, byName) {
++        for (const ch of sub.channels) {
++            if (!byName.has(ch.rawName)) byName.set(ch.rawName, ch.watchItem);
++        }
++    }
++
++    /**
++     * 汇总所有活跃独立订阅的监视项，供 LiveWatchController 合并进统一采样读取计划。
++     */
++    watchItems() {
++        const byName = new Map();
++        for (const sub of this.subscriptions.values()) {
++            if (sub.ended || sub.historyCleared || sub.sessionChanged) continue;
++            this._collectSubWatchItems(sub, byName);
++        }
++        return [...byName.values()];
++    }
++
++    _assertSubscriptionStateForRead(sub, requestedCursor) {
++        if (sub.historyCleared) {
++            throw codedError(
++                "HISTORY_CLEARED",
++                "Sampling history was cleared and previous cursors are no longer valid",
++                {
++                    category: "sampling_stream",
++                    stage: "pull",
++                    retryable: false,
++                    details: {
++                        session_id: sub.sessionId,
++                        subscription_id: sub.subscriptionId,
++                        requested_cursor: requestedCursor,
++                        previous_history_revision: sub.historyRevision,
++                        current_history_revision: sub.clearedToRevision ?? this.historyRevision,
++                        clock_source: sub.clockSource,
++                        time_source_role: sub.timeSourceRole,
++                        time_unit: sub.timeUnit,
++                        cleared_at_host_ms: sub.clearedAtHostMs,
++                        missing_sample_count: null
++                    }
++                }
++            );
++        }
++        if (sub.sessionChanged) {
++            throw codedError(
++                "SESSION_CHANGED",
++                "Active sampling session changed; confirm before resuming on the new session",
++                {
++                    category: "sampling_stream",
++                    stage: "pull",
++                    retryable: false,
++                    details: {
++                        session_id: sub.sessionId,
++                        current_session_id: sub.changedToSessionId || this.sessionId,
++                        subscription_id: sub.subscriptionId,
++                        requested_cursor: requestedCursor,
++                        clock_source: sub.clockSource,
++                        time_source_role: sub.timeSourceRole,
++                        time_unit: sub.timeUnit,
++                        reason: sub.sessionChangeReason || "session_changed",
++                        missing_sample_count: null
++                    }
++                }
++            );
++        }
++    }
++
++    _validatePullCursor(sub, cursor) {
++        const parsed = parseCursor(cursor);
++        const identityMatches =
++            parsed &&
++            parsed.sessionId === sub.sessionId &&
++            parsed.subscriptionId === sub.subscriptionId &&
++            parsed.historyRevision === sub.historyRevision &&
++            parsed.seq <= sub.lastSeq;
++        if (!identityMatches) {
++            throw codedError("UNKNOWN_CURSOR", `Unknown cursor for subscription ${sub.subscriptionId}`, {
++                category: "sampling_stream",
++                stage: "pull",
++                retryable: false,
++                details: {
++                    session_id: sub.sessionId,
++                    subscription_id: sub.subscriptionId,
++                    requested_cursor: cursor
++                }
++            });
++        }
++        const firstRetainedSeq = sub.batches.length ? sub.batches[0].batch_seq : sub.lastSeq + 1;
++        if (sub.evictedCount > 0 && parsed.seq < firstRetainedSeq - 1) {
++            throw codedError("CURSOR_EXPIRED", "Requested cursor is older than the retained stream window", {
++                category: "sampling_stream",
++                stage: "pull",
++                retryable: false,
++                details: {
++                    session_id: sub.sessionId,
++                    subscription_id: sub.subscriptionId,
++                    history_revision: sub.historyRevision,
++                    requested_cursor: cursor,
++                    earliest_available_cursor: formatCursor(
++                        sub.sessionId,
++                        sub.subscriptionId,
++                        sub.historyRevision,
++                        firstRetainedSeq
++                    ),
++                    latest_available_cursor: formatCursor(
++                        sub.sessionId,
++                        sub.subscriptionId,
++                        sub.historyRevision,
++                        sub.lastSeq
++                    ),
++                    clock_source: sub.clockSource,
++                    time_source_role: sub.timeSourceRole,
++                    time_unit: sub.timeUnit,
++                    missing_sample_count: null,
++                    reason: "ring_buffer_evicted"
++                }
++            });
++        }
++        return parsed.seq;
++    }
++
++    _buildPullResult(sub, cursor, selected, hasMore, pollStatus, timedOut, waitedMs) {
++        const nextCursor = selected.length ? selected[selected.length - 1].cursor : cursor;
++        return {
++            interface_status: "proposed",
++            session_id: sub.sessionId,
++            subscription_id: sub.subscriptionId,
++            history_revision: sub.historyRevision,
++            cursor,
++            next_cursor: nextCursor,
++            poll_status: pollStatus,
++            timed_out: timedOut,
++            ...(waitedMs !== undefined ? { waited_ms: waitedMs } : {}),
++            has_more: hasMore,
++            clock_source: sub.clockSource,
++            time_source_role: sub.timeSourceRole,
++            time_unit: sub.timeUnit,
++            atomic_sync_guaranteed: false,
++            missing_sample_count: null,
++            batches: selected
++        };
++    }
++
++    _waitForUpdate(sub, timeoutMs, context) {
++        const startedAt = this.clock.monotonicMs();
++        return new Promise((resolve) => {
++            let timer = null;
++            let offAbort = null;
++            let settled = false;
++            const finish = (timedOut) => {
++                if (settled) return;
++                settled = true;
++                if (timer !== null) this.clock.cancel(timer);
++                offAbort?.();
++                sub.waiters.delete(wake);
++                resolve({ timedOut, waitedMs: Math.max(0, Math.round(this.clock.monotonicMs() - startedAt)) });
++            };
++            const wake = () => finish(false);
++            sub.waiters.add(wake);
++            offAbort = context?.onAbort?.(() => finish(true));
++            if (context?.aborted) {
++                finish(true);
++                return;
++            }
++            timer = this.clock.schedule(() => finish(true), timeoutMs);
++            timer?.unref?.();
++        });
++    }
++
++    _wakeWaiters(sub) {
++        for (const wake of [...sub.waiters]) wake();
++    }
++
++    /**
++     * 按 subscription_id 与 cursor 增量拉取原始样本批次，支持长轮询等待与幂等重传。
++     * @param {Record<string, any>} params
++     * @param {{ aborted?: boolean, onAbort?: (fn: () => void) => () => void }} [context]
++     */
++    async pull(params = {}, context = null) {
++        if (!isPlainObject(params)) throw codedError("INVALID_PARAMS", "lab.pull expects an object");
++        const subscriptionId = typeof params.subscription_id === "string" ? params.subscription_id.trim() : "";
++        const cursor = typeof params.cursor === "string" ? params.cursor.trim() : "";
++        if (!subscriptionId || !cursor) {
++            throw codedError("INVALID_PARAMS", "lab.pull requires subscription_id and cursor");
++        }
++        const maxBatches = requirePositiveInt(params.max_batches, DEFAULT_MAX_PULL_BATCHES, 1, 256, "max_batches");
++        const maxSamples = requirePositiveInt(
++            params.max_samples,
++            DEFAULT_MAX_PULL_SAMPLES,
++            1,
++            16384,
++            "max_samples"
++        );
++        const timeoutMs = requirePositiveInt(
++            params.timeout_ms,
++            this.defaultTimeoutMs,
++            0,
++            this.maxTimeoutMs,
++            "timeout_ms"
++        );
++
++        const evaluate = () => {
++            const sub = this.subscriptions.get(subscriptionId);
++            if (!sub) {
++                throw codedError("SUBSCRIPTION_NOT_FOUND", `Subscription not found: ${subscriptionId}`, {
++                    category: "sampling_stream",
++                    stage: "pull",
++                    retryable: false,
++                    details: { subscription_id: subscriptionId }
++                });
++            }
++            this._assertSubscriptionStateForRead(sub, cursor);
++            const requestedSeq = this._validatePullCursor(sub, cursor);
++            const { selected, hasMore } = sliceBatchesForPull(sub.batches, requestedSeq, maxBatches, maxSamples);
++            return { sub, selected, hasMore };
++        };
++
++        let state = evaluate();
++        if (state.selected.length) {
++            const pollStatus = state.sub.ended && !state.hasMore ? "session_ended" : "batches";
++            return this._buildPullResult(state.sub, cursor, state.selected, state.hasMore, pollStatus, false);
++        }
++        if (state.sub.ended) {
++            return this._buildPullResult(state.sub, cursor, [], false, "session_ended", false);
++        }
++        if (timeoutMs === 0) {
++            return this._buildPullResult(state.sub, cursor, [], false, "timeout", true, 0);
++        }
++
++        const waitResult = await this._waitForUpdate(state.sub, timeoutMs, context);
++        state = evaluate();
++        if (state.selected.length) {
++            const pollStatus = state.sub.ended && !state.hasMore ? "session_ended" : "batches";
++            return this._buildPullResult(state.sub, cursor, state.selected, state.hasMore, pollStatus, false);
++        }
++        if (state.sub.ended) {
++            return this._buildPullResult(state.sub, cursor, [], false, "session_ended", false);
++        }
++        return this._buildPullResult(state.sub, cursor, [], false, "timeout", true, waitResult.waitedMs);
++    }
++
++    /**
++     * 按订阅保留窗口只读查询历史批次，不改变实时续读游标。
++     * @param {Record<string, any>} params
++     */
++    historyQuery(params = {}) {
++        if (!isPlainObject(params)) throw codedError("INVALID_PARAMS", "lab.history.query expects an object");
++        const subscriptionId = typeof params.subscription_id === "string" ? params.subscription_id.trim() : "";
++        if (!subscriptionId) throw codedError("INVALID_PARAMS", "lab.history.query requires subscription_id");
++        const sub = this.subscriptions.get(subscriptionId);
++        if (!sub) {
++            throw codedError("SUBSCRIPTION_NOT_FOUND", `Subscription not found: ${subscriptionId}`, {
++                category: "sampling_stream",
++                stage: "history_query",
++                retryable: false,
++                details: { subscription_id: subscriptionId }
++            });
++        }
++        this._assertSubscriptionStateForRead(sub, sub.initialCursor);
++
++        const maxBatches = requirePositiveInt(params.max_batches, 32, 1, 512, "max_batches");
++        const channelFilter =
++            Array.isArray(params.channels) && params.channels.length ? new Set(params.channels) : null;
++        const startTime =
++            typeof params.start_time === "number" && Number.isFinite(params.start_time) ? params.start_time : null;
++        const endTime =
++            typeof params.end_time === "number" && Number.isFinite(params.end_time) ? params.end_time : null;
++        if (startTime !== null && endTime !== null && startTime > endTime) {
++            throw codedError("INVALID_PARAMS", "start_time must be less than or equal to end_time");
++        }
++
++        const matched = [];
++        let earliest = null;
++        let latest = null;
++        let truncated = false;
++        for (const batch of sub.batches) {
++            const filtered = filterHistoryBatch(batch, channelFilter, startTime, endTime);
++            if (!filtered) continue;
++            const firstTs = filtered.samples[0].timestamp;
++            const lastTs = filtered.samples[filtered.samples.length - 1].timestamp;
++            earliest = earliest === null ? firstTs : Math.min(earliest, firstTs);
++            latest = latest === null ? lastTs : Math.max(latest, lastTs);
++            if (matched.length < maxBatches) matched.push(filtered);
++            else truncated = true;
++        }
++        return {
++            interface_status: "proposed",
++            session_id: sub.sessionId,
++            subscription_id: sub.subscriptionId,
++            history_revision: sub.historyRevision,
++            clock_source: sub.clockSource,
++            time_source_role: sub.timeSourceRole,
++            time_unit: sub.timeUnit,
++            earliest_available_time: earliest,
++            latest_available_time: latest,
++            truncated,
++            batches: matched
++        };
++    }
++
++    /**
++     * 释放当前 Lab 独立订阅，不停止上游原有采样，也不影响其他消费者。
++     * @param {Record<string, any>} params
++     */
++    async unsubscribe(params = {}) {
++        if (!isPlainObject(params)) throw codedError("INVALID_PARAMS", "lab.unsubscribe expects an object");
++        const subscriptionId = typeof params.subscription_id === "string" ? params.subscription_id.trim() : "";
++        if (!subscriptionId) throw codedError("INVALID_PARAMS", "lab.unsubscribe requires subscription_id");
++        const sub = this.subscriptions.get(subscriptionId);
++        if (!sub) {
++            throw codedError("SUBSCRIPTION_NOT_FOUND", `Subscription not found: ${subscriptionId}`, {
++                category: "sampling_stream",
++                stage: "unsubscribe",
++                retryable: false,
++                details: { subscription_id: subscriptionId }
++            });
++        }
++        if (params.consumer_id !== undefined && String(params.consumer_id).trim() !== sub.consumerId) {
++            throw codedError("SUBSCRIPTION_NOT_FOUND", `Consumer mismatch for subscription: ${subscriptionId}`, {
++                category: "sampling_stream",
++                stage: "unsubscribe",
++                retryable: false,
++                details: { subscription_id: subscriptionId }
++            });
++        }
++        this.subscriptions.delete(subscriptionId);
++        this._wakeWaiters(sub);
++        sub.batches = [];
++        await this._syncSamplingPlanOnUnsubscribe();
++        return {
++            interface_status: "proposed",
++            subscription_id: subscriptionId,
++            released: true,
++            other_consumers_affected: false,
++            sampling_stopped: false
++        };
++    }
++
++    async _syncSamplingPlanOnUnsubscribe() {
++        const sampling = this.host._sampling;
++        if (!sampling) return;
++        sampling.invalidateConsumerTypes?.();
++        const hasDebug = Boolean(this.host._debugBridge?.hasSession);
++        if (!sampling.session && !hasDebug) return;
++        const remaining = sampling.activeReadPlan?.() || [];
++        if (remaining.length > 0 || hasDebug) {
++            await sampling.refreshSamplingPlan?.();
++            return;
++        }
++        // 无剩余监视项时清空会话读取计划但不停止原采样会话。
++        if (!sampling.closing && !sampling.exitUnconfirmed && !sampling.session.stopped) {
++            sampling.applySamplingPlan?.(sampling.session, []);
++        }
++    }
++
++    _selectRawForSub(sub, rawSamples, t) {
++        const selectedRaw = [];
++        const directSeen = new Set();
++        const rawMap = new Map();
++        for (const sample of rawSamples) {
++            if (!sample?.name) continue;
++            rawMap.set(sample.name, sample);
++            if (!sub.channelsByRawName.has(sample.name)) continue;
++            directSeen.add(sample.name);
++            selectedRaw.push(sample);
++        }
++        const derivedSeen = new Set();
++        for (const ch of sub.channels) {
++            if (directSeen.has(ch.rawName) || derivedSeen.has(ch.rawName)) continue;
++            const derived = extractParentMemberSample(rawMap, ch.watchItem, t);
++            if (!derived) continue;
++            derivedSeen.add(ch.rawName);
++            selectedRaw.push(derived);
++        }
++        return selectedRaw;
++    }
++
++    _appendWireSamplesForTargets(targets, decodedItem, t, hostReceivedAt, wireSamples) {
++        const sampleTime = Number.isFinite(decodedItem.t) ? decodedItem.t : t;
++        for (const ch of targets) {
++            if (!this.observedSinceByName.has(ch.rawName)) {
++                this.observedSinceByName.set(ch.rawName, sampleTime);
++            }
++            wireSamples.push(buildWireSample(ch, decodedItem, sampleTime, hostReceivedAt));
++        }
++    }
++
++    _decodeFrameForSub(sub, rawSamples, t, hostReceivedAt) {
++        const selectedRaw = this._selectRawForSub(sub, rawSamples, t);
++        if (!selectedRaw.length) return [];
++
++        const decoded = this.host._liveWatchService.decodeConsumerSamples(
++            selectedRaw,
++            t,
++            sub.typeMap,
++            null,
++            sub.latestSamples
++        );
++        const wireSamples = [];
++        for (const item of decoded.scalarSamples) {
++            const targets = sub.channelsByRawName.get(item.name);
++            if (!targets) continue;
++            this._appendWireSamplesForTargets(targets, item, t, hostReceivedAt, wireSamples);
++        }
++        return wireSamples;
++    }
++
++    _decodeFramesForSub(sub, frames, hostReceivedAt) {
++        const wireSamples = [];
++        for (const frame of frames) {
++            if (!frame || !Array.isArray(frame.samples) || !frame.samples.length) continue;
++            const decoded = this._decodeFrameForSub(sub, frame.samples, frame.t ?? hostReceivedAt, hostReceivedAt);
++            wireSamples.push(...decoded);
++        }
++        return wireSamples;
++    }
++
++    _pushBatchToSub(sub, wireSamples, hostReceivedAt) {
++        if (!wireSamples.length) return;
++        const seq = ++sub.lastSeq;
++        const batch = {
++            batch_seq: seq,
++            session_id: sub.sessionId,
++            subscription_id: sub.subscriptionId,
++            cursor: formatCursor(sub.sessionId, sub.subscriptionId, sub.historyRevision, seq),
++            clock_source: sub.clockSource,
++            time_source_role: sub.timeSourceRole,
++            time_unit: sub.timeUnit,
++            received_at: hostReceivedAt,
++            discontinuous: Boolean(sub.pendingGapReason),
++            boundary_reason: sub.pendingGapReason,
++            atomic_sync_guaranteed: false,
++            samples: wireSamples
++        };
++        sub.pendingGapReason = null;
++        sub.batches.push(batch);
++        if (sub.batches.length > this.maxBatchesPerSubscription) {
++            const overflow = sub.batches.length - this.maxBatchesPerSubscription;
++            sub.batches.splice(0, overflow);
++            sub.evictedCount += overflow;
++        }
++        this._wakeWaiters(sub);
++    }
++
++    /**
++     * 接收单帧原始样本并同步写入各活跃订阅的有界环形缓冲，不阻塞上游采样路径。
++     * @param {any[]} samples
++     * @param {number} t
++     */
++    onRawSamples(samples, t) {
++        if (!this.subscriptions.size || !Array.isArray(samples) || !samples.length) return;
++        const hostReceivedAt = this.clock.now();
++        for (const sub of this.subscriptions.values()) {
++            if (sub.ended || sub.historyCleared || sub.sessionChanged) continue;
++            const wireSamples = this._decodeFrameForSub(sub, samples, t, hostReceivedAt);
++            this._pushBatchToSub(sub, wireSamples, hostReceivedAt);
++        }
++    }
++
++    /**
++     * 接收批量原始帧并保留帧顺序与同时间戳合法样本，不阻塞上游采样路径。
++     * @param {Array<{ t: number, samples: any[] }>} frames
++     */
++    onRawSampleFrames(frames) {
++        if (!this.subscriptions.size || !Array.isArray(frames) || !frames.length) return;
++        const hostReceivedAt = this.clock.now();
++        for (const sub of this.subscriptions.values()) {
++            if (sub.ended || sub.historyCleared || sub.sessionChanged) continue;
++            const wireSamples = this._decodeFramesForSub(sub, frames, hostReceivedAt);
++            this._pushBatchToSub(sub, wireSamples, hostReceivedAt);
++        }
++    }
++
++    notifySampleGap(gap) {
++        const reason = typeof gap?.reason === "string" && gap.reason ? gap.reason : "sample_gap";
++        for (const sub of this.subscriptions.values()) {
++            if (sub.ended || sub.historyCleared || sub.sessionChanged) continue;
++            sub.pendingGapReason = reason;
++        }
++    }
++
++    notifySessionStarted(meta = {}) {
++        const elfSha = meta?.elfSha256 || this.host._elfService?.cache?.elf?.sha256 || null;
++        if (this.hasPriorRun) {
++            this.notifySessionChanged(meta?.reason || "sampling_session_restarted");
++        }
++        if (elfSha) this.currentElfSha256 = elfSha;
++        this.sessionActive = true;
++        this.hasPriorRun = true;
++    }
++
++    notifySessionEnded(reason = "sampling_stopped") {
++        this.sessionActive = false;
++        for (const sub of this.subscriptions.values()) {
++            if (sub.sessionId !== this.sessionId || sub.ended) continue;
++            sub.ended = true;
++            sub.endReason = reason;
++            this._wakeWaiters(sub);
++        }
++    }
++
++    notifySessionChanged(reason = "session_changed") {
++        this.sessionGeneration += 1;
++        this.sessionId = `sess-live-${this.sessionGeneration}`;
++        this.observedSinceByName.clear();
++        let invalidated = 0;
++        for (const sub of this.subscriptions.values()) {
++            if (sub.sessionId === this.sessionId || sub.sessionChanged) continue;
++            sub.sessionChanged = true;
++            sub.changedToSessionId = this.sessionId;
++            sub.sessionChangeReason = reason;
++            invalidated += 1;
++            this._wakeWaiters(sub);
++        }
++        if (invalidated > 0) this._syncPlanAfterInvalidation();
++    }
++
++    notifyElfChanged(elfSha256) {
++        if (!elfSha256 || elfSha256 === this.currentElfSha256) return;
++        const hadSha = Boolean(this.currentElfSha256);
++        this.currentElfSha256 = elfSha256;
++        if (hadSha) {
++            this.notifySessionChanged("target_reconnected_or_elf_changed");
++        }
++    }
++
++    notifyHistoryCleared(meta = {}) {
++        this.historyRevision += 1;
++        const clearedAt = Number.isFinite(meta.clearedAtHostMs) ? meta.clearedAtHostMs : this.clock.now();
++        this.observedSinceByName.clear();
++        let invalidated = 0;
++        for (const sub of this.subscriptions.values()) {
++            if (sub.historyRevision === this.historyRevision || sub.historyCleared) continue;
++            sub.historyCleared = true;
++            sub.clearedToRevision = this.historyRevision;
++            sub.clearedAtHostMs = clearedAt;
++            invalidated += 1;
++            this._wakeWaiters(sub);
++        }
++        if (invalidated > 0) this._syncPlanAfterInvalidation();
++    }
++
++    dispose() {
++        for (const sub of this.subscriptions.values()) {
++            sub.ended = true;
++            sub.endReason = "extension_shutdown";
++            this._wakeWaiters(sub);
++        }
++        this.subscriptions.clear();
++    }
++}
++
++module.exports = { LabStreamService, formatCursor, parseCursor };
+--- a/src/services/liveWatchController.js
++++ b/src/services/liveWatchController.js
+@@ -270,6 +270,12 @@
+         } catch (e) {
+             /* Ignore the write list when the ELF is unavailable */
+         }
++        // 合并 Lab 独立订阅通道，保持图表布局与监视列表不变。
++        const labItems = this.host._labStreamService?.watchItems?.() || [];
++        if (labItems.length) {
++            lists.push(labItems);
++            expansions.push(null);
++        }
+         const plan = buildActiveReadPlan(lists, elfSymbols, expansions);
+         return this.runtimeReadRanges(plan);
+     }
+@@ -333,6 +339,9 @@
+         }
+         const { graphs, sidebar } = this.consumerTypes();
+         const graphNames = new Set([...graphs.values()].flatMap((map) => [...map.keys()]));
++        for (const item of this.host._labStreamService?.watchItems?.() || []) {
++            if (item?.name) graphNames.add(item.name);
++        }
+         const graphItems = active.filter((item) => graphNames.has(item.name) || graphNames.has(item.parentName));
+         const sidebarItems = active.filter((item) => sidebar.has(item.name) || sidebar.has(item.parentName));
+         if (typeof session.setSamplingPlan === "function")
+@@ -959,6 +968,7 @@
+     }
+     // Flush points before marking a break caused by a dropped backlog or a restarted sampling connection.
+     handleSampleGap(gap) {
++        this.host._labStreamService?.notifySampleGap?.(gap);
+         if (gap?.sidebar) {
+             this.flushSidebarSamples();
+             this.host._latestSidebarSamples?.clear();
+--- a/src/services/samplingSessionLauncher.js
++++ b/src/services/samplingSessionLauncher.js
+@@ -194,6 +194,9 @@
+         await session.start();
+         router.assertGeneration?.(resolved.generation);
+         if (session.startupDisconnect) throw session.startupDisconnect;
++        controller.host._labStreamService?.notifySessionStarted?.({
++            elfSha256: controller.host._elfService?.cache?.elf?.sha256 || null
++        });
+         return session;
+     };
+
+@@ -326,6 +329,9 @@
+         controller.intent = false;
+         controller.host._debugBridge.setIntent(false);
+         controller.host.debugLaunch.managedServer?.setSamplingEnabled(false);
++        controller.host._labStreamService?.notifySessionEnded?.(
++            controller.lastDisconnect ? "disconnected" : "sampling_stopped"
++        );
+     }
+     const finishDelivery = () => {
+         controller._drainingSession = null;
+--- a/test/agent-routes.test.js
++++ b/test/agent-routes.test.js
+@@ -55,6 +55,10 @@
+         "sampling.configure": "_sampling.configure",
+         "sampling.start": "_agentOps.controlSampling",
+         "sampling.stop": "_agentOps.controlSampling",
++        "lab.subscribe": "_labStreamService.subscribe",
++        "lab.pull": "_labStreamService.pull",
++        "lab.history.query": "_labStreamService.historyQuery",
++        "lab.unsubscribe": "_labStreamService.unsubscribe",
+         "variables.write": "_writes.writeAgentVariables",
+         "variables.write.permission": "_writes.agentPermission",
+         "fault.read": "_agentOps.readFault",
+--- /dev/null
++++ b/test/lab-stream-service.test.js
+@@ -0,0 +1,791 @@
++"use strict";
++
++const assert = require("assert");
++const http = require("http");
++const { AgentBridge } = require("../src/agentBridge");
++const { AgentService } = require("../src/services/agentService");
++const { createAgentRoutes } = require("../src/services/agentRoutes");
++const { LiveWatchController } = require("../src/services/liveWatchController");
++const { LiveWatchService } = require("../src/services/liveWatchService");
++const { SamplingCoordinator } = require("../src/services/samplingCoordinator");
++const { ChartHistoryFeed } = require("../src/services/chartHistoryFeed");
++const { LabStreamService } = require("../src/services/labStreamService");
++const { ProbeCoordinator } = require("../src/probeCoordinator");
++const { CACHE_KEYS } = require("../src/cacheKeys");
++const { FakeClock } = require("./helpers/fake-clock");
++const { scenario } = require("./helpers/scenario");
++
++function floatBytes(value) {
++    const buf = Buffer.alloc(4);
++    buf.writeFloatLE(value, 0);
++    return buf;
++}
++
++function u32Bytes(value) {
++    const buf = Buffer.alloc(4);
++    buf.writeUInt32LE(value >>> 0, 0);
++    return buf;
++}
++
++function u8Bytes(value) {
++    return Buffer.from([value & 0xff]);
++}
++
++function postBridge(port, token, payload, headers = {}) {
++    const body = JSON.stringify(payload);
++    return new Promise((resolve, reject) => {
++        const req = http.request(
++            {
++                host: "127.0.0.1",
++                port,
++                path: "/v1/call",
++                method: "POST",
++                headers: {
++                    Host: `127.0.0.1:${port}`,
++                    Authorization: `Bearer ${token}`,
++                    "Content-Type": "application/json",
++                    "Content-Length": Buffer.byteLength(body),
++                    ...headers
++                }
++            },
++            (res) => {
++                let raw = "";
++                res.setEncoding("utf8");
++                res.on("data", (chunk) => {
++                    raw += chunk;
++                });
++                res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
++            }
++        );
++        req.on("error", reject);
++        req.end(body);
++    });
++}
++
++function createFakeSymbols() {
++    return {
++        elf: { path: "/tmp/motor_bench.elf", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
++        memory: {
++            sections: [{ name: ".bss", addr: 0x20000000, size: 0x1000, flags: 3, type: 8 }]
++        },
++        symbols: [
++            { name: "motor_speed", address: 0x20000000, size: 4, watchType: "f32" },
++            { name: "motor_current", address: 0x20000004, size: 4, watchType: "f32" },
++            { name: "hidden_curve_var", address: 0x20000008, size: 4, watchType: "u32" },
++            { name: "fault_flag", address: 0x2000000c, size: 1, watchType: "u8", isBoolean: true }
++        ]
++    };
++}
++
++class FakeSamplingSession {
++    constructor(options, handlers) {
++        this.options = options;
++        this.handlers = handlers;
++        this.stopped = false;
++        this.samplingEnabled = false;
++        this.capabilities = { batchedFrames: true, write: false };
++        this.plans = [];
++    }
++    setSamplingPlan(plan) {
++        this.lastPlan = plan;
++        this.plans.push(plan);
++    }
++    setWatch(items) {
++        this.lastWatch = items;
++    }
++    setIntervalMs(value) {
++        this.intervalMs = value;
++    }
++    setSamplingEnabled(value) {
++        this.samplingEnabled = Boolean(value);
++        return this.samplingEnabled;
++    }
++    async start() {}
++    async stop() {
++        this.stopped = true;
++        return true;
++    }
++}
++
++/**
++ * 组装真实上游控制器、路由、采样计划与 Bridge 服务（无硬件调用）。
++ */
++function createIntegrationHost(options = {}) {
++    const clock = options.clock || new FakeClock(1735171200000);
++    const elfData = createFakeSymbols();
++    const watchLists = new Map([
++        [
++            CACHE_KEYS.watchList,
++            [
++                { name: "motor_speed", address: 0x20000000, size: 4, type: "f32" },
++                { name: "hidden_curve_var", address: 0x20000008, size: 4, type: "u32" }
++            ]
++        ],
++        [CACHE_KEYS.sidebarWatchList, []]
++    ]);
++    const curveVisibility = new Map([[CACHE_KEYS.watchList, { hidden_curve_var: true }]]);
++    const storage = new Map([
++        [CACHE_KEYS.debugger, "cmsis-dap.cfg"],
++        [CACHE_KEYS.mcuCore, "stm32f4x.cfg"]
++    ]);
++    const sessions = [];
++    const chartMessages = [];
++    const archiveAppends = [];
++    const auditLog = [];
++    let trusted = true;
++
++    const panelEntry = {
++        panelId: 1,
++        watchKey: CACHE_KEYS.watchList,
++        ready: true,
++        disposed: false,
++        latestSamples: new Map(),
++        historyRevision: 0,
++        post: (msg) => chartMessages.push(msg)
++    };
++
++    const host = {
++        _context: {
++            workspaceState: {
++                get: (key, fallback) => (storage.has(key) ? storage.get(key) : fallback),
++                update: async (key, value) => storage.set(key, value)
++            }
++        },
++        _probeCoordinator: new ProbeCoordinator(),
++        _samplingCoordinator: new SamplingCoordinator(),
++        _liveWatchService: new LiveWatchService(require("../src/elfSymbols")),
++        _debugBridge: {
++            hasSession: false,
++            hasAnySession: false,
++            setIntent() {},
++            status: () => ({ mode: "stopped", canRead: false })
++        },
++        debugLaunch: { managedServer: null, starting: false, commandPending: false, liveSession: () => null },
++        _livePanels: new Map([[1, panelEntry]]),
++        _samplingArchive: {
++            limitReached: false,
++            failed: false,
++            rows: 0,
++            indexedBytes: 0,
++            generations: new Map(),
++            status: () => ({ rows: 0, variables: [] }),
++            clear: () => {},
++            append: (samples, t, scope) => archiveAppends.push({ samples, t, scope }),
++            appendFrames: (rows, scope) => archiveAppends.push({ rows, scope })
++        },
++        _elfService: { cache: elfData },
++        _samplingConfiguration: {
++            assertAvailable: () => {},
++            currentGeneration: () => 1,
++            assertGeneration: () => {}
++        },
++        _backendRouter: {
++            assertAvailable: () => {},
++            requireOperation: () => ({
++                backend: { id: "openocd" },
++                generation: 1,
++                isOverlay: false,
++                facet: {
++                    prepareOptions: async () => ({ backend: "openocd", intervalMs: 5 }),
++                    createSession: (opts, handlers) => {
++                        const s = new FakeSamplingSession(opts, handlers);
++                        sessions.push(s);
++                        return s;
++                    }
++                }
++            }),
++            assertOperationCurrent: () => {},
++            assertGeneration: () => {},
++            canKeepSamplingSession: () => true,
++            shouldUpgradeSamplingSession: () => false,
++            getBackend: () => ({ id: "openocd", displayName: "OpenOCD" }),
++            activeBackend: () => ({ id: "openocd" })
++        },
++        _agentOps: {
++            readRunning: false,
++            _samplingStatus: null,
++            clearHistory: async ({ panelId }) => {
++                const target = host._livePanels.get(panelId);
++                return { panelId, historyRevision: await host._historyFeed.clear(target) };
++            }
++        },
++        _commandContext: () => ({ cwd: "/tmp/motor-bench" }),
++        _debugSamplingScope: (watchKey) => watchKey,
++        _scalarWatchList: (key) => watchLists.get(key) || [],
++        _curveVisibility: (key) => curveVisibility.get(key) || null,
++        _runtimeExpansions: () => ({}),
++        _variableDisplayName: (item) => item.name,
++        _postLive: () => {},
++        _postConsumerStatuses: () => {},
++        _postProbeOperationStatus: () => {},
++        _samplingArchiveBudget: () => null,
++        _t: (key) => key,
++        readElfSymbols: () => elfData
++    };
++
++    host._historyFeed = new ChartHistoryFeed(host, clock);
++    host._sampling = new LiveWatchController(host, {
++        vscode: { workspace: { getConfiguration: () => ({ get: (_k, d) => d }) } },
++        clock,
++        frequencyHz: 200
++    });
++    host._labStreamService = new LabStreamService(host, {
++        clock,
++        maxSubscriptions: options.maxSubscriptions ?? 4,
++        maxBatchesPerSubscription: options.maxBatchesPerSubscription ?? 32
++    });
++    const routes = createAgentRoutes(host);
++    host._agentService = new AgentService({
++        Bridge: AgentBridge,
++        isTrusted: () => trusted,
++        workspaceProvider: () => "/tmp/motor-bench",
++        onAudit: (entry) => auditLog.push(entry),
++        handlers: routes
++    });
++
++    return {
++        host,
++        clock,
++        elfData,
++        watchLists,
++        curveVisibility,
++        panelEntry,
++        sessions,
++        chartMessages,
++        archiveAppends,
++        auditLog,
++        setTrusted: (v) => {
++            trusted = v;
++        },
++        cleanup: () => {
++            if (panelEntry._batchTimer) {
++                clearTimeout(panelEntry._batchTimer);
++                panelEntry._batchTimer = null;
++            }
++            host._labStreamService.dispose();
++            host._sampling.dispose();
++        }
++    };
++}
++
++(async () => {
++    await scenario("Real AgentBridge auth, trust boundaries, capabilities and audit cover lab.* routes", async () => {
++        const ctx = createIntegrationHost();
++        const descriptor = await ctx.host._agentService.start();
++        try {
++            const unauth = await postBridge(descriptor.port, "wrong-token", { method: "capabilities", params: {} });
++            assert.strictEqual(unauth.status, 401);
++            assert.strictEqual(unauth.body.error.code, "UNAUTHORIZED");
++
++            ctx.setTrusted(false);
++            const untrusted = await postBridge(descriptor.port, descriptor.token, {
++                method: "lab.subscribe",
++                params: { consumer_id: "lab-1", channels: ["motor_speed"] }
++            });
++            assert.strictEqual(untrusted.status, 400);
++            assert.strictEqual(untrusted.body.error.code, "WORKSPACE_UNTRUSTED");
++            ctx.setTrusted(true);
++
++            const retired = await postBridge(
++                descriptor.port,
++                descriptor.token,
++                { method: "capabilities", params: {} },
++                { "X-EmberProbe-Channel": "skill" }
++            );
++            assert.strictEqual(retired.status, 400);
++            assert.strictEqual(retired.body.error.code, "AGENT_SKILLS_RETIRED");
++
++            const caps = await postBridge(
++                descriptor.port,
++                descriptor.token,
++                { method: "capabilities", params: {} },
++                { "X-EmberProbe-Channel": "mcp", "X-EmberProbe-Client": "emberlab-test" }
++            );
++            assert.strictEqual(caps.status, 200);
++            assert.strictEqual(caps.body.ok, true);
++            for (const name of ["lab.subscribe", "lab.pull", "lab.history.query", "lab.unsubscribe"]) {
++                assert.ok(caps.body.result.methods.includes(name), `capabilities must expose ${name}`);
++            }
++
++            for (const badValue of [undefined, null, false, "true", 1]) {
++                const params = { consumer_id: "lab-1", channels: ["motor_speed"] };
++                if (badValue !== undefined) params.independent_of_chart_ui = badValue;
++                const chartDep = await postBridge(descriptor.port, descriptor.token, {
++                    method: "lab.subscribe",
++                    params
++                });
++                assert.strictEqual(chartDep.body.ok, false);
++                assert.strictEqual(chartDep.body.error.code, "CHART_DEPENDENT_SUBSCRIPTION_REJECTED");
++            }
++            assert.ok(!JSON.stringify(ctx.auditLog).includes("motor_speed"), "audit log must not leak param values");
++        } finally {
++            await ctx.host._agentService.stop();
++        }
++    });
++
++    await scenario("Visible and hidden channels subscribe together without changing chart layout", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++        assert.ok(session, "sampling session must start");
++        assert.deepStrictEqual(
++            session.lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"]
++        );
++
++        const subRes = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-motor",
++            channels: ["motor_speed", "hidden_curve_var", "motor_current", "fault_flag", "unknown_var"],
++            independent_of_chart_ui: true
++        });
++        assert.strictEqual(subRes.independent_of_chart_ui, true);
++        assert.strictEqual(subRes.session.clock_source, "host_monotonic_aligned");
++        assert.strictEqual(subRes.session.time_source_role, "host_received");
++        assert.strictEqual(subRes.session.time_unit, "ms");
++
++        const visById = Object.fromEntries(subRes.channels.map((ch) => [ch.channel_id, ch.chart_visible]));
++        assert.strictEqual(visById.motor_speed, true, "chart visible channel must be marked visible");
++        assert.strictEqual(visById.hidden_curve_var, false, "curve-hidden channel must be marked hidden");
++        assert.strictEqual(visById.motor_current, false, "non-chart channel must be marked hidden");
++        assert.strictEqual(visById.fault_flag, false);
++        assert.strictEqual(subRes.rejected_channels.length, 1);
++        assert.strictEqual(subRes.rejected_channels[0].variable, "unknown_var");
++        assert.strictEqual(subRes.rejected_channels[0].code, "VARIABLE_NOT_FOUND");
++
++        // 图表原有监视列表与隐藏状态保持不变，但底层采样计划已合并隐藏通道。
++        assert.deepStrictEqual(
++            ctx.watchLists.get(CACHE_KEYS.watchList).map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"]
++        );
++        const plannedNames = new Set(session.lastPlan.graphItems.map((item) => item.name));
++        assert.ok(plannedNames.has("motor_current"));
++        assert.ok(plannedNames.has("fault_flag"));
++
++        session.handlers.onSample(
++            [
++                { name: "motor_speed", bytes: floatBytes(1200.5), t: 1005.0 },
++                { name: "hidden_curve_var", bytes: u32Bytes(77), t: 1005.0 },
++                { name: "motor_current", bytes: floatBytes(1.5), t: 1005.0 },
++                { name: "fault_flag", bytes: u8Bytes(1), t: 1005.0 }
++            ],
++            1005.0
++        );
++
++        const pulled = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: subRes.subscription_id,
++            cursor: subRes.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.strictEqual(pulled.poll_status, "batches");
++        assert.strictEqual(pulled.atomic_sync_guaranteed, false);
++        assert.strictEqual(pulled.batches.length, 1);
++        const byCh = Object.fromEntries(pulled.batches[0].samples.map((s) => [s.channel_id, s]));
++        assert.strictEqual(byCh.motor_speed.value, 1200.5);
++        assert.strictEqual(byCh.hidden_curve_var.value, 77);
++        assert.strictEqual(byCh.motor_current.value, 1.5);
++        assert.strictEqual(byCh.fault_flag.value, true);
++        assert.strictEqual(ctx.panelEntry.latestSamples.has("motor_current"), false);
++        ctx.cleanup();
++    });
++
++    await scenario("Closing Live Watch panel preserves Lab subscription and keeps sampling alive", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const subRes = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-bg",
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
++        });
++
++        // 模拟关闭唯一波形面板的完整销毁流程。
++        ctx.panelEntry.disposed = true;
++        ctx.host._livePanels.delete(1);
++        ctx.host._sampling.invalidateConsumerTypes();
++        await ctx.host._sampling.refreshSamplingPlan();
++
++        assert.strictEqual(ctx.host._livePanels.size, 0);
++        assert.strictEqual(session.stopped, false, "closing chart panel must not stop sampling while Lab subscribes");
++        assert.strictEqual(ctx.host._sampling.running, true);
++
++        // 同时间戳连续两帧到达，均应完整保留且不断言原子同步。
++        session.handlers.onSampleFrames([
++            {
++                t: 2010.0,
++                samples: [
++                    { name: "motor_speed", bytes: floatBytes(1500.0) },
++                    { name: "motor_current", bytes: floatBytes(2.25) }
++                ]
++            },
++            {
++                t: 2010.0,
++                samples: [{ name: "motor_current", bytes: floatBytes(2.5) }]
++            }
++        ]);
++
++        const pulled = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: subRes.subscription_id,
++            cursor: subRes.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.strictEqual(pulled.batches.length, 1);
++        const currentSamples = pulled.batches[0].samples.filter((s) => s.channel_id === "motor_current");
++        assert.deepStrictEqual(
++            currentSamples.map((s) => [s.timestamp, s.value]),
++            [
++                [2010.0, 2.25],
++                [2010.0, 2.5]
++            ]
++        );
++
++        // 重放旧游标返回完全相同的批次用于幂等去重。
++        const replayed = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: subRes.subscription_id,
++            cursor: subRes.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.deepStrictEqual(replayed.batches, pulled.batches);
++        assert.strictEqual(replayed.next_cursor, pulled.next_cursor);
++        ctx.cleanup();
++    });
++
++    await scenario("Long-poll waits on injected clock, wakes on sample, and times out cleanly", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const subRes = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-poll",
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
++        });
++
++        const timeoutPromise = ctx.host._agentService.call("lab.pull", {
++            subscription_id: subRes.subscription_id,
++            cursor: subRes.initial_cursor,
++            timeout_ms: 1500
++        });
++        await ctx.clock.advance(1500);
++        const timedOut = await timeoutPromise;
++        assert.strictEqual(timedOut.poll_status, "timeout");
++        assert.strictEqual(timedOut.timed_out, true);
++        assert.strictEqual(timedOut.next_cursor, subRes.initial_cursor);
++        assert.strictEqual(timedOut.missing_sample_count, null);
++        assert.deepStrictEqual(timedOut.batches, []);
++
++        const wakePromise = ctx.host._agentService.call("lab.pull", {
++            subscription_id: subRes.subscription_id,
++            cursor: subRes.initial_cursor,
++            timeout_ms: 1500
++        });
++        await ctx.clock.advance(200);
++        session.handlers.onSample([{ name: "motor_current", bytes: floatBytes(3.0), t: 3000.0 }], 3000.0);
++        const woken = await wakePromise;
++        assert.strictEqual(woken.poll_status, "batches");
++        assert.strictEqual(woken.timed_out, false);
++        assert.strictEqual(woken.batches.length, 1);
++        assert.strictEqual(woken.batches[0].samples[0].value, 3.0);
++        ctx.cleanup();
++    });
++
++    await scenario("Slow consumer ring eviction and unsubscribe never block or stop original sampling", async () => {
++        const ctx = createIntegrationHost({ maxBatchesPerSubscription: 2 });
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const fast = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-fast",
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
++        });
++        const slow = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-slow",
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
++        });
++
++        let fastCursor = fast.initial_cursor;
++        for (let i = 1; i <= 5; i++) {
++            session.handlers.onSample(
++                [
++                    { name: "motor_speed", bytes: floatBytes(1000 + i), t: 4000 + i },
++                    { name: "motor_current", bytes: floatBytes(i), t: 4000 + i }
++                ],
++                4000 + i
++            );
++            const page = await ctx.host._agentService.call("lab.pull", {
++                subscription_id: fast.subscription_id,
++                cursor: fastCursor,
++                timeout_ms: 0
++            });
++            assert.strictEqual(page.batches.length, 1);
++            assert.strictEqual(page.batches[0].batch_seq, i);
++            fastCursor = page.next_cursor;
++        }
++        assert.strictEqual(ctx.host._samplingCoordinator.backpressured, false);
++        assert.strictEqual(ctx.panelEntry.latestSamples.get("motor_speed").value, 1005);
++
++        await assert.rejects(
++            ctx.host._agentService.call("lab.pull", {
++                subscription_id: fast.subscription_id,
++                cursor: slow.initial_cursor,
++                timeout_ms: 0
++            }),
++            { code: "UNKNOWN_CURSOR" }
++        );
++
++        await assert.rejects(
++            ctx.host._agentService.call("lab.pull", {
++                subscription_id: slow.subscription_id,
++                cursor: slow.initial_cursor,
++                timeout_ms: 0
++            }),
++            (err) => {
++                assert.strictEqual(err.code, "CURSOR_EXPIRED");
++                assert.strictEqual(err.details.missing_sample_count, null);
++                assert.strictEqual(err.details.reason, "ring_buffer_evicted");
++                return true;
++            }
++        );
++
++        const unsubFast = await ctx.host._agentService.call("lab.unsubscribe", {
++            subscription_id: fast.subscription_id,
++            consumer_id: "lab-fast"
++        });
++        const unsubSlow = await ctx.host._agentService.call("lab.unsubscribe", {
++            subscription_id: slow.subscription_id,
++            consumer_id: "lab-slow"
++        });
++        assert.strictEqual(unsubFast.released, true);
++        assert.strictEqual(unsubFast.sampling_stopped, false);
++        assert.strictEqual(unsubFast.other_consumers_affected, false);
++        assert.strictEqual(unsubSlow.released, true);
++        assert.strictEqual(session.stopped, false, "releasing Lab subscriptions must not stop original sampling");
++        assert.deepStrictEqual(
++            session.lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"]
++        );
++        ctx.cleanup();
++    });
++
++    await scenario("History query, clear, session stop tail batch, session change and capacity limits", async () => {
++        const ctx = createIntegrationHost({ maxSubscriptions: 1 });
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const sub = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-one",
++            channels: ["motor_speed"],
++            independent_of_chart_ui: true
++        });
++        await assert.rejects(
++            ctx.host._agentService.call("lab.subscribe", {
++                consumer_id: "lab-two",
++                channels: ["motor_speed"],
++                independent_of_chart_ui: true
++            }),
++            { code: "SUBSCRIPTION_CAPACITY_EXCEEDED" }
++        );
++
++        session.handlers.onSample([{ name: "motor_speed", bytes: floatBytes(888.0), t: 5000.0 }], 5000.0);
++        const hq = await ctx.host._agentService.call("lab.history.query", {
++            subscription_id: sub.subscription_id,
++            channels: ["motor_speed"],
++            start_time: 4999.0,
++            end_time: 5001.0
++        });
++        assert.strictEqual(hq.batches.length, 1);
++        assert.strictEqual(hq.earliest_available_time, 5000.0);
++
++        // 停止原采样后仍可拉取尾批并获得 session_ended。
++        await ctx.host._sampling.stop();
++        const tail = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: sub.subscription_id,
++            cursor: sub.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.strictEqual(tail.poll_status, "session_ended");
++        assert.strictEqual(tail.has_more, false);
++        assert.strictEqual(tail.batches.length, 1);
++        assert.strictEqual(tail.batches[0].samples[0].value, 888.0);
++
++        // 重新启动新会话触发 SESSION_CHANGED，禁止静默拼接。
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        await assert.rejects(
++            ctx.host._agentService.call("lab.pull", {
++                subscription_id: sub.subscription_id,
++                cursor: tail.next_cursor,
++                timeout_ms: 0
++            }),
++            (err) => err.code === "SESSION_CHANGED" && err.details.missing_sample_count === null
++        );
++        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: sub.subscription_id });
++
++        // 清空图表历史触发 HISTORY_CLEARED 并立即清理失效的隐藏通道计划。
++        const sub2 = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-one",
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
++        });
++        assert.ok(ctx.sessions.at(-1).lastPlan.graphItems.some((item) => item.name === "motor_current"));
++        await ctx.host._agentService.call("chart.history.clear", { panelId: 1 });
++        assert.deepStrictEqual(
++            ctx.sessions.at(-1).lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"],
++            "history clear must immediately drop invalidated hidden channel from session plan"
++        );
++        assert.strictEqual(ctx.sessions.at(-1).stopped, false);
++        await assert.rejects(
++            ctx.host._agentService.call("lab.pull", {
++                subscription_id: sub2.subscription_id,
++                cursor: sub2.initial_cursor,
++                timeout_ms: 0
++            }),
++            (err) =>
++                err.code === "HISTORY_CLEARED" &&
++                err.details.previous_history_revision === 0 &&
++                err.details.current_history_revision === 1
++        );
++
++        // 采样缺口标记与 ELF 变更触发 SESSION_CHANGED 并立即清理失效计划。
++        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: sub2.subscription_id });
++        const sub3 = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-one",
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
++        });
++        ctx.host._sampling.handleSampleGap({ reason: "backlog_dropped" });
++        ctx.sessions.at(-1).handlers.onSample([{ name: "motor_speed", bytes: floatBytes(910.0), t: 6000.0 }], 6000.0);
++        const gapBatch = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: sub3.subscription_id,
++            cursor: sub3.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.strictEqual(gapBatch.batches[0].discontinuous, true);
++        assert.strictEqual(gapBatch.batches[0].boundary_reason, "backlog_dropped");
++
++        ctx.host._labStreamService.notifyElfChanged("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
++        assert.deepStrictEqual(
++            ctx.sessions.at(-1).lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"],
++            "session change must immediately drop invalidated hidden channel from session plan"
++        );
++        assert.strictEqual(ctx.sessions.at(-1).stopped, false);
++        await assert.rejects(
++            ctx.host._agentService.call("lab.pull", {
++                subscription_id: sub3.subscription_id,
++                cursor: gapBatch.next_cursor,
++                timeout_ms: 0
++            }),
++            { code: "SESSION_CHANGED" }
++        );
++        ctx.cleanup();
++    });
++
++    await scenario("Closing sole panel then unsubscribing clears stale plan and failed subscribe rolls back", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const sub = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-sole",
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
++        });
++        ctx.panelEntry.disposed = true;
++        ctx.host._livePanels.delete(1);
++        ctx.host._sampling.invalidateConsumerTypes();
++        await ctx.host._sampling.refreshSamplingPlan();
++        assert.deepStrictEqual(
++            session.lastPlan.graphItems.map((item) => item.name),
++            ["motor_current"]
++        );
++
++        const unsub = await ctx.host._agentService.call("lab.unsubscribe", {
++            subscription_id: sub.subscription_id
++        });
++        assert.strictEqual(unsub.released, true);
++        assert.strictEqual(unsub.sampling_stopped, false);
++        assert.strictEqual(session.stopped, false, "releasing last Lab subscription must not stop sampling");
++        assert.deepStrictEqual(ctx.host._sampling.activeReadPlan(), []);
++        assert.deepStrictEqual(
++            session.lastPlan.graphItems.map((item) => item.name),
++            [],
++            "released hidden channel must be cleared from active session plan"
++        );
++
++        // 注入 refreshSamplingPlan 拒绝时，失败的订阅必须彻底回滚且不影响已有订阅。
++        const keeper = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-keeper",
++            channels: ["motor_speed"],
++            independent_of_chart_ui: true
++        });
++        const origRefresh = ctx.host._sampling.refreshSamplingPlan.bind(ctx.host._sampling);
++        ctx.host._sampling.refreshSamplingPlan = async () => {
++            throw Object.assign(new Error("plan rejected"), { code: "PLAN_REJECTED" });
++        };
++        await assert.rejects(
++            ctx.host._agentService.call("lab.subscribe", {
++                consumer_id: "lab-fail",
++                channels: ["motor_current"],
++                independent_of_chart_ui: true
++            }),
++            { code: "PLAN_REJECTED" }
++        );
++        assert.strictEqual(ctx.host._labStreamService.subscriptions.size, 1);
++        assert.deepStrictEqual(
++            ctx.host._labStreamService.watchItems().map((item) => item.name),
++            ["motor_speed"]
++        );
++        assert.deepStrictEqual(
++            session.lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed"]
++        );
++        ctx.host._sampling.refreshSamplingPlan = origRefresh;
++
++        // 面板关闭状态下发生会话变更，也应立即将残留计划清为空而不停止采样。
++        ctx.host._labStreamService.notifySessionChanged("debug_session_changed");
++        assert.deepStrictEqual(session.lastPlan.graphItems, []);
++        assert.strictEqual(session.stopped, false);
++        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: keeper.subscription_id });
++        ctx.cleanup();
++    });
++
++    await scenario("Same raw variable subscribed under distinct channel_ids emits samples for every alias", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const sub = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-alias",
++            channels: [
++                { channel_id: "speed_a", variable: "motor_speed" },
++                { channel_id: "speed_b", variable: "motor_speed" }
++            ],
++            independent_of_chart_ui: true
++        });
++        assert.deepStrictEqual(
++            sub.channels.map((ch) => ch.channel_id),
++            ["speed_a", "speed_b"]
++        );
++
++        session.handlers.onSample([{ name: "motor_speed", bytes: floatBytes(123.5), t: 7010.0 }], 7010.0);
++        const pulled = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: sub.subscription_id,
++            cursor: sub.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.deepStrictEqual(
++            pulled.batches[0].samples.map((sample) => [sample.channel_id, sample.value]),
++            [
++                ["speed_a", 123.5],
++                ["speed_b", 123.5]
++            ]
++        );
++        ctx.cleanup();
++    });
++})().catch((error) => {
++    console.error(error);
++    process.exitCode = 1;
++});
