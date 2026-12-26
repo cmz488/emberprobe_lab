@@ -32,6 +32,7 @@ from emberlab.kernel_backend import (
     start_backend,
     stop_backend,
 )
+from emberlab.mcp_bridge import run_mcp_dispatch_stdio
 from emberlab.project import InitResult, init_project
 from emberlab.raw_verification import (
     RawAcceptanceReport,
@@ -271,6 +272,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-hardware",
         action="store_true",
         help="启用真机验收门禁：若缺少真实 MCU/普通传感器成对验证则返回非零退出码",
+    )
+
+    mcp_dispatch_parser = subparsers.add_parser(
+        "mcp-dispatch",
+        help="供现有 EmberProbe Agent Bridge 调用的 Lab 计算转发子命令（从 stdin 读取 JSON 参数）",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--workspace",
+        required=True,
+        help="由 EmberProbe Bridge 锁定的选中授权工程路径",
+    )
+    mcp_dispatch_parser.add_argument(
+        "--method",
+        required=True,
+        help="目标 Lab Bridge 方法名（如 lab.status / lab.execute）",
     )
     return parser
 
@@ -885,6 +901,14 @@ def _run_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_mcp_dispatch(args: argparse.Namespace) -> int:
+    """执行 emberlab mcp-dispatch 子命令，面向现有 EmberProbe Bridge 转发单次计算请求。"""
+    raw = sys.stdin.read()
+    sys.stdout.write(run_mcp_dispatch_stdio(args.workspace, args.method, raw) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 COMMAND_DISPATCH = {
     "init": _run_init,
     "doctor": _run_doctor,
@@ -897,6 +921,7 @@ COMMAND_DISPATCH = {
     "submit": _run_submit,
     "runs": _run_runs,
     "verify-raw": _run_verify_raw,
+    "mcp-dispatch": _run_mcp_dispatch,
 }
 
 

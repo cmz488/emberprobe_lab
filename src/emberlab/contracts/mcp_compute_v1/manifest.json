@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "contract_id": "emberprobe-mcp-compute-contract-v1",
+  "ticket": "v0.1-T19",
+  "issue": "#20",
+  "description": "复用现有 EmberProbe MCP 与 Agent Bridge 提交 Lab 计算、按需启动、查询摘要/产物/错误及单工程中断/重置/关闭的跨语言共享契约",
+  "upstream_baseline": {
+    "repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
+    "commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+    "interface_status": "baseline_48c61bce",
+    "bridge_endpoint": "POST http://127.0.0.1:<port>/v1/call",
+    "bridge_protocol": 2,
+    "min_client_protocol": 1,
+    "max_request_body_bytes": 65536,
+    "no_standalone_mcp_server": true,
+    "verified_existing_upstream_methods": [
+      "capabilities",
+      "config.get",
+      "variables.list",
+      "variables.read",
+      "sampling.status",
+      "watch.list"
+    ]
+  },
+  "proposed_extension": {
+    "interface_status": "proposed",
+    "target_ticket": "T19",
+    "implemented_in_baseline": false,
+    "toolset": "lab",
+    "tools": [
+      {
+        "mcp_tool": "lab_status",
+        "bridge_method": "lab.status",
+        "read_only": true,
+        "idempotent": true,
+        "auto_starts_lab": false,
+        "allowed_params": []
+      },
+      {
+        "mcp_tool": "lab_start",
+        "bridge_method": "lab.start",
+        "read_only": false,
+        "idempotent": false,
+        "auto_starts_lab": true,
+        "allowed_params": ["timeoutSeconds"]
+      },
+      {
+        "mcp_tool": "lab_execute",
+        "bridge_method": "lab.execute",
+        "read_only": false,
+        "idempotent": false,
+        "auto_starts_lab": true,
+        "allowed_params": [
+          "code",
+          "scriptPath",
+          "experimentName",
+          "inputPath",
+          "config",
+          "selection",
+          "autoStart",
+          "timeoutSeconds",
+          "maxPreviewChars"
+        ]
+      },
+      {
+        "mcp_tool": "lab_results",
+        "bridge_method": "lab.results",
+        "read_only": true,
+        "idempotent": true,
+        "auto_starts_lab": false,
+        "allowed_params": ["runId", "limit", "maxPreviewChars"]
+      },
+      {
+        "mcp_tool": "lab_interrupt",
+        "bridge_method": "lab.interrupt",
+        "read_only": false,
+        "idempotent": false,
+        "auto_starts_lab": false,
+        "allowed_params": []
+      },
+      {
+        "mcp_tool": "lab_restart",
+        "bridge_method": "lab.restart",
+        "read_only": false,
+        "idempotent": false,
+        "auto_starts_lab": false,
+        "allowed_params": ["timeoutSeconds"]
+      },
+      {
+        "mcp_tool": "lab_stop",
+        "bridge_method": "lab.stop",
+        "read_only": false,
+        "idempotent": false,
+        "auto_starts_lab": false,
+        "allowed_params": ["timeoutSeconds"]
+      }
+    ],
+    "error_codes": [
+      {
+        "code": "LAB_NOT_INSTALLED",
+        "meaning": "当前环境未安装 emberprobe-lab 或找不到 emberlab 可执行文件；上游 EmberProbe 原有工具保持可用"
+      },
+      {
+        "code": "PROJECT_NOT_AUTHORIZED",
+        "meaning": "目标工作区未通过 emberlab init 初始化或配置非法，拒绝按需启动与执行"
+      },
+      {
+        "code": "BACKEND_NOT_RUNNING",
+        "meaning": "目标工程后端未运行且调用方显式禁用 autoStart，或调用 interrupt/restart"
+      },
+      {
+        "code": "KERNEL_BUSY",
+        "meaning": "目标工程持久化 Kernel 正忙于前台计算且排队超时，拒绝执行新请求"
+      },
+      {
+        "code": "SCRIPT_OUT_OF_WORKSPACE",
+        "meaning": "提交的 scriptPath 越出选中授权工程工作区边界"
+      },
+      {
+        "code": "INPUT_OUT_OF_WORKSPACE",
+        "meaning": "提交的 inputPath 越出选中授权工程工作区边界"
+      },
+      {
+        "code": "RUN_NOT_FOUND",
+        "meaning": "指定的 runId 在选中工程的运行记录目录中不存在"
+      },
+      {
+        "code": "INVALID_PARAMS",
+        "meaning": "请求参数不符合契约（含未知字段、试图传 workspace 覆盖、或 code/scriptPath 冲突/缺失）"
+      }
+    ]
+  },
+  "security_invariants": {
+    "workspace_pinned_by_bridge": true,
+    "forbid_workspace_override_param": true,
+    "forbid_additional_properties": true,
+    "forbid_shell_execution": true,
+    "forbid_token_leakage": true,
+    "upstream_usable_without_lab": true
+  }
+}

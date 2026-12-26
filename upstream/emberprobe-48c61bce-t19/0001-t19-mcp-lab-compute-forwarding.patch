@@ -1,0 +1,780 @@
+diff --git a/scripts/test-groups.js b/scripts/test-groups.js
+index de9f054..eaf167a 100644
+--- a/scripts/test-groups.js
++++ b/scripts/test-groups.js
+@@ -82,6 +82,7 @@ const TEST_GROUPS = Object.freeze({
+         "java-properties.test.js",
+         "jlink-driver-choice.test.js",
+         "jlink-probe-ready.test.js",
++        "lab-compute-service.test.js",
+         "large-object-read-budget.test.js",
+         "layered-sampling.test.js",
+         "layout-expansion-host.test.js",
+diff --git a/src/agent/client.js b/src/agent/client.js
+index baa6368..7359f51 100644
+--- a/src/agent/client.js
++++ b/src/agent/client.js
+@@ -842,6 +842,54 @@ const DIAGNOSTICS = {
+         "当前 XR-DAP 探针固件或 RTT 控制块配置不支持在 XR-DAP 上直接运行 RTT。",
+         ["配置精确 RTT 控制块地址或固件符号，或切换回 OpenOCD 采样后再启动 RTT。"],
+         false
++    ],
++    LAB_NOT_INSTALLED: [
++        "lab_setup",
++        "当前环境未安装 emberprobe-lab 或找不到 emberlab 命令，上游调试与采样工具仍可正常使用。",
++        ["按项目文档安装 emberprobe-lab，或确认 emberlab 位于 PATH / EMBERPROBE_LAB_COMMAND 中。"],
++        false
++    ],
++    PROJECT_NOT_AUTHORIZED: [
++        "lab_authorization",
++        "目标工作区未初始化为授权的 EmberProbe Lab 工程或配置无效。",
++        ["在目标工程目录运行 emberlab init 后再调用 {{method:lab.status}} 或 {{method:lab.start}}。"],
++        false
++    ],
++    BACKEND_NOT_RUNNING: [
++        "lab_state",
++        "目标工程的 Lab 后端尚未运行。",
++        ["调用 {{method:lab.start}} 启动，或在 {{method:lab.execute}} 中保持 autoStart=true 按需启动。"],
++        false
++    ],
++    KERNEL_BUSY: [
++        "lab_state",
++        "目标工程持久化 Kernel 正忙于其他前台计算。",
++        ["先用 {{method:lab.status}} 查看活动执行，或调用 {{method:lab.interrupt}} 中断前台计算后重试。"],
++        true
++    ],
++    SCRIPT_OUT_OF_WORKSPACE: [
++        "lab_authorization",
++        "提交的脚本路径越出了选中授权工程的工作区边界。",
++        ["将脚本保存在当前授权工程内并使用相对路径重新提交。"],
++        false
++    ],
++    INPUT_OUT_OF_WORKSPACE: [
++        "lab_authorization",
++        "指定的录制输入文件路径越出了选中授权工程的工作区边界。",
++        ["将录制数据置于当前授权工程目录内后重新提交。"],
++        false
++    ],
++    RUN_NOT_FOUND: [
++        "lab_results",
++        "选中工程中未找到指定的 runId 固化运行记录。",
++        ["不带 runId 调用 {{method:lab.results}} 列出当前工程可用的历史运行标识。"],
++        false
++    ],
++    LAB_BRIDGE_TIMEOUT: [
++        "lab_runtime",
++        "Lab 计算转发进程超过预算未返回，实际执行状态未知。",
++        ["先调用 {{method:lab.status}} 与 {{method:lab.results}} 核对实际状态，不要盲目重复提交。"],
++        false
+     ]
+ };
+
+@@ -867,7 +915,9 @@ const READ_ONLY_METHODS = new Set([
+     "variables.list",
+     "watch.list",
+     "chart.panels.list",
+-    "chart.history.status"
++    "chart.history.status",
++    "lab.status",
++    "lab.results"
+ ]);
+
+ // Observation methods do not change the target, workspace or extension state, but may touch hardware or install a USB
+@@ -941,7 +991,12 @@ const STATUS_QUERY_FOR = {
+     "sampling.configure": "sampling.status",
+     "debug.breakpoints.update": "debug.breakpoints.list",
+     "peripherals.write": "peripherals.read",
+-    "variables.write": "variables.read"
++    "variables.write": "variables.read",
++    "lab.start": "lab.status",
++    "lab.execute": "lab.status",
++    "lab.interrupt": "lab.status",
++    "lab.restart": "lab.status",
++    "lab.stop": "lab.status"
+ };
+
+ function isReadOnlyMethod(method) {
+@@ -1122,6 +1177,8 @@ function send(located, channel, method, params, budget, signal) {
+ function requestBudget(method, timeoutMs) {
+     let defaultMs = DRIVER_SETUP_METHODS.has(method) ? 360000 : 20000;
+     if (method === "config.set") defaultMs = 120000;
++    if (method === "lab.execute") defaultMs = 100000;
++    if (method === "lab.start" || method === "lab.restart") defaultMs = 45000;
+     if (method === "debug.start") defaultMs += DEFAULT_IMAGE_START_AND_STATE_TIMEOUT_MS;
+     return Math.max(1000, Math.min(2147483647, Number(timeoutMs) || defaultMs));
+ }
+diff --git a/src/composition.js b/src/composition.js
+index acd86ad..fd5fc91 100644
+--- a/src/composition.js
++++ b/src/composition.js
+@@ -31,6 +31,7 @@ const { AgentFlashService } = require("./services/agentFlashService");
+ const { FaultService } = require("./services/faultService");
+ const { AgentService } = require("./services/agentService");
+ const { AgentPermissions } = require("./services/agentPermissions");
++const { LabComputeService } = require("./services/labComputeService");
+ const { createAgentRoutes } = require("./services/agentRoutes");
+ const { ElfService } = require("./services/elfService");
+ const { OpenOcdStatusService } = require("./services/openocdStatusService");
+@@ -667,6 +668,7 @@ function createServices(host, context, { vscode }) {
+         backendRouter,
+         runtimeSampleHold: new RuntimeSampleHold(),
+         samplingCoordinator: new SamplingCoordinator(),
++        labComputeService: new LabComputeService(host),
+         rtosViewService: new RtosViewService(debugBridge, {
+             isBackendUnsupported: () =>
+                 host._samplingConfiguration?.status().capabilities?.rtos?.state === "unsupported"
+diff --git a/src/mainViewProvider.js b/src/mainViewProvider.js
+index a0f7ef0..4b9e90f 100644
+--- a/src/mainViewProvider.js
++++ b/src/mainViewProvider.js
+@@ -224,6 +224,7 @@ class MainViewProvider {
+         this._agentService = services.agentService;
+         this._mcpRegistration = services.mcpRegistration;
+         this._legacySkillsCleanup = services.legacySkillsCleanup;
++        this._labComputeService = services.labComputeService;
+         this._latestSidebarSamples = this._liveWatchService.latestSidebarSamples;
+         this.samplingFrequencyConfigurationChanged();
+         this.registerCommandHandlers();
+diff --git a/src/mcp/tools.js b/src/mcp/tools.js
+index 3c612b9..3396966 100644
+--- a/src/mcp/tools.js
++++ b/src/mcp/tools.js
+@@ -14,7 +14,7 @@ const AGENT_CONFIG_SCHEMAS = Object.fromEntries(
+ );
+ const { MIN_FREQUENCY_HZ, MAX_FREQUENCY_HZ, XRDAP_MAX_FREQUENCY_HZ } = require("../samplingFrequency");
+
+-const TOOLSETS = Object.freeze(["core", "debug", "cubemx"]);
++const TOOLSETS = Object.freeze(["core", "debug", "cubemx", "lab"]);
+
+ const str = (description, extra = {}) => ({ type: "string", description, ...extra });
+ const int = (description, minimum, maximum, extra = {}) => ({
+@@ -1204,6 +1204,146 @@ const TOOLS = [
+         methods: ["cubemx.cancel"],
+         inputSchema: object({ operationId: str("Operation id") }),
+         request: (args) => ({ method: "cubemx.cancel", params: args })
++    },
++    {
++        name: "lab_status",
++        toolset: "lab",
++        title: "Query EmberProbe Lab status",
++        description:
++            "Query Lab backend and persistent Kernel status for the selected authorized workspace (read-only; never auto-starts Lab).",
++        methods: ["lab.status"],
++        inputSchema: object({}),
++        request: () => ({ method: "lab.status", params: {} })
++    },
++    {
++        name: "lab_start",
++        toolset: "lab",
++        title: "Start EmberProbe Lab backend",
++        description:
++            "Start or idempotently reuse the Lab backend and persistent Kernel in the selected authorized workspace.",
++        methods: ["lab.start"],
++        inputSchema: object({
++            timeoutSeconds: {
++                type: "number",
++                description: "Startup timeout in seconds (1-600).",
++                exclusiveMinimum: 0,
++                maximum: 600
++            }
++        }),
++        request: (args = {}) => ({
++            method: "lab.start",
++            params: args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {},
++            timeoutMs: (args.timeoutSeconds || 30) * 1000 + 15000
++        })
++    },
++    {
++        name: "lab_execute",
++        toolset: "lab",
++        title: "Execute Lab snippet or script",
++        description:
++            "Submit a Python snippet or workspace script to the selected authorized project's persistent Kernel (starts Lab on demand by default) and return traceable run/execution IDs, summary, artifact paths, and errors.",
++        methods: ["lab.execute"],
++        inputSchema: object({
++            code: str("Ad-hoc Python snippet to execute (mutually exclusive with scriptPath).", { minLength: 1 }),
++            scriptPath: str("Workspace-relative or in-workspace Python script path (mutually exclusive with code).", {
++                minLength: 1
++            }),
++            experimentName: str("Optional experiment name for the solidified run.", { minLength: 1 }),
++            inputPath: str("Optional recorded dataset JSON path inside the selected workspace.", { minLength: 1 }),
++            config: { type: "object", description: "Optional JSON configuration object for the run." },
++            selection: { type: "object", description: "Optional channel/time range selection metadata." },
++            autoStart: bool("Start the selected project's Lab backend on demand if stopped (default true)."),
++            timeoutSeconds: {
++                type: "number",
++                description: "Execution timeout in seconds (0.1-600).",
++                exclusiveMinimum: 0,
++                maximum: 600
++            },
++            maxPreviewChars: int("Max stdout/stderr preview characters returned inline.", 256, 16000)
++        }),
++        request: (args = {}) => {
++            const hasCode = typeof args.code === "string" && args.code.trim().length > 0;
++            const hasScript = typeof args.scriptPath === "string" && args.scriptPath.trim().length > 0;
++            if (hasCode === hasScript) {
++                throw Object.assign(new Error("Provide exactly one of code or scriptPath."), {
++                    code: "INVALID_PARAMS",
++                    category: "input",
++                    retryable: false
++                });
++            }
++            const params = { ...args, autoStart: args.autoStart !== undefined ? args.autoStart : true };
++            return {
++                method: "lab.execute",
++                params,
++                timeoutMs: (args.timeoutSeconds || 60) * 1000 + 35000
++            };
++        }
++    },
++    {
++        name: "lab_results",
++        toolset: "lab",
++        title: "Read Lab run summaries and artifacts",
++        description:
++            "Read-only query for solidified run summaries or one run's summary, artifacts, logs, and errors in the selected workspace (works offline without executing code).",
++        methods: ["lab.results"],
++        inputSchema: object({
++            runId: str("Optional solidified run_id to inspect in detail.", { minLength: 1 }),
++            limit: int("Max number of recent run summaries when runId is omitted.", 1, 100),
++            maxPreviewChars: int("Max stdout/stderr preview characters returned inline.", 256, 16000)
++        }),
++        request: (args = {}) => ({ method: "lab.results", params: args })
++    },
++    {
++        name: "lab_interrupt",
++        toolset: "lab",
++        title: "Interrupt Lab foreground execution",
++        description:
++            "Interrupt only the selected workspace's foreground Kernel execution while preserving its interactive namespace.",
++        methods: ["lab.interrupt"],
++        inputSchema: object({}),
++        request: () => ({ method: "lab.interrupt", params: {} })
++    },
++    {
++        name: "lab_restart",
++        toolset: "lab",
++        title: "Restart Lab persistent Kernel",
++        description:
++            "Restart only the selected workspace's persistent Kernel, clearing its interactive variables while keeping the backend and other projects unaffected.",
++        methods: ["lab.restart"],
++        inputSchema: object({
++            timeoutSeconds: {
++                type: "number",
++                description: "Restart timeout in seconds (1-600).",
++                exclusiveMinimum: 0,
++                maximum: 600
++            }
++        }),
++        request: (args = {}) => ({
++            method: "lab.restart",
++            params: args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {},
++            timeoutMs: (args.timeoutSeconds || 30) * 1000 + 15000
++        })
++    },
++    {
++        name: "lab_stop",
++        toolset: "lab",
++        title: "Stop Lab project backend",
++        description:
++            "Stop only the selected workspace's Lab backend and persistent Kernel and clean up its runtime state.",
++        methods: ["lab.stop"],
++        inputSchema: object({
++            timeoutSeconds: {
++                type: "number",
++                description: "Shutdown timeout in seconds (1-600).",
++                exclusiveMinimum: 0,
++                maximum: 600
++            }
++        }),
++        request: (args = {}) => ({
++            method: "lab.stop",
++            params: args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {},
++            timeoutMs: (args.timeoutSeconds || 10) * 1000 + 15000
++        })
+     }
+ ];
+
+diff --git a/src/services/agentRoutes.js b/src/services/agentRoutes.js
+index 6a706b2..364ced3 100644
+--- a/src/services/agentRoutes.js
++++ b/src/services/agentRoutes.js
+@@ -4,6 +4,7 @@ const { matchesUsbIds, normalizeInventoryQuery } = require("../hardware/probePro
+ const { AgentDebugInspection } = require("./agentDebugInspection");
+ const { RttAgentService } = require("./rttAgentService");
+ const { AgentDataBreakpoints } = require("./agentDataBreakpoints");
++const { LabComputeService } = require("./labComputeService");
+ const { createDefaultBackendRegistry } = require("../backends");
+
+ const FEATURES = {
+@@ -63,6 +64,8 @@ function createAgentRoutes(host, probes = listProbes) {
+             bridge: host._debugBridge,
+             group: host._sidebarDataBreakpoints
+         }));
++    let labCompute;
++    const labComputeService = () => (host._labComputeService || (labCompute ||= new LabComputeService(host)));
+     const routes = {
+         "config.get": async (params) => {
+             const snapshot = await host._configurationSnapshot();
+@@ -264,7 +267,15 @@ function createAgentRoutes(host, probes = listProbes) {
+             if (params?.type !== "data") return host._debugControlService.updateBreakpoints(params || {});
+             if (!externalDebug()) host._samplingConfiguration?.assertAvailable("dataBreakpoints");
+             return dataBreakpoints().update(params);
+-        }
++        },
++        // Lab 可选计算转发路由：复用现有 Bridge 鉴权与工作区信任边界，不依赖硬件探针后端。
++        "lab.status": (params, context) => labComputeService().call("lab.status", params || {}, context),
++        "lab.start": (params, context) => labComputeService().call("lab.start", params || {}, context),
++        "lab.execute": (params, context) => labComputeService().call("lab.execute", params || {}, context),
++        "lab.results": (params, context) => labComputeService().call("lab.results", params || {}, context),
++        "lab.interrupt": (params, context) => labComputeService().call("lab.interrupt", params || {}, context),
++        "lab.restart": (params, context) => labComputeService().call("lab.restart", params || {}, context),
++        "lab.stop": (params, context) => labComputeService().call("lab.stop", params || {}, context)
+     };
+     for (const [method, feature] of Object.entries(FEATURES)) {
+         const handle = routes[method];
+diff --git a/src/services/labComputeService.js b/src/services/labComputeService.js
+new file mode 100644
+index 0000000..0d72e3d
+--- /dev/null
++++ b/src/services/labComputeService.js
+@@ -0,0 +1,253 @@
++"use strict";
++
++/**
++ * 面向现有 EmberProbe MCP 与 Agent Bridge 的可选 Lab 计算转发服务（v0.1 T19）。
++ * 仅在选中授权工程通过无 shell 子进程调用已安装的 emberlab，未安装 Lab 时优雅降级为
++ * LAB_NOT_INSTALLED，不影响上游任何调试、变量读写或采样功能。
++ */
++const { spawn } = require("child_process");
++const path = require("path");
++
++const LAB_COMPUTE_METHODS = Object.freeze([
++    "lab.status",
++    "lab.start",
++    "lab.execute",
++    "lab.results",
++    "lab.interrupt",
++    "lab.restart",
++    "lab.stop"
++]);
++const LAB_COMPUTE_METHOD_SET = new Set(LAB_COMPUTE_METHODS);
++const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
++const MAX_STDERR_BYTES = 32 * 1024;
++const DEFAULT_METHOD_TIMEOUT_MS = 25000;
++const MAX_TIMEOUT_MS = 660000;
++
++function makeLabError(code, message, extra = {}) {
++    return Object.assign(new Error(message), {
++        code,
++        category: extra.category || "lab_runtime",
++        retryable: Boolean(extra.retryable),
++        details: extra.details || {}
++    });
++}
++
++function labNotInstalledError(command, reason) {
++    return makeLabError(
++        "LAB_NOT_INSTALLED",
++        `当前环境未安装或未找到 EmberProbe Lab 命令（${command}），上游调试与采样功能仍可正常使用。`,
++        {
++            category: "lab_setup",
++            retryable: false,
++            details: {
++                command,
++                reason: reason || "ENOENT",
++                upstreamAvailable: true
++            }
++        }
++    );
++}
++
++function parseArgsOverride(raw) {
++    if (!raw || typeof raw !== "string") return null;
++    try {
++        const parsed = JSON.parse(raw);
++        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed;
++    } catch {
++        /* 忽略格式不合法的参数覆盖，回退默认参数 */
++    }
++    return null;
++}
++
++function computeTimeoutMs(method, params) {
++    const rawSec = params && typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : null;
++    const validSec = rawSec !== null && Number.isFinite(rawSec) && rawSec > 0 ? rawSec : null;
++    if (method === "lab.execute") {
++        const base = (validSec ?? 60) * 1000 + 35000;
++        return Math.min(MAX_TIMEOUT_MS, Math.max(20000, base));
++    }
++    if (method === "lab.start" || method === "lab.restart") {
++        const base = (validSec ?? 30) * 1000 + 15000;
++        return Math.min(MAX_TIMEOUT_MS, Math.max(20000, base));
++    }
++    if (method === "lab.stop") {
++        const base = (validSec ?? 10) * 1000 + 10000;
++        return Math.min(MAX_TIMEOUT_MS, Math.max(15000, base));
++    }
++    return DEFAULT_METHOD_TIMEOUT_MS;
++}
++
++function parseEnvelope(stdoutText, stderrText, exitCode, command) {
++    const trimmed = stdoutText.trim();
++    if (!trimmed) {
++        const detail = stderrText.trim().slice(0, 500);
++        throw makeLabError(
++            "LAB_BRIDGE_FAILED",
++            `EmberProbe Lab 转发进程未返回有效 JSON（退出码 ${exitCode}）。`,
++            { details: { exitCode, command, stderrPreview: detail } }
++        );
++    }
++    let parsed;
++    try {
++        parsed = JSON.parse(trimmed);
++    } catch {
++        throw makeLabError("LAB_BRIDGE_FAILED", "EmberProbe Lab 转发进程返回了非法 JSON。", {
++            details: { exitCode, command }
++        });
++    }
++    if (!parsed || typeof parsed !== "object") {
++        throw makeLabError("LAB_BRIDGE_FAILED", "EmberProbe Lab 转发响应格式无效。", {
++            details: { exitCode, command }
++        });
++    }
++    if (parsed.ok === true) return parsed.result;
++    const err = parsed.error && typeof parsed.error === "object" ? parsed.error : {};
++    throw makeLabError(err.code || "LAB_BRIDGE_FAILED", err.message || "Lab 计算请求执行失败。", {
++        category: err.category || "lab_runtime",
++        retryable: Boolean(err.retryable),
++        details: err.details && typeof err.details === "object" ? err.details : {}
++    });
++}
++
++class LabComputeService {
++    constructor(host, options = {}) {
++        this.host = host || {};
++        this._workspaceProvider = typeof options.workspaceProvider === "function" ? options.workspaceProvider : null;
++        this._command = typeof options.command === "string" && options.command.trim() ? options.command.trim() : null;
++        this._baseArgs = Array.isArray(options.baseArgs) ? [...options.baseArgs] : null;
++        this._enabled = options.enabled !== false;
++        this._env = options.env || process.env;
++        this._spawn = typeof options.spawn === "function" ? options.spawn : spawn;
++    }
++
++    _resolveWorkspace() {
++        const raw =
++            this._workspaceProvider?.() ||
++            this.host?._agentService?.workspaceProvider?.() ||
++            this.host?._commandContext?.()?.cwd ||
++            "";
++        if (typeof raw !== "string" || !raw.trim()) {
++            throw makeLabError(
++                "LAB_WORKSPACE_UNAVAILABLE",
++                "当前 EmberProbe 窗口未绑定工作区目录，无法定位目标 Lab 工程。",
++                { category: "lab_project", retryable: false }
++            );
++        }
++        return path.resolve(raw);
++    }
++
++    _resolveCommandSpec() {
++        if (!this._enabled || this._env.EMBERPROBE_LAB_DISABLED === "1") {
++            throw labNotInstalledError(this._command || "emberlab", "disabled");
++        }
++        const envCmd = typeof this._env.EMBERPROBE_LAB_COMMAND === "string" ? this._env.EMBERPROBE_LAB_COMMAND.trim() : "";
++        const command = this._command || envCmd || "emberlab";
++        const envArgs = parseArgsOverride(this._env.EMBERPROBE_LAB_ARGS);
++        const baseArgs = this._baseArgs || envArgs || ["mcp-dispatch"];
++        return { command, baseArgs };
++    }
++
++    async call(method, params = {}, context = null) {
++        if (!LAB_COMPUTE_METHOD_SET.has(method)) {
++            throw makeLabError("METHOD_NOT_FOUND", `不支持的 Lab 计算方法：${method}`, { category: "input" });
++        }
++        if (params !== null && (typeof params !== "object" || Array.isArray(params))) {
++            throw makeLabError("INVALID_PARAMS", "请求参数必须为 JSON 对象。", { category: "input" });
++        }
++        const workspace = this._resolveWorkspace();
++        const { command, baseArgs } = this._resolveCommandSpec();
++        const timeoutMs = computeTimeoutMs(method, params || {});
++        const argv = [...baseArgs, "--workspace", workspace, "--method", method];
++        return this._runProcess(command, argv, workspace, params || {}, timeoutMs, context);
++    }
++
++    _runProcess(command, argv, workspace, params, timeoutMs, context) {
++        const env = { ...this._env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
++        return new Promise((resolve, reject) => {
++            let settled = false;
++            const finish = (err, value) => {
++                if (settled) return;
++                settled = true;
++                clearTimeout(timer);
++                unsubscribeAbort?.();
++                if (err) reject(err);
++                else resolve(value);
++            };
++            const child = this._spawn(command, argv, {
++                cwd: workspace,
++                env,
++                shell: false,
++                windowsHide: true,
++                stdio: ["pipe", "pipe", "pipe"]
++            });
++            const killChild = () => {
++                try {
++                    child.kill();
++                } catch {
++                    /* 忽略已退出进程 */
++                }
++            };
++            const timer = setTimeout(() => {
++                killChild();
++                finish(
++                    makeLabError("LAB_BRIDGE_TIMEOUT", `Lab 计算转发超出预算（${timeoutMs}ms）。`, {
++                        category: "lab_runtime",
++                        retryable: false,
++                        details: { timeoutMs }
++                    })
++                );
++            }, timeoutMs);
++            const unsubscribeAbort = context?.onAbort?.(() => {
++                killChild();
++                finish(makeLabError("LAB_REQUEST_ABORTED", "上游 Bridge 连接已中止。", { retryable: false }));
++            });
++
++            const stdoutChunks = [];
++            const stderrChunks = [];
++            let stdoutBytes = 0;
++            let stderrBytes = 0;
++
++            child.stdout.on("data", (chunk) => {
++                stdoutBytes += chunk.length;
++                if (stdoutBytes <= MAX_STDOUT_BYTES) stdoutChunks.push(chunk);
++            });
++            child.stderr.on("data", (chunk) => {
++                stderrBytes += chunk.length;
++                if (stderrBytes <= MAX_STDERR_BYTES) stderrChunks.push(chunk);
++            });
++            child.on("error", (err) => {
++                if (err && err.code === "ENOENT") {
++                    finish(labNotInstalledError(command, "ENOENT"));
++                    return;
++                }
++                finish(
++                    makeLabError("LAB_BRIDGE_FAILED", `启动 EmberProbe Lab 进程失败：${err?.message || err}`, {
++                        details: { command, errorCode: err?.code || "" }
++                    })
++                );
++            });
++            child.on("close", (code) => {
++                if (stdoutBytes > MAX_STDOUT_BYTES) {
++                    finish(makeLabError("LAB_OUTPUT_TOO_LARGE", "Lab 转发响应超过 2 MiB 上限。"));
++                    return;
++                }
++                try {
++                    const outText = Buffer.concat(stdoutChunks).toString("utf8");
++                    const errText = Buffer.concat(stderrChunks).toString("utf8");
++                    finish(null, parseEnvelope(outText, errText, code, command));
++                } catch (err) {
++                    finish(err);
++                }
++            });
++            child.stdin.on("error", () => {});
++            child.stdin.end(JSON.stringify(params));
++        });
++    }
++}
++
++module.exports = {
++    LAB_COMPUTE_METHODS,
++    LabComputeService,
++    computeTimeoutMs,
++    labNotInstalledError
++};
+diff --git a/test/agent-routes.test.js b/test/agent-routes.test.js
+index 6dcee69..e54fed8 100644
+--- a/test/agent-routes.test.js
++++ b/test/agent-routes.test.js
+@@ -148,7 +148,14 @@ const { scenario } = require("./helpers/scenario");
+             "rtt.start",
+             "rtt.stop",
+             "rtt.write",
+-            "rtt.input.permission"
++            "rtt.input.permission",
++            "lab.status",
++            "lab.start",
++            "lab.execute",
++            "lab.results",
++            "lab.interrupt",
++            "lab.restart",
++            "lab.stop"
+         ])
+     );
+     // Data breakpoints go to the sidebar's watchpoint group in the built-in debugger, not to VS Code breakpoints;
+diff --git a/test/lab-compute-service.test.js b/test/lab-compute-service.test.js
+new file mode 100644
+index 0000000..a6bc1a0
+--- /dev/null
++++ b/test/lab-compute-service.test.js
+@@ -0,0 +1,160 @@
++"use strict";
++
++/**
++ * v0.1 T19 上游零硬件单元测试：验证 LabComputeService 转发、未安装 Lab 降级、
++ * 上游既有能力保持可用、工作区锁定及 MCP 工具元数据一致性。
++ */
++const assert = require("assert");
++const fs = require("fs");
++const os = require("os");
++const path = require("path");
++const { createAgentRoutes } = require("../src/services/agentRoutes");
++const { LabComputeService, LAB_COMPUTE_METHODS } = require("../src/services/labComputeService");
++const {
++    READ_ONLY_METHODS,
++    OBSERVATION_METHODS,
++    STATUS_QUERY_FOR,
++    DIAGNOSTICS,
++    diagnosticForError
++} = require("../src/agent/client");
++const tools = require("../src/mcp/tools");
++
++async function run() {
++    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ep-t19-unit-"));
++    try {
++        // 1. 验证未安装 Lab 时返回结构化 LAB_NOT_INSTALLED，且上游 config.get / variables.list 仍可用。
++        const missingCmd = path.join(tmpDir, "nonexistent-emberlab-binary");
++        const host = {
++            _commandContext: () => ({ cwd: tmpDir }),
++            _configurationSnapshot: async () => ({ backend: "openocd", elf: "/tmp/demo.elf" }),
++            _agentOps: {
++                listVariables: async () => ({ items: [{ name: "g_temp", type: "f32" }], total: 1 })
++            },
++            _labComputeService: new LabComputeService(
++                { _commandContext: () => ({ cwd: tmpDir }) },
++                { command: missingCmd }
++            )
++        };
++        const routes = createAgentRoutes(host, () => []);
++
++        for (const method of LAB_COMPUTE_METHODS) {
++            assert.strictEqual(typeof routes[method], "function", `missing route ${method}`);
++        }
++
++        await assert.rejects(
++            () => routes["lab.status"]({}),
++            (err) => err && err.code === "LAB_NOT_INSTALLED" && err.details?.upstreamAvailable === true
++        );
++        const cfg = await routes["config.get"]({});
++        assert.strictEqual(cfg.backend, "openocd");
++        const vars = await routes["variables.list"]({});
++        assert.strictEqual(vars.total, 1);
++
++        // 2. 验证 MCP 工具目录映射、路由双射、只读注解与状态查询超时诊断表一致。
++        const allRoutes = Object.keys(createAgentRoutes({}, () => []));
++        const mappedMethods = new Set();
++        for (const tool of tools.TOOLS) {
++            assert.match(tool.name, /^[a-z]+(_[a-z]+)*$/);
++            assert.ok(tools.TOOLSETS.includes(tool.toolset));
++            for (const method of tool.methods) {
++                assert.ok(allRoutes.includes(method), `tool ${tool.name} maps missing route ${method}`);
++                mappedMethods.add(method);
++            }
++        }
++        for (const method of allRoutes) {
++            assert.ok(
++                mappedMethods.has(method) || tools.EXCLUDED_METHODS.includes(method),
++                `route ${method} is neither mapped nor excluded`
++            );
++        }
++        assert.ok(tools.TOOLSETS.includes("lab"), "TOOLSETS must include lab");
++        const labTools = tools.TOOLS.filter((item) => item.toolset === "lab");
++        assert.strictEqual(labTools.length, 7);
++
++        const byName = Object.fromEntries(labTools.map((item) => [item.name, item]));
++        assert.strictEqual(tools.annotations(byName.lab_status).readOnlyHint, true);
++        assert.strictEqual(tools.annotations(byName.lab_status).idempotentHint, true);
++        assert.strictEqual(tools.annotations(byName.lab_results).readOnlyHint, true);
++        assert.strictEqual(tools.annotations(byName.lab_results).idempotentHint, true);
++        assert.strictEqual(tools.annotations(byName.lab_execute).readOnlyHint, false);
++        assert.strictEqual(tools.annotations(byName.lab_interrupt).readOnlyHint, false);
++        assert.strictEqual(tools.annotations(byName.lab_restart).readOnlyHint, false);
++        assert.strictEqual(tools.annotations(byName.lab_stop).readOnlyHint, false);
++
++        for (const tool of labTools) {
++            assert.strictEqual(tool.inputSchema.additionalProperties, false);
++            assert.strictEqual(tool.inputSchema.properties.workspace, undefined);
++        }
++
++        // 校验 lab_execute 的 code 与 scriptPath 互斥约束。
++        assert.throws(
++            () => byName.lab_execute.request({ code: "x=1", scriptPath: "a.py" }),
++            (err) => err && err.code === "INVALID_PARAMS"
++        );
++        assert.throws(
++            () => byName.lab_execute.request({}),
++            (err) => err && err.code === "INVALID_PARAMS"
++        );
++        const execReq = byName.lab_execute.request({ code: "1 + 1" });
++        assert.strictEqual(execReq.method, "lab.execute");
++        assert.strictEqual(execReq.params.autoStart, true);
++
++        // 校验 READ_ONLY_METHODS / STATUS_QUERY_FOR / DIAGNOSTICS 同步完整。
++        assert.ok(READ_ONLY_METHODS.has("lab.status"));
++        assert.ok(READ_ONLY_METHODS.has("lab.results"));
++        assert.ok(OBSERVATION_METHODS.has("lab.status"));
++        assert.ok(OBSERVATION_METHODS.has("lab.results"));
++        assert.strictEqual(STATUS_QUERY_FOR["lab.execute"], "lab.status");
++        assert.ok(DIAGNOSTICS.LAB_NOT_INSTALLED);
++        const diag = diagnosticForError(
++            Object.assign(new Error("missing"), { code: "LAB_NOT_INSTALLED" }),
++            { operation: "lab.status", methodLabel: tools.toolForMethod }
++        );
++        assert.strictEqual(diag.error.code, "LAB_NOT_INSTALLED");
++        assert.strictEqual(diag.error.retryable, false);
++
++        // 3. 验证通过模拟子进程转发严格传递 Bridge 锁定工作区并透传结构化结果与错误。
++        const fakeBin = path.join(tmpDir, "fake_lab.js");
++        fs.writeFileSync(
++            fakeBin,
++            [
++                "const chunks = [];",
++                "process.stdin.on('data', (c) => chunks.push(c));",
++                "process.stdin.on('end', () => {",
++                "  const params = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');",
++                "  const wsIdx = process.argv.indexOf('--workspace');",
++                "  const mIdx = process.argv.indexOf('--method');",
++                "  const ws = process.argv[wsIdx + 1];",
++                "  const method = process.argv[mIdx + 1];",
++                "  if (params.triggerError) {",
++                "    process.stdout.write(JSON.stringify({ ok: false, error: { code: 'PROJECT_NOT_AUTHORIZED', message: 'uninit' } }));",
++                "    return;",
++                "  }",
++                "  process.stdout.write(JSON.stringify({ ok: true, result: { workspace: ws, method, echoed: params } }));",
++                "});"
++            ].join("\n"),
++            "utf8"
++        );
++        const svc = new LabComputeService(
++            { _commandContext: () => ({ cwd: tmpDir }) },
++            { command: process.execPath, baseArgs: [fakeBin] }
++        );
++        const res = await svc.call("lab.execute", { code: "print(1)", autoStart: true });
++        assert.strictEqual(res.workspace, path.resolve(tmpDir));
++        assert.strictEqual(res.method, "lab.execute");
++        assert.strictEqual(res.echoed.code, "print(1)");
++
++        await assert.rejects(
++            () => svc.call("lab.status", { triggerError: true }),
++            (err) => err && err.code === "PROJECT_NOT_AUTHORIZED"
++        );
++        console.log("lab-compute-service.test.js passed");
++    } finally {
++        fs.rmSync(tmpDir, { recursive: true, force: true });
++    }
++}
++
++run().catch((err) => {
++    console.error(err);
++    process.exit(1);
++});
