@@ -132,7 +132,7 @@
                  type: "availableVariablesReset",
 --- /dev/null
 +++ b/src/services/labStreamService.js
-@@ -0,0 +1,1031 @@
+@@ -0,0 +1,1059 @@
 +"use strict";
 +
 +const crypto = require("crypto");
@@ -410,10 +410,10 @@
 +        if (!isPlainObject(params)) {
 +            throw codedError("INVALID_PARAMS", "lab.subscribe expects an object");
 +        }
-+        if (params.independent_of_chart_ui === false) {
++        if (params.independent_of_chart_ui !== true) {
 +            throw codedError(
 +                "CHART_DEPENDENT_SUBSCRIPTION_REJECTED",
-+                "Lab subscriptions must remain independent of chart UI state"
++                "Lab subscriptions must explicitly declare independent_of_chart_ui=true"
 +            );
 +        }
 +        const consumerId = typeof params.consumer_id === "string" ? params.consumer_id.trim() : "";
@@ -524,8 +524,14 @@
 +            .randomBytes(3)
 +            .toString("hex")}`;
 +        const initialCursor = formatCursor(this.sessionId, subscriptionId, this.historyRevision, 0);
-+        const typeMap = new Map(accepted.map((ch) => [ch.rawName, ch.watchItem]));
-+        const channelByRawName = new Map(accepted.map((ch) => [ch.rawName, ch]));
++        const typeMap = new Map();
++        const channelsByRawName = new Map();
++        for (const ch of accepted) {
++            if (!typeMap.has(ch.rawName)) typeMap.set(ch.rawName, ch.watchItem);
++            const bucket = channelsByRawName.get(ch.rawName) || [];
++            bucket.push(ch);
++            channelsByRawName.set(ch.rawName, bucket);
++        }
 +        const sub = {
 +            subscriptionId,
 +            consumerId,
@@ -541,7 +547,7 @@
 +            batches: [],
 +            channels: accepted,
 +            typeMap,
-+            channelByRawName,
++            channelsByRawName,
 +            latestSamples: new Map(),
 +            pendingGapReason: null,
 +            ended: false,
@@ -615,6 +621,13 @@
 +        } catch {
 +            // 回滚阶段仅恢复剩余消费者的采样计划，保留主错误向上抛出。
 +        }
++    }
++
++    _syncPlanAfterInvalidation() {
++        const sampling = this.host._sampling;
++        if (!sampling) return;
++        sampling.invalidateConsumerTypes?.();
++        this._applyCurrentPlanBestEffort(sampling);
 +    }
 +
 +    _rollbackFailedSubscribe(subscriptionId, sub) {
@@ -988,16 +1001,29 @@
 +        for (const sample of rawSamples) {
 +            if (!sample?.name) continue;
 +            rawMap.set(sample.name, sample);
-+            if (!sub.channelByRawName.has(sample.name)) continue;
++            if (!sub.channelsByRawName.has(sample.name)) continue;
 +            directSeen.add(sample.name);
 +            selectedRaw.push(sample);
 +        }
++        const derivedSeen = new Set();
 +        for (const ch of sub.channels) {
-+            if (directSeen.has(ch.rawName)) continue;
++            if (directSeen.has(ch.rawName) || derivedSeen.has(ch.rawName)) continue;
 +            const derived = extractParentMemberSample(rawMap, ch.watchItem, t);
-+            if (derived) selectedRaw.push(derived);
++            if (!derived) continue;
++            derivedSeen.add(ch.rawName);
++            selectedRaw.push(derived);
 +        }
 +        return selectedRaw;
++    }
++
++    _appendWireSamplesForTargets(targets, decodedItem, t, hostReceivedAt, wireSamples) {
++        const sampleTime = Number.isFinite(decodedItem.t) ? decodedItem.t : t;
++        for (const ch of targets) {
++            if (!this.observedSinceByName.has(ch.rawName)) {
++                this.observedSinceByName.set(ch.rawName, sampleTime);
++            }
++            wireSamples.push(buildWireSample(ch, decodedItem, sampleTime, hostReceivedAt));
++        }
 +    }
 +
 +    _decodeFrameForSub(sub, rawSamples, t, hostReceivedAt) {
@@ -1013,13 +1039,9 @@
 +        );
 +        const wireSamples = [];
 +        for (const item of decoded.scalarSamples) {
-+            const ch = sub.channelByRawName.get(item.name);
-+            if (!ch) continue;
-+            const sampleTime = Number.isFinite(item.t) ? item.t : t;
-+            if (!this.observedSinceByName.has(ch.rawName)) {
-+                this.observedSinceByName.set(ch.rawName, sampleTime);
-+            }
-+            wireSamples.push(buildWireSample(ch, item, sampleTime, hostReceivedAt));
++            const targets = sub.channelsByRawName.get(item.name);
++            if (!targets) continue;
++            this._appendWireSamplesForTargets(targets, item, t, hostReceivedAt, wireSamples);
 +        }
 +        return wireSamples;
 +    }
@@ -1122,13 +1144,16 @@
 +        this.sessionGeneration += 1;
 +        this.sessionId = `sess-live-${this.sessionGeneration}`;
 +        this.observedSinceByName.clear();
++        let invalidated = 0;
 +        for (const sub of this.subscriptions.values()) {
 +            if (sub.sessionId === this.sessionId || sub.sessionChanged) continue;
 +            sub.sessionChanged = true;
 +            sub.changedToSessionId = this.sessionId;
 +            sub.sessionChangeReason = reason;
++            invalidated += 1;
 +            this._wakeWaiters(sub);
 +        }
++        if (invalidated > 0) this._syncPlanAfterInvalidation();
 +    }
 +
 +    notifyElfChanged(elfSha256) {
@@ -1144,13 +1169,16 @@
 +        this.historyRevision += 1;
 +        const clearedAt = Number.isFinite(meta.clearedAtHostMs) ? meta.clearedAtHostMs : this.clock.now();
 +        this.observedSinceByName.clear();
++        let invalidated = 0;
 +        for (const sub of this.subscriptions.values()) {
 +            if (sub.historyRevision === this.historyRevision || sub.historyCleared) continue;
 +            sub.historyCleared = true;
 +            sub.clearedToRevision = this.historyRevision;
 +            sub.clearedAtHostMs = clearedAt;
++            invalidated += 1;
 +            this._wakeWaiters(sub);
 +        }
++        if (invalidated > 0) this._syncPlanAfterInvalidation();
 +    }
 +
 +    dispose() {
@@ -1208,7 +1236,7 @@
 +        });
          return session;
      };
- 
+
 @@ -326,6 +329,9 @@
          controller.intent = false;
          controller.host._debugBridge.setIntent(false);
@@ -1234,7 +1262,7 @@
          "fault.read": "_agentOps.readFault",
 --- /dev/null
 +++ b/test/lab-stream-service.test.js
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,791 @@
 +"use strict";
 +
 +const assert = require("assert");
@@ -1544,12 +1572,16 @@
 +                assert.ok(caps.body.result.methods.includes(name), `capabilities must expose ${name}`);
 +            }
 +
-+            const chartDep = await postBridge(descriptor.port, descriptor.token, {
-+                method: "lab.subscribe",
-+                params: { consumer_id: "lab-1", channels: ["motor_speed"], independent_of_chart_ui: false }
-+            });
-+            assert.strictEqual(chartDep.body.ok, false);
-+            assert.strictEqual(chartDep.body.error.code, "CHART_DEPENDENT_SUBSCRIPTION_REJECTED");
++            for (const badValue of [undefined, null, false, "true", 1]) {
++                const params = { consumer_id: "lab-1", channels: ["motor_speed"] };
++                if (badValue !== undefined) params.independent_of_chart_ui = badValue;
++                const chartDep = await postBridge(descriptor.port, descriptor.token, {
++                    method: "lab.subscribe",
++                    params
++                });
++                assert.strictEqual(chartDep.body.ok, false);
++                assert.strictEqual(chartDep.body.error.code, "CHART_DEPENDENT_SUBSCRIPTION_REJECTED");
++            }
 +            assert.ok(!JSON.stringify(ctx.auditLog).includes("motor_speed"), "audit log must not leak param values");
 +        } finally {
 +            await ctx.host._agentService.stop();
@@ -1628,7 +1660,8 @@
 +
 +        const subRes = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-bg",
-+            channels: ["motor_speed", "motor_current"]
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
 +        });
 +
 +        // 模拟关闭唯一波形面板的完整销毁流程。
@@ -1689,7 +1722,8 @@
 +
 +        const subRes = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-poll",
-+            channels: ["motor_current"]
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
 +        });
 +
 +        const timeoutPromise = ctx.host._agentService.call("lab.pull", {
@@ -1727,11 +1761,13 @@
 +
 +        const fast = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-fast",
-+            channels: ["motor_speed", "motor_current"]
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
 +        });
 +        const slow = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-slow",
-+            channels: ["motor_current"]
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
 +        });
 +
 +        let fastCursor = fast.initial_cursor;
@@ -1805,10 +1841,15 @@
 +
 +        const sub = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-one",
-+            channels: ["motor_speed"]
++            channels: ["motor_speed"],
++            independent_of_chart_ui: true
 +        });
 +        await assert.rejects(
-+            ctx.host._agentService.call("lab.subscribe", { consumer_id: "lab-two", channels: ["motor_speed"] }),
++            ctx.host._agentService.call("lab.subscribe", {
++                consumer_id: "lab-two",
++                channels: ["motor_speed"],
++                independent_of_chart_ui: true
++            }),
 +            { code: "SUBSCRIPTION_CAPACITY_EXCEEDED" }
 +        );
 +
@@ -1846,12 +1887,20 @@
 +        );
 +        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: sub.subscription_id });
 +
-+        // 清空图表历史触发 HISTORY_CLEARED。
++        // 清空图表历史触发 HISTORY_CLEARED 并立即清理失效的隐藏通道计划。
 +        const sub2 = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-one",
-+            channels: ["motor_speed"]
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
 +        });
++        assert.ok(ctx.sessions.at(-1).lastPlan.graphItems.some((item) => item.name === "motor_current"));
 +        await ctx.host._agentService.call("chart.history.clear", { panelId: 1 });
++        assert.deepStrictEqual(
++            ctx.sessions.at(-1).lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"],
++            "history clear must immediately drop invalidated hidden channel from session plan"
++        );
++        assert.strictEqual(ctx.sessions.at(-1).stopped, false);
 +        await assert.rejects(
 +            ctx.host._agentService.call("lab.pull", {
 +                subscription_id: sub2.subscription_id,
@@ -1864,11 +1913,12 @@
 +                err.details.current_history_revision === 1
 +        );
 +
-+        // 采样缺口标记与 ELF 变更触发 SESSION_CHANGED。
++        // 采样缺口标记与 ELF 变更触发 SESSION_CHANGED 并立即清理失效计划。
 +        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: sub2.subscription_id });
 +        const sub3 = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-one",
-+            channels: ["motor_speed"]
++            channels: ["motor_speed", "motor_current"],
++            independent_of_chart_ui: true
 +        });
 +        ctx.host._sampling.handleSampleGap({ reason: "backlog_dropped" });
 +        ctx.sessions.at(-1).handlers.onSample([{ name: "motor_speed", bytes: floatBytes(910.0), t: 6000.0 }], 6000.0);
@@ -1881,6 +1931,12 @@
 +        assert.strictEqual(gapBatch.batches[0].boundary_reason, "backlog_dropped");
 +
 +        ctx.host._labStreamService.notifyElfChanged("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
++        assert.deepStrictEqual(
++            ctx.sessions.at(-1).lastPlan.graphItems.map((item) => item.name),
++            ["motor_speed", "hidden_curve_var"],
++            "session change must immediately drop invalidated hidden channel from session plan"
++        );
++        assert.strictEqual(ctx.sessions.at(-1).stopped, false);
 +        await assert.rejects(
 +            ctx.host._agentService.call("lab.pull", {
 +                subscription_id: sub3.subscription_id,
@@ -1899,7 +1955,8 @@
 +
 +        const sub = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-sole",
-+            channels: ["motor_current"]
++            channels: ["motor_current"],
++            independent_of_chart_ui: true
 +        });
 +        ctx.panelEntry.disposed = true;
 +        ctx.host._livePanels.delete(1);
@@ -1926,7 +1983,8 @@
 +        // 注入 refreshSamplingPlan 拒绝时，失败的订阅必须彻底回滚且不影响已有订阅。
 +        const keeper = await ctx.host._agentService.call("lab.subscribe", {
 +            consumer_id: "lab-keeper",
-+            channels: ["motor_speed"]
++            channels: ["motor_speed"],
++            independent_of_chart_ui: true
 +        });
 +        const origRefresh = ctx.host._sampling.refreshSamplingPlan.bind(ctx.host._sampling);
 +        ctx.host._sampling.refreshSamplingPlan = async () => {
@@ -1935,7 +1993,8 @@
 +        await assert.rejects(
 +            ctx.host._agentService.call("lab.subscribe", {
 +                consumer_id: "lab-fail",
-+                channels: ["motor_current"]
++                channels: ["motor_current"],
++                independent_of_chart_ui: true
 +            }),
 +            { code: "PLAN_REJECTED" }
 +        );
@@ -1949,9 +2008,46 @@
 +            ["motor_speed"]
 +        );
 +        ctx.host._sampling.refreshSamplingPlan = origRefresh;
-+        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: keeper.subscription_id });
-+        assert.strictEqual(ctx.host._labStreamService.subscriptions.size, 0);
++
++        // 面板关闭状态下发生会话变更，也应立即将残留计划清为空而不停止采样。
++        ctx.host._labStreamService.notifySessionChanged("debug_session_changed");
 +        assert.deepStrictEqual(session.lastPlan.graphItems, []);
++        assert.strictEqual(session.stopped, false);
++        await ctx.host._agentService.call("lab.unsubscribe", { subscription_id: keeper.subscription_id });
++        ctx.cleanup();
++    });
++
++    await scenario("Same raw variable subscribed under distinct channel_ids emits samples for every alias", async () => {
++        const ctx = createIntegrationHost();
++        await ctx.host._sampling.start(undefined, 5, "graph", false);
++        const session = ctx.sessions[0];
++
++        const sub = await ctx.host._agentService.call("lab.subscribe", {
++            consumer_id: "lab-alias",
++            channels: [
++                { channel_id: "speed_a", variable: "motor_speed" },
++                { channel_id: "speed_b", variable: "motor_speed" }
++            ],
++            independent_of_chart_ui: true
++        });
++        assert.deepStrictEqual(
++            sub.channels.map((ch) => ch.channel_id),
++            ["speed_a", "speed_b"]
++        );
++
++        session.handlers.onSample([{ name: "motor_speed", bytes: floatBytes(123.5), t: 7010.0 }], 7010.0);
++        const pulled = await ctx.host._agentService.call("lab.pull", {
++            subscription_id: sub.subscription_id,
++            cursor: sub.initial_cursor,
++            timeout_ms: 0
++        });
++        assert.deepStrictEqual(
++            pulled.batches[0].samples.map((sample) => [sample.channel_id, sample.value]),
++            [
++                ["speed_a", 123.5],
++                ["speed_b", 123.5]
++            ]
++        );
 +        ctx.cleanup();
 +    });
 +})().catch((error) => {

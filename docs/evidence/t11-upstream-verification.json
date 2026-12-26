@@ -1,11 +1,12 @@
 {
   "ticket": "v0.1-T11",
   "issue": "#12",
+  "verification_origin": "local_dev_copy_loopback",
   "hardware_executed": false,
   "hardware_verified": false,
   "real_credentials_used": false,
   "permissions_modified": false,
-  "verification_scope": "开发副本真实 AgentBridge/AgentService/agentRoutes/LiveWatchController/batchedFrameDelivery/LabStreamService 无硬件回环软件集成验证",
+  "verification_scope": "本地隔离开发副本真实 AgentBridge/AgentService/agentRoutes/LiveWatchController/batchedFrameDelivery/LabStreamService 无硬件回环软件集成验证（非 GitHub CI 环境）",
   "build_info": {
     "upstream_repo": "BakeSheep/EmberProbe-MCU-Flash-Debug",
     "upstream_baseline_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
@@ -20,6 +21,7 @@
       "passed": true,
       "bridge_probe_status": "ok",
       "realtime_supported": true,
+      "strict_independent_ui_handshake_rejected_count": 5,
       "methods_present": [
         "chart.history.clear",
         "chart.history.status",
@@ -107,7 +109,8 @@
       "panel_closed_sampling_alive": true,
       "unsubscribe_sampling_stopped": false,
       "empty_plan_cleared_without_stop": true,
-      "failed_subscribe_rolled_back": true
+      "failed_subscribe_rolled_back": true,
+      "duplicate_variable_aliases_emitted": true
     },
     {
       "scenario": "slow_consumer_capacity_and_boundaries",
@@ -125,11 +128,18 @@
       "session_ended_tail_committed": true,
       "session_changed_outcome": "session_changed",
       "history_cleared_outcome": "history_cleared",
+      "invalidation_cleared_stale_plan": true,
       "audit_parameter_redacted": true
     }
   ],
   "patch_reproducibility": {
     "patch_path": "upstream/emberprobe-48c61bce/0001-t11-lab-independent-stream-subscription.patch",
+    "baseline_identity": {
+      "verified": true,
+      "expected_commit": "48c61bceabec9080f1e44303199e3cc0ba06beb1",
+      "git_head": null,
+      "verified_files_count": 14
+    },
     "git_apply_clean": true,
     "upstream_checks_passed": [
       "node scripts/run-tests.js --syntax",

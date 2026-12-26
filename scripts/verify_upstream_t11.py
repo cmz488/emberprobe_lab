@@ -1,13 +1,14 @@
 """EmberProbe v0.1 T11 上游开发副本真实路由与采样链路联调验证脚本。
 
-通过真实回环 HTTP 连接隔离的上游开发副本 AgentBridge，沿用现有工作区发现、令牌鉴权、
-采样计划与原始样本解码路径，使用无硬件测试数据逐项验证独立订阅、隐藏通道、面板关闭、
-慢消费者隔离与释放消费者不停止原采样，并可选验证最小补丁在只读基线副本上的可复现性。
+必须通过显式参数（--dev-dir / --base-dir）或环境变量
+（EMBERPROBE_UPSTREAM_DEV_DIR / EMBERPROBE_UPSTREAM_BASE_DIR）指定隔离副本路径，
+拒绝硬编码本机随机目录；当显式路径无效或基线 48c61bce 指纹校验失败时立即报错。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -31,14 +32,84 @@ from emberlab.bridge_contract import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HARNESS_PATH = REPO_ROOT / "scripts" / "upstream_t11_harness.cjs"
-PATCH_PATH = (
-    REPO_ROOT
-    / "upstream"
-    / "emberprobe-48c61bce"
-    / "0001-t11-lab-independent-stream-subscription.patch"
-)
-DEFAULT_DEV_DIR = Path("/tmp/ep-t11-brief.Mpw9XSLg/dev")
-DEFAULT_BASE_DIR = Path("/tmp/ep-upstream.UQUIFTBO/base")
+UPSTREAM_PATCH_DIR = REPO_ROOT / "upstream" / "emberprobe-48c61bce"
+PATCH_PATH = UPSTREAM_PATCH_DIR / "0001-t11-lab-independent-stream-subscription.patch"
+BASELINE_MANIFEST_PATH = UPSTREAM_PATCH_DIR / "baseline-manifest.json"
+
+
+def _sha256_file(path: Path) -> str:
+    """计算指定文件的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_baseline_identity(base_dir: Path) -> dict[str, Any]:
+    """核验只读基线目录确为上游 48c61bce（校验 git HEAD 与关键文件 SHA-256 指纹）。"""
+    if not base_dir.is_dir():
+        raise ValueError(f"上游基线目录不存在：{base_dir}")
+    manifest = json.loads(BASELINE_MANIFEST_PATH.read_text(encoding="utf-8"))
+    expected_commit = manifest["upstream_baseline_commit"]
+
+    git_head: str | None = None
+    if (base_dir / ".git").exists():
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=base_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or proc.stdout.strip() != expected_commit:
+            raise ValueError(
+                f"基线目录 git HEAD 不匹配：期望 {expected_commit}，实际 {proc.stdout.strip()!r}"
+            )
+        git_head = proc.stdout.strip()
+
+    files_sha256: dict[str, str] = manifest["files_sha256"]
+    for rel, expected_digest in files_sha256.items():
+        target = base_dir / rel
+        if not target.is_file():
+            raise ValueError(f"基线目录缺少预期文件：{rel}")
+        actual_digest = _sha256_file(target)
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"基线文件 {rel} 摘要不匹配（非干净 48c61bce）："
+                f"期望 {expected_digest[:12]}，实际 {actual_digest[:12]}"
+            )
+
+    return {
+        "verified": True,
+        "expected_commit": expected_commit,
+        "git_head": git_head,
+        "verified_files_count": len(files_sha256),
+    }
+
+
+def resolve_upstream_paths(
+    raw_dev: str | Path | None,
+    raw_base: str | Path | None = None,
+) -> tuple[Path, Path | None]:
+    """显式解析并校验开发副本与可选基线路径，禁止静默回退或忽略无效路径。"""
+    dev_text = str(raw_dev or "").strip()
+    if not dev_text:
+        raise ValueError(
+            "必须通过 --dev-dir 或环境变量 EMBERPROBE_UPSTREAM_DEV_DIR 指定上游开发副本目录"
+        )
+    dev_dir = Path(dev_text).expanduser().resolve()
+    if not (dev_dir / "package.json").is_file():
+        raise ValueError(f"无效的上游开发副本目录（缺少 package.json）：{dev_dir}")
+    if not (dev_dir / "src" / "services" / "labStreamService.js").is_file():
+        raise ValueError(
+            f"开发副本缺少 src/services/labStreamService.js，请先应用 T11 补丁：{dev_dir}"
+        )
+
+    base_text = str(raw_base or "").strip()
+    if not base_text:
+        return dev_dir, None
+    base_dir = Path(base_text).expanduser().resolve()
+    if not base_dir.is_dir():
+        raise ValueError(f"显式指定的上游基线目录不存在：{base_dir}")
+    verify_baseline_identity(base_dir)
+    return dev_dir, base_dir
 
 
 class DevCopyBridgeRunner:
@@ -144,7 +215,7 @@ def _verify_auth_and_capabilities(
     registry_dir: Path,
     workspace_dir: Path,
 ) -> dict[str, Any]:
-    """验证真实 Bridge 注册发现、令牌鉴权、工作区信任、退役通道拦截与能力自省。"""
+    """验证真实 Bridge 注册发现、令牌鉴权、工作区信任、退役通道拦截与握手 fail-closed。"""
     probe = EmberProbeBridgeProbe(
         env={"EMBERPROBE_BRIDGE_REGISTRY": str(registry_dir)},
         registry_dir=registry_dir,
@@ -161,7 +232,11 @@ def _verify_auth_and_capabilities(
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-auth", "channels": ["motor_speed"]},
+        {
+            "consumer_id": "lab-auth",
+            "channels": ["motor_speed"],
+            "independent_of_chart_ui": True,
+        },
     )
     runner.control({"action": "set_trusted", "trusted": True})
     assert status_untrusted == 400 and body_untrusted["error"]["code"] == "WORKSPACE_UNTRUSTED"
@@ -182,24 +257,27 @@ def _verify_auth_and_capabilities(
     assert capability.outcome_kind == "supported"
     assert capability.can_masquerade_via_csv is False
 
-    status_dep, body_dep = _call_bridge(
-        client,
-        runner.endpoint,
-        runner.token,
-        "lab.subscribe",
-        {
-            "consumer_id": "lab-auth",
-            "channels": ["motor_speed"],
-            "independent_of_chart_ui": False,
-        },
-    )
-    assert status_dep == 400
-    assert body_dep["error"]["code"] == "CHART_DEPENDENT_SUBSCRIPTION_REJECTED"
+    # 校验 independent_of_chart_ui 严格 fail-closed：缺失、null、false、字符串与数字均拒绝。
+    invalid_handshakes: list[dict[str, Any]] = [
+        {"consumer_id": "lab-auth", "channels": ["motor_speed"]},
+        {"consumer_id": "lab-auth", "channels": ["motor_speed"], "independent_of_chart_ui": None},
+        {"consumer_id": "lab-auth", "channels": ["motor_speed"], "independent_of_chart_ui": False},
+        {"consumer_id": "lab-auth", "channels": ["motor_speed"], "independent_of_chart_ui": "true"},
+        {"consumer_id": "lab-auth", "channels": ["motor_speed"], "independent_of_chart_ui": 1},
+    ]
+    for bad_params in invalid_handshakes:
+        status_dep, body_dep = _call_bridge(
+            client, runner.endpoint, runner.token, "lab.subscribe", bad_params
+        )
+        assert status_dep == 400
+        assert body_dep["error"]["code"] == "CHART_DEPENDENT_SUBSCRIPTION_REJECTED"
+
     return {
         "scenario": "auth_trust_and_capabilities",
         "passed": True,
         "bridge_probe_status": probe_result.status,
         "realtime_supported": capability.realtime_supported,
+        "strict_independent_ui_handshake_rejected_count": len(invalid_handshakes),
         "methods_present": sorted(capability.present_methods),
     }
 
@@ -207,7 +285,7 @@ def _verify_auth_and_capabilities(
 def _verify_visible_hidden_and_panel_close(
     runner: DevCopyBridgeRunner, client: httpx.Client
 ) -> dict[str, Any]:
-    """验证显示/隐藏通道共订、图表布局不变、重传幂等、同时间戳保留、长轮询与关面板保活。"""
+    """验证显示/隐藏通道共订、别名通道、重传幂等、同时间戳保留、关面板保活与空计划清理。"""
     before = runner.control({"action": "start_sampling"})
     assert before["planned_graph_names"] == ["motor_speed", "hidden_curve_var"]
 
@@ -351,7 +429,7 @@ def _verify_visible_hidden_and_panel_close(
         (1735171200010.0, 2.5),
     ]
 
-    # 释放订阅前先恢复面板，确认释放订阅不停止原采样且清理 Lab 独占隐藏通道。
+    # 恢复面板后释放订阅，确认不停止原采样且清理 Lab 独占隐藏通道。
     runner.control({"action": "reopen_panel"})
     _, unsub_env = _call_bridge(
         client,
@@ -377,7 +455,11 @@ def _verify_visible_hidden_and_panel_close(
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-sole", "channels": ["motor_current"]},
+        {
+            "consumer_id": "lab-sole",
+            "channels": ["motor_current"],
+            "independent_of_chart_ui": True,
+        },
     )
     sole_sub = parse_bridge_subscription(sole_env)
     runner.control({"action": "close_panel"})
@@ -404,7 +486,11 @@ def _verify_visible_hidden_and_panel_close(
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-rollback", "channels": ["motor_current"]},
+        {
+            "consumer_id": "lab-rollback",
+            "channels": ["motor_current"],
+            "independent_of_chart_ui": True,
+        },
     )
     assert status_fail == 400 and fail_env["error"]["code"] == "PLAN_REJECTED"
     state_after_rollback = runner.control({"action": "state"})
@@ -412,6 +498,55 @@ def _verify_visible_hidden_and_panel_close(
     assert state_after_rollback["lab_watch_names"] == []
     assert state_after_rollback["planned_graph_names"] == []
     runner.control({"action": "reopen_panel"})
+
+    # 同一底层变量绑定不同 channel_id 时，每个已接受通道均须产出样本。
+    _, alias_env = _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.subscribe",
+        {
+            "consumer_id": "lab-alias",
+            "channels": [
+                {"channel_id": "speed_a", "variable": "motor_speed"},
+                {"channel_id": "speed_b", "variable": "motor_speed"},
+            ],
+            "independent_of_chart_ui": True,
+        },
+    )
+    alias_sub = parse_bridge_subscription(alias_env)
+    alias_tracker = BridgeContinuationTracker(alias_sub)
+    runner.control(
+        {
+            "action": "emit_sample",
+            "t": 1735171200020.0,
+            "samples": [{"name": "motor_speed", "value": 123.5}],
+        }
+    )
+    _, alias_pull = _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.pull",
+        {
+            "subscription_id": alias_sub.subscription_id,
+            "cursor": alias_tracker.current_cursor,
+            "timeout_ms": 0,
+        },
+    )
+    alias_out = alias_tracker.apply_pull_envelope(alias_pull)
+    assert alias_out.ok is True
+    assert [(s.channel_id, s.value) for s in alias_tracker.accepted_batches[0].samples] == [
+        ("speed_a", 123.5),
+        ("speed_b", 123.5),
+    ]
+    _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.unsubscribe",
+        {"subscription_id": alias_sub.subscription_id},
+    )
 
     return {
         "scenario": "visible_hidden_panel_close_and_unsubscribe",
@@ -422,40 +557,57 @@ def _verify_visible_hidden_and_panel_close(
         "unsubscribe_sampling_stopped": False,
         "empty_plan_cleared_without_stop": True,
         "failed_subscribe_rolled_back": True,
+        "duplicate_variable_aliases_emitted": True,
     }
 
 
 def _verify_slow_consumer_and_boundaries(
     runner: DevCopyBridgeRunner, client: httpx.Client
 ) -> dict[str, Any]:
-    """验证慢消费者环形淘汰不阻塞、容量上限、历史查询、清空历史、尾批结束与会话切换。"""
+    """验证慢消费者环形淘汰不阻塞、容量上限、历史查询、清空历史与会话切换即时清理计划。"""
     _, fast_env = _call_bridge(
         client,
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-fast", "channels": ["motor_speed", "motor_current"]},
+        {
+            "consumer_id": "lab-fast",
+            "channels": ["motor_speed", "motor_current"],
+            "independent_of_chart_ui": True,
+        },
     )
     _, slow_env = _call_bridge(
         client,
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-slow", "channels": ["motor_current"]},
+        {
+            "consumer_id": "lab-slow",
+            "channels": ["motor_current"],
+            "independent_of_chart_ui": True,
+        },
     )
     _, third_env = _call_bridge(
         client,
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-third", "channels": ["motor_speed"]},
+        {
+            "consumer_id": "lab-third",
+            "channels": ["motor_speed"],
+            "independent_of_chart_ui": True,
+        },
     )
     _, cap_env = _call_bridge(
         client,
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-overflow", "channels": ["motor_speed"]},
+        {
+            "consumer_id": "lab-overflow",
+            "channels": ["motor_speed"],
+            "independent_of_chart_ui": True,
+        },
     )
     cap_outcome = classify_bridge_error(cap_env, method="lab.subscribe")
     assert cap_outcome.outcome_kind == "capacity_exceeded"
@@ -557,7 +709,7 @@ def _verify_slow_consumer_and_boundaries(
     assert changed_out.outcome_kind == "session_changed"
     assert changed_out.requires_user_reconfirm is True
 
-    # 清空全部旧订阅并新建订阅验证 chart.history.clear -> HISTORY_CLEARED。
+    # 释放旧订阅并新建含隐藏通道的订阅，验证 chart.history.clear 立即清理失效采样计划。
     for sid in (fast_sub.subscription_id, slow_sub.subscription_id, third_sub.subscription_id):
         _call_bridge(
             client,
@@ -572,14 +724,25 @@ def _verify_slow_consumer_and_boundaries(
         runner.endpoint,
         runner.token,
         "lab.subscribe",
-        {"consumer_id": "lab-clear", "channels": ["motor_speed"]},
+        {
+            "consumer_id": "lab-clear",
+            "channels": ["motor_current"],
+            "independent_of_chart_ui": True,
+        },
     )
     fresh_sub = parse_bridge_subscription(fresh_env)
     fresh_tracker = BridgeContinuationTracker(fresh_sub)
+    state_before_clear = runner.control({"action": "state"})
+    assert "motor_current" in state_before_clear["planned_graph_names"]
+
     _, clr_res = _call_bridge(
         client, runner.endpoint, runner.token, "chart.history.clear", {"panelId": 1}
     )
     assert clr_res["ok"] is True
+    state_after_clear = runner.control({"action": "state"})
+    assert state_after_clear["planned_graph_names"] == ["motor_speed", "hidden_curve_var"]
+    assert state_after_clear["session_stopped"] is False
+
     _, cleared_env = _call_bridge(
         client,
         runner.endpoint,
@@ -590,6 +753,39 @@ def _verify_slow_consumer_and_boundaries(
     cleared_out = fresh_tracker.apply_pull_envelope(cleared_env)
     assert cleared_out.outcome_kind == "history_cleared"
     assert cleared_out.requires_user_reconfirm is True
+
+    # 验证 ELF 变更（notifySessionChanged 路径）同样立即清理失效隐藏通道计划。
+    _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.unsubscribe",
+        {"subscription_id": fresh_sub.subscription_id},
+    )
+    _, elf_env = _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.subscribe",
+        {
+            "consumer_id": "lab-elf",
+            "channels": ["motor_current"],
+            "independent_of_chart_ui": True,
+        },
+    )
+    elf_sub = parse_bridge_subscription(elf_env)
+    runner.control({"action": "change_elf", "sha256": "22222222222222222222222222222222"})
+    state_after_elf = runner.control({"action": "state"})
+    assert state_after_elf["planned_graph_names"] == ["motor_speed", "hidden_curve_var"]
+    assert state_after_elf["session_stopped"] is False
+    _, elf_pull_env = _call_bridge(
+        client,
+        runner.endpoint,
+        runner.token,
+        "lab.pull",
+        {"subscription_id": elf_sub.subscription_id, "cursor": elf_sub.initial_cursor},
+    )
+    assert classify_bridge_error(elf_pull_env, method="lab.pull").outcome_kind == "session_changed"
 
     # 校验审计日志未泄露敏感参数值。
     final_state = runner.control({"action": "state"})
@@ -606,12 +802,14 @@ def _verify_slow_consumer_and_boundaries(
         "session_ended_tail_committed": True,
         "session_changed_outcome": changed_out.outcome_kind,
         "history_cleared_outcome": cleared_out.outcome_kind,
+        "invalidation_cleared_stale_plan": True,
         "audit_parameter_redacted": True,
     }
 
 
 def verify_patch_reproducibility(base_dir: Path) -> dict[str, Any]:
-    """在只读上游基线的隔离临时副本上应用最小补丁并运行上游零硬件测试套件。"""
+    """先校验基线确为 48c61bce，再在临时副本上应用最小补丁并运行上游零硬件测试套件。"""
+    baseline_check = verify_baseline_identity(base_dir)
     with tempfile.TemporaryDirectory(prefix="ep-t11-repro-") as tmp:
         repro = Path(tmp) / "emberprobe"
         shutil.copytree(base_dir, repro)
@@ -629,6 +827,7 @@ def verify_patch_reproducibility(base_dir: Path) -> dict[str, Any]:
             subprocess.run(cmd, cwd=repro, check=True, capture_output=True, text=True)
     return {
         "patch_path": str(PATCH_PATH.relative_to(REPO_ROOT)),
+        "baseline_identity": baseline_check,
         "git_apply_clean": True,
         "upstream_checks_passed": [" ".join(cmd) for cmd in checks],
     }
@@ -636,13 +835,14 @@ def verify_patch_reproducibility(base_dir: Path) -> dict[str, Any]:
 
 def run_verification(dev_dir: Path, base_dir: Path | None = None) -> dict[str, Any]:
     """执行完整 T11 开发副本联调验证，返回结构化证据字典。"""
+    verified_dev, verified_base = resolve_upstream_paths(dev_dir, base_dir)
     with tempfile.TemporaryDirectory(prefix="ep-t11-reg-") as tmp:
         tmp_path = Path(tmp)
         registry_dir = tmp_path / "agent-bridges"
         workspace_dir = tmp_path / "motor-bench"
         workspace_dir.mkdir(parents=True, exist_ok=True)
         with (
-            DevCopyBridgeRunner(dev_dir, registry_dir, workspace_dir) as runner,
+            DevCopyBridgeRunner(verified_dev, registry_dir, workspace_dir) as runner,
             httpx.Client(timeout=5.0, trust_env=False) as client,
         ):
             s1 = _verify_auth_and_capabilities(runner, client, registry_dir, workspace_dir)
@@ -660,17 +860,18 @@ def run_verification(dev_dir: Path, base_dir: Path | None = None) -> dict[str, A
                 ),
             }
 
-    patch_repro = verify_patch_reproducibility(base_dir) if base_dir and base_dir.is_dir() else None
+    patch_repro = verify_patch_reproducibility(verified_base) if verified_base is not None else None
     return {
         "ticket": "v0.1-T11",
         "issue": "#12",
+        "verification_origin": "local_dev_copy_loopback",
         "hardware_executed": False,
         "hardware_verified": False,
         "real_credentials_used": False,
         "permissions_modified": False,
         "verification_scope": (
-            "开发副本真实 AgentBridge/AgentService/agentRoutes/LiveWatchController/"
-            "batchedFrameDelivery/LabStreamService 无硬件回环软件集成验证"
+            "本地隔离开发副本真实 AgentBridge/AgentService/agentRoutes/LiveWatchController/"
+            "batchedFrameDelivery/LabStreamService 无硬件回环软件集成验证（非 GitHub CI 环境）"
         ),
         "build_info": build_info,
         "scenarios": [s1, s2, s3],
@@ -683,19 +884,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify EmberProbe T11 upstream dev copy")
     parser.add_argument(
         "--dev-dir",
-        type=Path,
-        default=Path(os.environ.get("EMBERPROBE_UPSTREAM_DEV_DIR", str(DEFAULT_DEV_DIR))),
+        default=os.environ.get("EMBERPROBE_UPSTREAM_DEV_DIR", ""),
+        help="隔离的上游开发副本目录（或设置 EMBERPROBE_UPSTREAM_DEV_DIR）",
     )
     parser.add_argument(
         "--base-dir",
-        type=Path,
-        default=Path(os.environ.get("EMBERPROBE_UPSTREAM_BASE_DIR", str(DEFAULT_BASE_DIR))),
+        default=os.environ.get("EMBERPROBE_UPSTREAM_BASE_DIR", ""),
+        help="只读上游 48c61bce 基线目录（或设置 EMBERPROBE_UPSTREAM_BASE_DIR）",
     )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
-    base_dir = args.base_dir if args.base_dir.is_dir() else None
-    report = run_verification(args.dev_dir, base_dir)
+    dev_dir, base_dir = resolve_upstream_paths(args.dev_dir, args.base_dir)
+    report = run_verification(dev_dir, base_dir)
     rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
