@@ -347,7 +347,7 @@ def build_replay_retest_requirements(
     if not integrity_manifest_present:
         items.append(
             RetestRequirement(
-                code="replay_missing_integrity_manifest",
+                code="replay_legacy_missing_integrity_manifest",
                 priority="recommended",
                 category="完整性清单",
                 reason=(

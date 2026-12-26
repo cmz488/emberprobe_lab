@@ -63,6 +63,7 @@ from emberlab.report_models import (
     ReportVerificationVerdict,
     RetestRequirement,
     append_unique_str,
+    build_replay_retest_requirements,
 )
 from emberlab.run_store import SolidifiedRunResult, get_run_record
 
@@ -1533,61 +1534,20 @@ def _compare_parent_child_ranking(
 
 
 def _retest_from_replay_ref(replay_ref: ReplayReferenceSummary) -> list[RetestRequirement]:
-    """根据 T21 重放材料缺失、篡改或差异状态生成明确补测/修复需求。"""
-    items: list[RetestRequirement] = []
-    if not replay_ref.materials_complete or replay_ref.missing_items:
-        paths = ", ".join(str(i.get("path")) for i in replay_ref.missing_items) or "持久材料"
-        items.append(
-            RetestRequirement(
-                code="replay_missing_materials",
-                priority="required",
-                category="离线重放材料",
-                reason=(
-                    f"父运行 {replay_ref.parent_run_id} 缺少重放材料（{paths}），"
-                    "无法完成完整复现。"
-                ),
-                suggested_action="补充持久化输入与配置快照或重新采集并固化完整运行记录后再复核。",
-            )
+    """委托 report_models 单一真源根据 T21 重放状态生成规范补测/修复需求。"""
+    missing_paths = [str(i.get("path")) for i in replay_ref.missing_items]
+    return list(
+        build_replay_retest_requirements(
+            parent_run_id=replay_ref.parent_run_id,
+            materials_complete=replay_ref.materials_complete,
+            missing_paths=missing_paths,
+            materials_intact=replay_ref.materials_intact,
+            tampered_count=len(replay_ref.tampered_items),
+            integrity_manifest_present=replay_ref.integrity_manifest_present,
+            within_tolerance=replay_ref.within_tolerance,
+            verdict=replay_ref.verdict,
         )
-    if not replay_ref.materials_intact or replay_ref.tampered_items:
-        items.append(
-            RetestRequirement(
-                code="replay_integrity_failed",
-                priority="required",
-                category="完整性防篡改",
-                reason=f"父运行 {replay_ref.parent_run_id} 完整性校验失败，已阻断重放。",
-                suggested_action="排查磁盘记录篡改来源，使用未篡改原始运行重新执行离线重放。",
-            )
-        )
-    if not replay_ref.integrity_manifest_present:
-        items.append(
-            RetestRequirement(
-                code="replay_legacy_missing_integrity_manifest",
-                priority="recommended",
-                category="完整性清单",
-                reason=(
-                    "父运行缺少 integrity.json，旧记录无法验证 results.json 与 "
-                    "metadata.json 防篡改。"
-                ),
-                suggested_action="使用当前版本重新固化运行记录以生成完整 integrity.json 校验链。",
-            )
-        )
-    if replay_ref.within_tolerance is False or replay_ref.verdict in (
-        "tolerance_exceeded",
-        "execution_diverged",
-    ):
-        items.append(
-            RetestRequirement(
-                code="replay_divergence",
-                priority="required",
-                category="离线重放一致性",
-                reason=f"重放结论为 {replay_ref.verdict}，指标或输出超出预登记容差。",
-                suggested_action=(
-                    "核对 diff 中的依赖版本、随机种子与输入差异，修复非确定性后重新重放。"
-                ),
-            )
-        )
-    return items
+    )
 
 
 def _parse_existing_retests(payload: Mapping[str, Any]) -> list[RetestRequirement]:

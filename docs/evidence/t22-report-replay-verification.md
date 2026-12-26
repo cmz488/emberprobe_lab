@@ -6,7 +6,7 @@
 
 ## 1. 本地验证环境与基线
 
-- 合并基线：`origin/main`（`ff77c6a`，已包含 T01–T21 全部能力，保留 T20 接管与导出路径 `inspect-vars` / `export`）
+- 合并基线：`origin/main`（`c372618`，已包含 T01–T23 全部能力，完整保留 T20 `inspect-vars`/`export`、T21 `replay` 与 T23 `verify-online` 接口）
 - 本地环境：`Linux-7.3.9-arch1-1-x86_64-with-glibc2.44` / Python `3.12.12` / `uv` 锁定环境（`pyproject.toml` 与 `uv.lock` 零新增依赖）
 - 核心实现模块：
   - [src/emberlab/report_models.py](../../src/emberlab/report_models.py)（报告数据结构、证据来源分级、防模拟伪装校验、保值规范化可重放映射与补测需求模型）
@@ -15,7 +15,7 @@
   - [src/emberlab/report_verify.py](../../src/emberlab/report_verify.py) 与 [src/emberlab/_report_verify_checks.py](../../src/emberlab/_report_verify_checks.py)（零硬件离线指标/曲线复算、调用公开 `evaluate_free_decay` / `evaluate_physical_damping` / `simulate_first_order_zoh` / `resolve_pid_time_grid` / `resimulate_pid_closed_loop` / `evaluate_pid_response` / `rank_pid_candidates` 复核时间网格、设定值、闭环轨迹、候选排序、配置快照与同链路溯源一致性、静态图 SHA-256 核验及 T21 `run_store`/`replay` 父子重放对照）
   - [src/emberlab/reports.py](../../src/emberlab/reports.py)（独立阻尼与一阶 PID 报告构建、固化记录助手 `record_report_in_run`、报告包导出及 T21 联动导出）
   - [src/emberlab/cli.py](../../src/emberlab/cli.py)（新增 `emberlab report export` 与 `emberlab report verify` 子命令）
-- 自动化测试入口：[tests/test_reports_and_replay.py](../../tests/test_reports_and_replay.py)（16 项单元与真实独立子进程 CLI 集成测试，覆盖第一轮 9 项、第二轮 5 类、第三轮 5 组、第四轮 4 组、第五轮 3 组与第六轮 4 组离线复核防篡改与边界反例）
+- 自动化测试入口：[tests/test_reports_and_replay.py](../../tests/test_reports_and_replay.py)（17 项单元与真实独立子进程 CLI 集成测试，覆盖第一至七轮离线复核防篡改、旧版重放单源一致与边界反例）
 - 独立验证脚本：[scripts/verify_reports_t22.py](../../scripts/verify_reports_t22.py)
 - 脱敏结构化证据：[docs/evidence/t22-report-replay-verification.json](./t22-report-replay-verification.json)
 
@@ -37,8 +37,9 @@
 - `uv run --locked ruff check .`：全部通过；
 - 新增与修改文件控制流嵌套深度 AST 核查：全部 `<= 2`（零违规）；
 - `uv run --locked python scripts/verify_reports_t22.py --output docs/evidence/t22-report-replay-verification.json`：通过（`passed = true`、`hardware_executed = false`、`hardware_accessed = false`、`parent_runs_sha256_unchanged = true`、`anti_spoofing_blocked = true`）；
-- `uv run --locked pytest -v tests/test_reports_and_replay.py`：`16 passed`（覆盖阻尼与一阶 PID 两套报告、第一轮 9 项 + 第二轮 5 类 + 第三轮 5 组 + 第四轮 4 组 + 第五轮 3 组 + 第六轮 4 组离线复核防篡改反例、双固化留出输入删源文件 T21 重放闭环）；
+- `uv run --locked pytest -v tests/test_reports_and_replay.py`：`17 passed`（覆盖阻尼与一阶 PID 两套报告、第一至七轮离线复核防篡改与旧版无 `integrity.json` 重放单源一致回归、双固化留出输入删源文件 T21 重放闭环）；
 - `uv run --locked pytest -v tests/test_background_tasks.py -k test_inflight_pause_and_stop_freeze_results_without_fake_failure`：连续 3 次 `1 passed`（Windows 在途暂停独立小修）；
+- `uv run --locked pytest -q tests/test_online_verification.py tests/test_cli.py`：`40 passed, 1 skipped`（确认合入 `origin/main` T23 `verify-online` 及 CLI 零回归）；
 - `uv run --locked pytest -q tests/test_analysis_skill_takeover.py tests/test_cli.py tests/test_damping_estimation.py tests/test_pid_baseline.py tests/test_pid_tuning.py`：`49 passed, 1 skipped`；`tests/test_execution_isolation.py tests/test_persistent_kernel_cli.py`：`17 passed`（确认 T20 接管导出路径及 T05/T07/T08/T14/T18/CLI 行为零回归）；
 - 全量跨平台回归测试结果以第 5 节 GitHub Actions `ubuntu-latest` 与 `windows-latest` CI 为准。
 
@@ -49,11 +50,14 @@
 1. **真实机械教学台与真实 MCU 自由衰减实测（A11 真机部分）**：当前阻尼报告与离线重放基于内置仿真录制样例（`evidence_origin = "simulated_recording"`）与解析夹具验证，尚无真实机械台架实机采样记录。
 2. **真实受控教学对象实机辨识、留出验证与人工确认后的 PID 闭环台架验证（A10 / A12 / A13 真机部分）**：当前一阶模型与 PID 候选对照基于内置热过程仿真录制与闭环控制仿真（`hardware_written = false`），推荐参数尚未在真实 MCU 硬件闭环验证。
 3. **真实硬件实测运行的断开设备离线重放（A7 真机部分）**：尚未使用真实 MCU 实机在线采样生成的原始运行记录完成真机断开重放验收。
-4. **跨平台 CI 验证**：待推送分支与 PR 后以 GitHub Actions `ubuntu-latest` / `windows-latest` 实际结果回填。
 
 ## 5. 跨平台 CI 验证记录
 
-待推送 `cmz488/v0.1-t22` 分支并创建到 `main` 的 Lab PR 后，回填 GitHub Actions `ubuntu-latest` 与 `windows-latest` 实际运行链接。
+- PR `#47`（`https://github.com/cmz488/emberprobe_lab/pull/47`，分支 `cmz488/v0.1-t22`）已通过双平台 GitHub Actions 全量实测回归：
+  - Run `51932043249`（提交 `5b1cf55598d9c70847ceb6ce9295bc98a60c460f`，`https://github.com/cmz488/emberprobe_lab/actions/runs/51932043249`）：
+    - `test-and-smoke (ubuntu-latest)`：成功，`383 passed, 6 skipped`（`14m30s`，`https://github.com/cmz488/emberprobe_lab/actions/runs/51932043249/job/160563036487`）；
+    - `test-and-smoke (windows-latest)`：成功，`383 passed, 6 skipped`（`16m57s`，`https://github.com/cmz488/emberprobe_lab/actions/runs/51932043249/job/160563036658`）。
+  - 合并最新 `origin/main`（`c372618`，含 T23 `verify-online`）及第六轮离线复核加固后的最终 HEAD 将以同一提交直接触发 PR `#47` 双平台 CI 与最终复审（见 PR `#47` Checks 页实时状态，不额外引入仅回填当轮链接的滚动文档提交）。
 
 ## 6. 复现命令
 

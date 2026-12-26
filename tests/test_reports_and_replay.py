@@ -1929,3 +1929,53 @@ def test_review_round6_provenance_extra_unverified_retest_and_interval_defects()
             "overlap_interval", [100.0, 200.0]
         ),
     )
+
+
+def test_legacy_replay_reference_without_integrity_manifest_passes_verification() -> None:
+    """回归覆盖旧版 T15 无 integrity.json 重放引用在双报告构建与复核间单源一致。"""
+    legacy_ref = emberlab.ReplayReferenceSummary(
+        parent_run_id="run-legacy-0001",
+        replay_run_id="run-replay-0002",
+        verdict="matched",
+        parent_status="completed",
+        replay_status="completed",
+        code_executed=True,
+        within_tolerance=True,
+        materials_complete=True,
+        materials_intact=True,
+        integrity_manifest_present=False,
+        integrity_verified=False,
+        hardware_access_allowed=False,
+        blocked_hardware_attempts=0,
+        numeric_comparison_count=128,
+        value_difference_count=0,
+        input_diff=None,
+        config_diff=None,
+        version_diff=None,
+        figure_diff=None,
+        missing_items=(),
+        tampered_items=(),
+        warnings=("父运行缺少 integrity.json，仅按旧版材料校验。",),
+        summary="旧版运行离线重放一致（无 integrity.json）。",
+    )
+
+    damp_rep = emberlab.build_damping_report(
+        _build_sample_damping_estimation(), replay_reference=legacy_ref
+    )
+    damp_ver = emberlab.verify_damping_report(damp_rep.to_dict())
+    assert damp_ver.passed is True, damp_ver.mismatches
+    assert any(
+        r.code == "replay_legacy_missing_integrity_manifest" and r.priority == "recommended"
+        for r in damp_ver.retest_requirements
+    )
+
+    ident, validation, tuning = _build_sample_thermal_chain(budget=8)
+    pid_rep = emberlab.build_first_order_pid_report(
+        ident, holdout_validation=validation, pid_tuning=tuning, replay_reference=legacy_ref
+    )
+    pid_ver = emberlab.verify_first_order_pid_report(pid_rep.to_dict())
+    assert pid_ver.passed is True, pid_ver.mismatches
+    assert any(
+        r.code == "replay_legacy_missing_integrity_manifest" and r.priority == "recommended"
+        for r in pid_ver.retest_requirements
+    )
