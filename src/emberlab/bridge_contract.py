@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -31,6 +32,8 @@ from emberlab.window import DataStream, freeze_value, thaw_value
 BRIDGE_CONTRACT_SCHEMA_VERSION = 1
 UPSTREAM_BASELINE_COMMIT = "48c61bceabec9080f1e44303199e3cc0ba06beb1"
 BRIDGE_METHOD_NAME_RE = re.compile(r"^[a-z][a-zA-Z0-9.]*$")
+DEFAULT_TRACKER_MAX_HISTORY = 4_096
+DEFAULT_TRACKER_MAX_BOUNDARIES = 1_024
 
 PROPOSED_REALTIME_METHODS: tuple[str, ...] = (
     "lab.subscribe",
@@ -107,6 +110,7 @@ _StagedCommit = tuple[
     dict[str, int],
     dict[tuple[str, str, int], str],
     int | None,
+    int,
 ]
 
 _ERROR_CODE_RULES: Mapping[str, _ErrorRule] = MappingProxyType(
@@ -1142,20 +1146,58 @@ def parse_bridge_pull_response(
 
 
 class BridgeContinuationTracker:
-    """按契约校验单个订阅的逐批游标链、时钟单位绑定、跨语言幂等重传去重与错误边界。"""
+    """按契约校验单个订阅的逐批游标链、时钟单位绑定、有界幂等重传去重与错误边界。"""
 
-    def __init__(self, subscription: BridgeSubscription) -> None:
+    def __init__(
+        self,
+        subscription: BridgeSubscription,
+        *,
+        max_history_entries: int = DEFAULT_TRACKER_MAX_HISTORY,
+        max_boundaries: int = DEFAULT_TRACKER_MAX_BOUNDARIES,
+        max_retained_batches: int | None = None,
+    ) -> None:
+        if isinstance(max_history_entries, bool) or not isinstance(max_history_entries, int):
+            raise ValueError(f"max_history_entries 必须为正整数：{max_history_entries}")
+        if max_history_entries <= 0:
+            raise ValueError(f"max_history_entries 必须为正整数：{max_history_entries}")
+        if isinstance(max_boundaries, bool) or not isinstance(max_boundaries, int):
+            raise ValueError(f"max_boundaries 必须为正整数：{max_boundaries}")
+        if max_boundaries <= 0:
+            raise ValueError(f"max_boundaries 必须为正整数：{max_boundaries}")
+        resolved_retained = (
+            max_history_entries if max_retained_batches is None else max_retained_batches
+        )
+        invalid_retained = (
+            isinstance(resolved_retained, bool)
+            or not isinstance(resolved_retained, int)
+            or resolved_retained < 0
+        )
+        if invalid_retained:
+            raise ValueError(f"max_retained_batches 必须为非负整数或 None：{max_retained_batches}")
+
         self._subscription = subscription
+        self._max_history_entries = max_history_entries
+        self._max_boundaries = max_boundaries
+        self._max_retained_batches = resolved_retained
         self._current_cursor = subscription.initial_cursor
+        self._next_rank = 1
         self._cursor_ranks: dict[str, int] = {subscription.initial_cursor: 0}
+        self._cursor_order: deque[str] = deque([subscription.initial_cursor])
         self._batch_cursors: dict[tuple[str, str, int], str] = {}
         self._highest_accepted_seq: int | None = None
         self._history_revision = subscription.history_revision
         self._seen_digests: dict[tuple[str, str, int], str] = {}
-        self._accepted_batches: list[Batch] = []
-        self._accepted_batch_seqs: list[int] = []
-        self._retransmitted_batch_seqs: list[int] = []
-        self._boundaries: list[SessionBoundary] = []
+        self._history_key_order: deque[tuple[str, str, int]] = deque()
+        self._accepted_batches: deque[Batch] = deque(maxlen=resolved_retained)
+        self._accepted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
+        self._retransmitted_batch_seqs: deque[int] = deque(maxlen=max_history_entries)
+        self._boundaries: deque[SessionBoundary] = deque(maxlen=max_boundaries)
+        self._total_accepted_batches = 0
+        self._retransmit_count = 0
+        self._evicted_history_count = 0
+        self._evicted_cursor_count = 0
+        self._evicted_boundary_count = 0
+        self._evicted_seq_watermark: int | None = None
         self._state: Literal["active", "resubscribe_required", "reconfirm_required", "ended"] = (
             "active"
         )
@@ -1172,8 +1214,8 @@ class BridgeContinuationTracker:
 
     @property
     def known_cursors(self) -> tuple[str, ...]:
-        """按签发顺序返回本订阅已记录的逐批游标链。"""
-        return tuple(self._cursor_ranks.keys())
+        """按签发顺序返回本订阅当前保留的逐批游标链。"""
+        return tuple(self._cursor_order)
 
     @property
     def history_revision(self) -> int:
@@ -1187,28 +1229,115 @@ class BridgeContinuationTracker:
 
     @property
     def accepted_batch_seqs(self) -> tuple[int, ...]:
-        """返回已按首次到达计入的唯一批次序号序列。"""
+        """返回当前保留窗口内已计入的唯一批次序号序列。"""
         return tuple(self._accepted_batch_seqs)
 
     @property
+    def total_accepted_batches(self) -> int:
+        """返回本订阅累计接受的唯一批次总数（淘汰后仍保持精确）。"""
+        return self._total_accepted_batches
+
+    @property
     def retransmitted_batch_seqs(self) -> tuple[int, ...]:
-        """返回已识别为幂等重传的批次序号序列。"""
+        """返回当前保留窗口内已识别为幂等重传的批次序号序列。"""
         return tuple(self._retransmitted_batch_seqs)
 
     @property
     def retransmit_count(self) -> int:
-        """返回累计识别出的幂等重传批次数。"""
-        return len(self._retransmitted_batch_seqs)
+        """返回累计识别出的幂等重传批次数（淘汰后仍保持精确）。"""
+        return self._retransmit_count
+
+    @property
+    def dedup_entry_count(self) -> int:
+        """返回当前保留在去重表中的批次摘要数。"""
+        return len(self._seen_digests)
+
+    @property
+    def evicted_history_count(self) -> int:
+        """返回因历史元数据预算淘汰的去重记录数。"""
+        return self._evicted_history_count
+
+    @property
+    def evicted_cursor_count(self) -> int:
+        """返回因游标链预算淘汰的历史游标数。"""
+        return self._evicted_cursor_count
+
+    @property
+    def evicted_boundary_count(self) -> int:
+        """返回因边界预算淘汰的历史边界事件数。"""
+        return self._evicted_boundary_count
+
+    @property
+    def evicted_seq_watermark(self) -> int | None:
+        """返回已被去重历史淘汰的最大批次序号水位线。"""
+        return self._evicted_seq_watermark
 
     @property
     def accepted_batches(self) -> tuple[Batch, ...]:
-        """返回已接受的唯一批次列表。"""
+        """返回当前保留的已接受唯一批次列表。"""
         return tuple(self._accepted_batches)
 
     @property
     def boundaries(self) -> tuple[SessionBoundary, ...]:
-        """返回续读期间记录的断点与边界列表。"""
+        """返回续读期间当前保留的断点与边界列表。"""
         return tuple(self._boundaries)
+
+    def _record_boundary(self, boundary: SessionBoundary) -> None:
+        """按有界上限记录会话或续读边界，超出时淘汰最旧边界并累计计数。"""
+        if len(self._boundaries) == self._max_boundaries:
+            self._evicted_boundary_count += 1
+        self._boundaries.append(boundary)
+
+    def tighten_metadata_limits(
+        self,
+        *,
+        max_history_entries: int | None = None,
+        max_boundaries: int | None = None,
+    ) -> None:
+        """在不放宽既有上限的前提下收紧历史去重、游标链与边界元数据预算。"""
+        if max_history_entries is not None and max_history_entries < self._max_history_entries:
+            if isinstance(max_history_entries, bool) or max_history_entries <= 0:
+                raise ValueError(f"max_history_entries 必须为正整数：{max_history_entries}")
+            self._max_history_entries = max_history_entries
+            self._accepted_batch_seqs = deque(
+                self._accepted_batch_seqs, maxlen=max_history_entries
+            )
+            self._retransmitted_batch_seqs = deque(
+                self._retransmitted_batch_seqs, maxlen=max_history_entries
+            )
+            if self._max_retained_batches > max_history_entries:
+                self._max_retained_batches = max_history_entries
+                self._accepted_batches = deque(
+                    self._accepted_batches, maxlen=max_history_entries
+                )
+        if max_boundaries is not None and max_boundaries < self._max_boundaries:
+            if isinstance(max_boundaries, bool) or max_boundaries <= 0:
+                raise ValueError(f"max_boundaries 必须为正整数：{max_boundaries}")
+            overflow = max(0, len(self._boundaries) - max_boundaries)
+            self._evicted_boundary_count += overflow
+            self._max_boundaries = max_boundaries
+            self._boundaries = deque(self._boundaries, maxlen=max_boundaries)
+        self._trim_history_metadata()
+
+    def _trim_history_metadata(self) -> None:
+        """淘汰超出上限的去重摘要与旧游标，保证长时间持续拉取元数据有界。"""
+        while len(self._history_key_order) > self._max_history_entries:
+            evicted_key = self._history_key_order.popleft()
+            self._seen_digests.pop(evicted_key, None)
+            self._batch_cursors.pop(evicted_key, None)
+            self._evicted_history_count += 1
+            evicted_seq = evicted_key[2]
+            if self._evicted_seq_watermark is None or evicted_seq > self._evicted_seq_watermark:
+                self._evicted_seq_watermark = evicted_seq
+
+        max_cursors = self._max_history_entries + 1
+        while len(self._cursor_order) > max_cursors:
+            oldest_cursor = self._cursor_order[0]
+            if oldest_cursor == self._current_cursor:
+                break
+            self._cursor_order.popleft()
+            self._cursor_ranks.pop(oldest_cursor, None)
+            self._evicted_cursor_count += 1
 
     def _reject(
         self,
@@ -1268,7 +1397,7 @@ class BridgeContinuationTracker:
                 )
 
         if outcome.boundary is not None:
-            self._boundaries.append(outcome.boundary)
+            self._record_boundary(outcome.boundary)
         if outcome.requires_user_reconfirm:
             self._state = "reconfirm_required"
         elif outcome.requires_resubscribe:
@@ -1280,7 +1409,7 @@ class BridgeContinuationTracker:
         expected_session = self._subscription.session.session_id
         if page.session_id != expected_session:
             boundary = SessionBoundary(kind="session_changed", reason="pull_session_mismatch")
-            self._boundaries.append(boundary)
+            self._record_boundary(boundary)
             self._state = "reconfirm_required"
             return BridgeContinuationOutcome(
                 ok=False,
@@ -1310,7 +1439,7 @@ class BridgeContinuationTracker:
             )
         if page.history_revision != self._history_revision:
             boundary = SessionBoundary(kind="history_cleared", reason="history_revision_changed")
-            self._boundaries.append(boundary)
+            self._record_boundary(boundary)
             self._state = "reconfirm_required"
             return BridgeContinuationOutcome(
                 ok=False,
@@ -1355,6 +1484,32 @@ class BridgeContinuationTracker:
             )
         return None
 
+    def _lookup_digest(
+        self,
+        key: tuple[str, str, int],
+        staged_digests: Mapping[tuple[str, str, int], str],
+    ) -> str | None:
+        """在页内暂存增量与历史去重表中查找批次摘要。"""
+        if key in staged_digests:
+            return staged_digests[key]
+        return self._seen_digests.get(key)
+
+    def _lookup_rank(self, cursor: str, staged_ranks: Mapping[str, int]) -> int | None:
+        """在页内暂存增量与历史游标链中查找游标序位。"""
+        if cursor in staged_ranks:
+            return staged_ranks[cursor]
+        return self._cursor_ranks.get(cursor)
+
+    def _lookup_batch_cursor(
+        self,
+        key: tuple[str, str, int],
+        staged_batch_cursors: Mapping[tuple[str, str, int], str],
+    ) -> str | None:
+        """在页内暂存增量与历史记录中查找批次原签发游标。"""
+        if key in staged_batch_cursors:
+            return staged_batch_cursors[key]
+        return self._batch_cursors.get(key)
+
     def _stage_retransmit_batch(
         self,
         *,
@@ -1377,14 +1532,14 @@ class BridgeContinuationTracker:
                 page=page,
             )
         batch_cursor = batch.cursor or ""
-        if staged_batch_cursors.get(key) != batch_cursor:
+        if self._lookup_batch_cursor(key, staged_batch_cursors) != batch_cursor:
             return self._reject(
                 "INVALID_BATCH_CURSOR",
                 f"重传批次 batch_seq={batch.batch_seq} 的游标 {batch_cursor} 与原签发游标不一致。",
                 page=page,
             )
-        rank = staged_ranks[batch_cursor]
-        if rank <= req_rank or rank < prev_rank:
+        rank = self._lookup_rank(batch_cursor, staged_ranks)
+        if rank is None or rank <= req_rank or rank < prev_rank:
             return self._reject(
                 "INVALID_BATCH_CURSOR",
                 f"重传批次 batch_seq={batch.batch_seq} 的游标顺序倒退或早于请求游标。",
@@ -1421,7 +1576,7 @@ class BridgeContinuationTracker:
                 page=page,
             )
         batch_cursor = batch.cursor or ""
-        if batch_cursor in staged_ranks:
+        if self._lookup_rank(batch_cursor, staged_ranks) is not None:
             return self._reject(
                 "INVALID_BATCH_CURSOR",
                 f"新批次 batch_seq={batch.batch_seq} 复用了历史游标 {batch_cursor}。",
@@ -1435,12 +1590,12 @@ class BridgeContinuationTracker:
         page: BridgePullPage,
         state: dict[str, Any],
     ) -> BridgeContinuationOutcome | None:
-        """原子暂存单条批次（区分重传与新批），失败时返回拒绝结果。"""
+        """原子暂存单条批次（区分重传与新批），仅增量记录本页变更。"""
         sub_id = batch.subscription_id or self._subscription.subscription_id
         batch_cursor = batch.cursor or ""
         key = (batch.session_id, sub_id, batch.batch_seq)
         digest = batch_payload_signature(batch, self._subscription.channels)
-        existing = state["digests"].get(key)
+        existing = self._lookup_digest(key, state["new_digests"])
         if existing is not None:
             result = self._stage_retransmit_batch(
                 batch=batch,
@@ -1448,8 +1603,8 @@ class BridgeContinuationTracker:
                 digest=digest,
                 existing_digest=existing,
                 page=page,
-                staged_ranks=state["ranks"],
-                staged_batch_cursors=state["batch_cursors"],
+                staged_ranks=state["new_ranks"],
+                staged_batch_cursors=state["new_batch_cursors"],
                 req_rank=state["req_rank"],
                 prev_rank=state["prev_rank"],
             )
@@ -1465,17 +1620,18 @@ class BridgeContinuationTracker:
         new_err = self._stage_new_batch(
             batch=batch,
             page=page,
-            staged_ranks=state["ranks"],
+            staged_ranks=state["new_ranks"],
             staged_highest=state["highest"],
             reached_current=state["reached_current"],
         )
         if new_err is not None:
             return new_err
-        new_rank = len(state["ranks"])
-        state["ranks"][batch_cursor] = new_rank
-        state["batch_cursors"][key] = batch_cursor
+        new_rank = state["next_rank"]
+        state["next_rank"] = new_rank + 1
+        state["new_ranks"][batch_cursor] = new_rank
+        state["new_batch_cursors"][key] = batch_cursor
         state["highest"] = batch.batch_seq
-        state["digests"][key] = digest
+        state["new_digests"][key] = digest
         state["prev_rank"] = new_rank
         state["reached_current"] = True
         state["new_items"].append((key, digest, batch))
@@ -1490,9 +1646,7 @@ class BridgeContinuationTracker:
                 return self._reject(
                     "INVALID_CURSOR_TRANSITION", "空批次响应不得漂移游标。", page=page
                 )
-            empty_ranks = dict(self._cursor_ranks)
-            empty_cursors = dict(self._batch_cursors)
-            return ([], [], empty_ranks, empty_cursors, self._highest_accepted_seq)
+            return ([], [], {}, {}, self._highest_accepted_seq, self._next_rank)
 
         if page.batches[-1].cursor != page.next_cursor:
             return self._reject(
@@ -1503,10 +1657,11 @@ class BridgeContinuationTracker:
 
         req_rank = self._cursor_ranks[page.requested_cursor]
         state: dict[str, Any] = {
-            "digests": dict(self._seen_digests),
-            "ranks": dict(self._cursor_ranks),
-            "batch_cursors": dict(self._batch_cursors),
+            "new_digests": {},
+            "new_ranks": {},
+            "new_batch_cursors": {},
             "highest": self._highest_accepted_seq,
+            "next_rank": self._next_rank,
             "req_rank": req_rank,
             "prev_rank": req_rank,
             "reached_current": page.requested_cursor == self._current_cursor,
@@ -1521,19 +1676,59 @@ class BridgeContinuationTracker:
         return (
             state["new_items"],
             state["retransmits"],
-            state["ranks"],
-            state["batch_cursors"],
+            state["new_ranks"],
+            state["new_batch_cursors"],
             state["highest"],
+            state["next_rank"],
         )
 
-    def apply_pull_envelope(self, envelope: Mapping[str, object]) -> BridgeContinuationOutcome:
-        """消费一次 lab.pull 响应（成功或失败），执行游标链、时钟绑定与幂等去重校验。"""
+    def _commit_staged_page(
+        self,
+        page: BridgePullPage,
+        staged: _StagedCommit,
+    ) -> tuple[tuple[Batch, ...], tuple[int, ...]]:
+        """提交通过原子校验的整页增量并按上限裁剪历史元数据。"""
+        (
+            new_items,
+            retransmits,
+            staged_new_ranks,
+            staged_new_batch_cursors,
+            staged_highest,
+            staged_next_rank,
+        ) = staged
+        accepted_batches: list[Batch] = []
+        for key, digest, batch in new_items:
+            self._seen_digests[key] = digest
+            self._history_key_order.append(key)
+            if self._max_retained_batches > 0:
+                self._accepted_batches.append(batch)
+            self._accepted_batch_seqs.append(batch.batch_seq)
+            self._total_accepted_batches += 1
+            accepted_batches.append(batch)
+        self._retransmit_count += len(retransmits)
+        self._retransmitted_batch_seqs.extend(retransmits)
+        for cursor_str, rank in staged_new_ranks.items():
+            self._cursor_ranks[cursor_str] = rank
+            self._cursor_order.append(cursor_str)
+        self._batch_cursors.update(staged_new_batch_cursors)
+        self._highest_accepted_seq = staged_highest
+        self._next_rank = staged_next_rank
+        # 仅当本页包含新批次时推进当前游标；纯重传严禁把 current_cursor 向后倒退。
+        if new_items:
+            self._current_cursor = page.next_cursor
+        self._trim_history_metadata()
+        return (tuple(accepted_batches), tuple(retransmits))
+
+    def consume_pull_envelope(
+        self, envelope: Mapping[str, object]
+    ) -> tuple[BridgeContinuationOutcome, tuple[Batch, ...]]:
+        """消费一次 lab.pull 响应，返回归一化结果与本次新接受的唯一批次元组。"""
         if not isinstance(envelope, Mapping) or envelope.get("ok") is not True:
-            return self._apply_error(envelope)
+            return (self._apply_error(envelope), ())
 
         if self._state != "active":
             need_reconfirm = self._state == "reconfirm_required"
-            return BridgeContinuationOutcome(
+            outcome = BridgeContinuationOutcome(
                 ok=False,
                 outcome_kind="session_ended" if self._state == "ended" else "cursor_expired",
                 interface_status="proposed",
@@ -1547,20 +1742,21 @@ class BridgeContinuationTracker:
                 requires_user_reconfirm=need_reconfirm,
                 reason=f"当前续读状态为 {self._state}，禁止在未重新订阅/核对前继续拼接批次。",
             )
+            return (outcome, ())
 
         try:
             page = parse_bridge_pull_response(envelope, self._subscription.channels)
         except ContractValidationError as exc:
-            return self._reject(exc.error_code, str(exc))
+            return (self._reject(exc.error_code, str(exc)), ())
         except ValueError as exc:
-            return self._reject("INVALID_PULL_RESPONSE", str(exc))
+            return (self._reject("INVALID_PULL_RESPONSE", str(exc)), ())
 
         mismatch = self._check_page_identity(page)
         if mismatch is not None:
-            return mismatch
+            return (mismatch, ())
 
         if page.poll_status == "timeout":
-            return BridgeContinuationOutcome(
+            timeout_outcome = BridgeContinuationOutcome(
                 ok=True,
                 outcome_kind="timeout",
                 interface_status=page.interface_status,
@@ -1575,28 +1771,18 @@ class BridgeContinuationTracker:
                 retry_same_cursor_safe=True,
                 reason="长轮询超时无新样本，保持原游标且不推断缺失样本数。",
             )
+            return (timeout_outcome, ())
 
         validated = self._validate_page_batches(page)
         if isinstance(validated, BridgeContinuationOutcome):
-            return validated
+            return (validated, ())
 
-        new_items, retransmits, staged_ranks, staged_batch_cursors, staged_highest = validated
-        for key, digest, batch in new_items:
-            self._seen_digests[key] = digest
-            self._accepted_batches.append(batch)
-            self._accepted_batch_seqs.append(batch.batch_seq)
-        self._retransmitted_batch_seqs.extend(retransmits)
-        self._cursor_ranks = staged_ranks
-        self._batch_cursors = staged_batch_cursors
-        self._highest_accepted_seq = staged_highest
-
-        # 仅当本页包含新批次时推进当前游标；纯重传严禁把 current_cursor 向后倒退。
-        if new_items:
-            self._current_cursor = page.next_cursor
+        accepted_batches, retransmits = self._commit_staged_page(page, validated)
+        accepted_seqs = tuple(batch.batch_seq for batch in accepted_batches)
 
         if page.poll_status == "session_ended":
             self._state = "ended"
-            return BridgeContinuationOutcome(
+            ended_outcome = BridgeContinuationOutcome(
                 ok=True,
                 outcome_kind="session_ended",
                 interface_status=page.interface_status,
@@ -1608,12 +1794,13 @@ class BridgeContinuationTracker:
                 clock_source=page.clock_source,
                 time_source_role=page.time_source_role,
                 missing_sample_count=page.missing_sample_count,
-                accepted_batch_seqs=tuple(item[2].batch_seq for item in new_items),
-                retransmitted_batch_seqs=tuple(retransmits),
+                accepted_batch_seqs=accepted_seqs,
+                retransmitted_batch_seqs=retransmits,
                 reason="上游观测会话已正常结束（如有尾批已先原子提交）。",
             )
+            return (ended_outcome, accepted_batches)
 
-        return BridgeContinuationOutcome(
+        batches_outcome = BridgeContinuationOutcome(
             ok=True,
             outcome_kind="batches",
             interface_status=page.interface_status,
@@ -1625,11 +1812,17 @@ class BridgeContinuationTracker:
             clock_source=page.clock_source,
             time_source_role=page.time_source_role,
             missing_sample_count=page.missing_sample_count,
-            accepted_batch_seqs=tuple(item[2].batch_seq for item in new_items),
-            retransmitted_batch_seqs=tuple(retransmits),
+            accepted_batch_seqs=accepted_seqs,
+            retransmitted_batch_seqs=retransmits,
             retry_same_cursor_safe=False,
             reason="已接收并幂等校验本轮增量批次。",
         )
+        return (batches_outcome, accepted_batches)
+
+    def apply_pull_envelope(self, envelope: Mapping[str, object]) -> BridgeContinuationOutcome:
+        """消费一次 lab.pull 响应（成功或失败），执行游标链、时钟绑定与幂等去重校验。"""
+        outcome, _batches = self.consume_pull_envelope(envelope)
+        return outcome
 
     def to_data_stream(self) -> DataStream:
         """将当前已接受批次与边界导出为标准 DataStream，便于窗口冻结核对。"""

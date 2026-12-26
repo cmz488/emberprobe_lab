@@ -537,6 +537,11 @@ class EmberProbeBridgeProbe:
         self._pid_alive = pid_alive
         self._transport = transport
 
+    def locate(self, workspace: Path | str) -> BridgeDescriptor | CheckResult:
+        """定位指定工作区对应的 EmberProbe Agent Bridge 端点或返回结构化诊断。"""
+        resolved = Path(workspace).expanduser().resolve()
+        return self._locate(resolved)
+
     def check(self, workspace: Path) -> CheckResult:
         """定位当前工作区对应的 EmberProbe Bridge 并执行只读 config.get 探活。"""
         located = self._locate(workspace)
