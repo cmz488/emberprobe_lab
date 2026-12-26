@@ -57,7 +57,9 @@ TRANSPORT_FAULT_ERROR_CODES = frozenset(
 ESTIMATED_TRANSPORT_BOUNDARY_BASE_BYTES = 96
 MAX_STORED_CURSOR_PREVIEW_BYTES = 96
 MAX_STORED_REASON_BYTES = 160
-SUMMARY_STORAGE_RESERVE_BYTES = 576
+MAX_STORED_SEQ_PREVIEW_ITEMS = 8
+ESTIMATED_STORED_SEQ_ITEM_BYTES = 16
+SUMMARY_STORAGE_RESERVE_BYTES = 832
 
 
 def _utf8_len(value: str | None) -> int:
@@ -96,8 +98,18 @@ def _sanitize_boundary(boundary: SessionBoundary | None) -> SessionBoundary | No
     )
 
 
+def _truncate_seqs(
+    seqs: tuple[int, ...],
+    max_items: int = MAX_STORED_SEQ_PREVIEW_ITEMS,
+) -> tuple[int, ...]:
+    """截断常驻批次序号元组至尾部固定条数，避免单页大批量序号常驻内存。"""
+    if len(seqs) <= max_items:
+        return seqs
+    return seqs[-max_items:]
+
+
 def _sanitize_outcome(outcome: BridgeContinuationOutcome) -> BridgeContinuationOutcome:
-    """构造仅保留有界游标预览与原因文本的续读摘要，供 _last_outcome/_last_pull_result 常驻。"""
+    """构造仅保留有界游标预览、原因文本与尾部序号预览的常驻续读摘要。"""
     return BridgeContinuationOutcome(
         ok=outcome.ok,
         outcome_kind=outcome.outcome_kind,
@@ -113,8 +125,8 @@ def _sanitize_outcome(outcome: BridgeContinuationOutcome) -> BridgeContinuationO
         clock_source=outcome.clock_source,
         time_source_role=outcome.time_source_role,
         missing_sample_count=outcome.missing_sample_count,
-        accepted_batch_seqs=outcome.accepted_batch_seqs,
-        retransmitted_batch_seqs=outcome.retransmitted_batch_seqs,
+        accepted_batch_seqs=_truncate_seqs(outcome.accepted_batch_seqs),
+        retransmitted_batch_seqs=_truncate_seqs(outcome.retransmitted_batch_seqs),
         retry_same_cursor_safe=outcome.retry_same_cursor_safe,
         requires_resubscribe=outcome.requires_resubscribe,
         requires_user_reconfirm=outcome.requires_user_reconfirm,
@@ -159,13 +171,15 @@ def _stored_summary_bytes(
     outcome: BridgeContinuationOutcome | None,
     diag: RealtimeFailureDiagnostic | None,
 ) -> int:
-    """估算常驻 _last_outcome 与 _last_error 字符串的实际 UTF-8 字节数。"""
+    """估算常驻 _last_outcome 与 _last_error 字符串及序号元组的实际字节数。"""
     total = 0
     if outcome is not None:
+        seq_items = len(outcome.accepted_batch_seqs) + len(outcome.retransmitted_batch_seqs)
         total += (
             _utf8_len(outcome.cursor)
             + _utf8_len(outcome.next_cursor)
             + _utf8_len(outcome.reason)
+            + seq_items * ESTIMATED_STORED_SEQ_ITEM_BYTES
         )
     if diag is not None:
         total += _utf8_len(diag.code) + _utf8_len(diag.reason)
@@ -290,7 +304,7 @@ class WorkspaceRealtimeStatus:
 
 @dataclass(frozen=True)
 class LivePullStepResult:
-    """单次实时增量拉取步骤的结果视图（LiveDataStream 仅保留无样本摘要，防止隐性缓存）。"""
+    """单次实时增量拉取步骤的结果视图（LiveDataStream 仅常驻无样本有界摘要）。"""
 
     outcome: BridgeContinuationOutcome
     batches: tuple[Batch, ...] = ()
@@ -298,20 +312,32 @@ class LivePullStepResult:
     diagnostic: RealtimeFailureDiagnostic | None = None
     accepted_batch_count: int = 0
     accepted_sample_count: int = 0
+    retransmitted_batch_count: int = 0
     transport_boundary: SessionBoundary | None = None
 
     def __post_init__(self) -> None:
-        """冻结本轮接受的批次元组并同步计数摘要。"""
+        """冻结本轮接受的批次元组并同步精确计数摘要。"""
         frozen_batches = tuple(self.batches)
         object.__setattr__(self, "batches", frozen_batches)
-        if frozen_batches and self.accepted_batch_count == 0:
-            object.__setattr__(self, "accepted_batch_count", len(frozen_batches))
+        if self.accepted_batch_count == 0:
+            batch_count = (
+                len(frozen_batches)
+                if frozen_batches
+                else len(self.outcome.accepted_batch_seqs)
+            )
+            object.__setattr__(self, "accepted_batch_count", batch_count)
         if frozen_batches and self.accepted_sample_count == 0:
             total_samples = sum(len(batch.samples) for batch in frozen_batches)
             object.__setattr__(self, "accepted_sample_count", total_samples)
+        if self.retransmitted_batch_count == 0 and self.outcome.retransmitted_batch_seqs:
+            object.__setattr__(
+                self,
+                "retransmitted_batch_count",
+                len(self.outcome.retransmitted_batch_seqs),
+            )
 
     def without_batches(self) -> LivePullStepResult:
-        """返回剥离原始批次对象并截断超长字符串的 O(1) 摘要视图，避免脱离总预算滞留内存。"""
+        """返回剥离原始批次对象并截断超长字符串与序号元组的 O(1) 摘要视图。"""
         return LivePullStepResult(
             outcome=_sanitize_outcome(self.outcome),
             batches=(),
@@ -319,6 +345,7 @@ class LivePullStepResult:
             diagnostic=_sanitize_diagnostic(self.diagnostic),
             accepted_batch_count=self.accepted_batch_count,
             accepted_sample_count=self.accepted_sample_count,
+            retransmitted_batch_count=self.retransmitted_batch_count,
             transport_boundary=_sanitize_boundary(self.transport_boundary),
         )
 
@@ -328,6 +355,7 @@ class LivePullStepResult:
             "outcome": self.outcome.to_dict(),
             "accepted_batch_count": self.accepted_batch_count,
             "accepted_sample_count": self.accepted_sample_count,
+            "retransmitted_batch_count": self.retransmitted_batch_count,
             "has_more": self.has_more,
             "diagnostic": None if self.diagnostic is None else self.diagnostic.to_dict(),
             "transport_boundary": (
@@ -1604,10 +1632,15 @@ class BridgeLiveSource:
                 next_cursor=self.current_cursor,
                 reason="实时订阅已关闭，无法继续拉取批次。",
             )
-            diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
+            raw_diag = _diagnostic_from_outcome(outcome)
             self._last_outcome = _sanitize_outcome(outcome)
-            self._last_error = diag
-            return LivePullStepResult(outcome=outcome, batches=(), has_more=False, diagnostic=diag)
+            self._last_error = _sanitize_diagnostic(raw_diag)
+            return LivePullStepResult(
+                outcome=outcome,
+                batches=(),
+                has_more=False,
+                diagnostic=raw_diag,
+            )
 
         active_cursor = self._tracker.current_cursor if cursor is None else cursor.strip()
         if not active_cursor:
@@ -1653,15 +1686,15 @@ class BridgeLiveSource:
                 retry_same_cursor_safe=True,
                 reason=reason,
             )
-            diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
+            raw_diag = _diagnostic_from_outcome(outcome)
             fault_boundary = self._record_transport_fault("BRIDGE_UNAVAILABLE", reason)
             self._last_outcome = _sanitize_outcome(outcome)
-            self._last_error = diag
+            self._last_error = _sanitize_diagnostic(raw_diag)
             return LivePullStepResult(
                 outcome=outcome,
                 batches=(),
                 has_more=False,
-                diagnostic=diag,
+                diagnostic=raw_diag,
                 transport_boundary=fault_boundary,
             )
 
@@ -1684,16 +1717,16 @@ class BridgeLiveSource:
                 diagnostic=None,
             )
 
-        diag = _sanitize_diagnostic(_diagnostic_from_outcome(outcome))
-        self._last_error = diag
+        raw_diag = _diagnostic_from_outcome(outcome)
+        self._last_error = _sanitize_diagnostic(raw_diag)
         fault_boundary: SessionBoundary | None = None
         if outcome.error_code in TRANSPORT_FAULT_ERROR_CODES:
             fault_boundary = self._record_transport_fault(outcome.error_code, outcome.reason)
         return LivePullStepResult(
-            outcome=_sanitize_outcome(outcome),
+            outcome=outcome,
             batches=(),
             has_more=False,
-            diagnostic=diag,
+            diagnostic=raw_diag,
             transport_boundary=fault_boundary,
         )
 

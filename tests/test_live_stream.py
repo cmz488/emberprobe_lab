@@ -2222,3 +2222,122 @@ def test_variable_length_cursor_and_metadata_budget_enforcement_and_summary_trun
         )
     assert name_exc.value.diagnostic.code == "CACHE_BUDGET_EXCEEDED"
     assert giant_name_client.method_counts["lab.unsubscribe"] == 1
+
+
+def test_single_page_1024_batches_and_retransmit_burst_bound_stored_seq_tuples() -> None:
+    """单页 1024 批或大批量重传时，返回步骤保留完整证据，常驻摘要元组截断计费且不超预算。"""
+    many_batches = [
+        _make_wire_batch(
+            batch_seq=seq,
+            cursor=f"cur:sess-live-01:rev0:seq{seq}",
+            samples=[
+                {
+                    "channel_id": "signal",
+                    "timestamp": float(seq),
+                    "value": float(seq),
+                    "valid": True,
+                    "missing": False,
+                }
+            ],
+        )
+        for seq in range(1, 1025)
+    ]
+    client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-many"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq1024",
+                batches=many_batches,
+            )
+        ],
+    )
+    budget = emberlab.CacheBudget(max_bytes=4096, max_samples=4)
+    stream = emberlab.open_live_stream(
+        rpc_client=client,
+        channels=["demo.signal"],
+        consumer_id="c-many",
+        cache_budget=budget,
+    )
+    step = stream.pull_once(timeout_ms=0)
+    assert step.outcome.ok is True
+    assert len(step.batches) == 1024
+    assert len(step.outcome.accepted_batch_seqs) == 1024
+    assert step.accepted_batch_count == 1024
+    assert step.accepted_sample_count == 1024
+
+    assert stream.last_pull_result is not None
+    assert stream.last_pull_result.batches == ()
+    assert stream.last_pull_result.accepted_batch_count == 1024
+    assert stream.last_pull_result.accepted_sample_count == 1024
+    assert len(stream.last_pull_result.outcome.accepted_batch_seqs) <= 8
+    assert stream.last_pull_result.outcome.accepted_batch_seqs[-1] == 1024
+    assert stream.live_source.last_outcome is not None
+    assert len(stream.live_source.last_outcome.accepted_batch_seqs) <= 8
+
+    usage = stream.cache_usage()
+    assert usage.sample_count == 4
+    assert usage.estimated_bytes <= 4096
+
+    stream.close()
+    assert stream.last_pull_result is None
+    assert stream.live_source.last_outcome is None
+    assert stream.cache_usage().estimated_bytes == 0
+
+    # 单页大批量重传（32 批）：返回步骤完整保留 32 项，常驻摘要截断至 <= 8 项且计入总预算。
+    rt_batches = [
+        _make_wire_batch(
+            batch_seq=seq,
+            cursor=f"cur:sess-live-01:rev0:seq{seq}",
+            samples=[
+                {
+                    "channel_id": "signal",
+                    "timestamp": float(seq),
+                    "value": float(seq),
+                    "valid": True,
+                    "missing": False,
+                }
+            ],
+        )
+        for seq in range(1, 33)
+    ]
+    rt_client = emberlab.ContractBridgeRpcClient(
+        subscribe_response=_make_subscribe_envelope(consumer_id="c-rt-burst"),
+        pull_responses=[
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq32",
+                batches=rt_batches,
+            ),
+            _make_pull_envelope(
+                cursor="cur:sess-live-01:rev0:seq0",
+                next_cursor="cur:sess-live-01:rev0:seq32",
+                batches=rt_batches,
+            ),
+        ],
+    )
+    rt_budget = emberlab.CacheBudget(max_bytes=65_536, max_samples=4, max_dedup_entries=64)
+    with emberlab.open_live_stream(
+        rpc_client=rt_client,
+        channels=["demo.signal"],
+        consumer_id="c-rt-burst",
+        cache_budget=rt_budget,
+    ) as rt_stream:
+        first_step = rt_stream.pull_once(timeout_ms=0)
+        assert len(first_step.outcome.accepted_batch_seqs) == 32
+
+        replay_step = rt_stream.pull_once(
+            cursor="cur:sess-live-01:rev0:seq0",
+            timeout_ms=0,
+        )
+        assert replay_step.outcome.ok is True
+        assert replay_step.batches == ()
+        assert len(replay_step.outcome.retransmitted_batch_seqs) == 32
+        assert replay_step.retransmitted_batch_count == 32
+
+        assert rt_stream.last_pull_result is not None
+        assert len(rt_stream.last_pull_result.outcome.retransmitted_batch_seqs) <= 8
+        assert rt_stream.last_pull_result.retransmitted_batch_count == 32
+        assert rt_stream.live_source.last_outcome is not None
+        assert len(rt_stream.live_source.last_outcome.retransmitted_batch_seqs) <= 8
+        assert rt_stream.cache_usage().estimated_bytes <= 65_536
