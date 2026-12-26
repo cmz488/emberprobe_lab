@@ -512,13 +512,20 @@ def _is_lock_stale(lock_path: Path) -> bool:
     """判断启动锁文件对应的持有者进程是否已退出或超时失效。"""
     try:
         stat = lock_path.stat()
+    except OSError:
+        return False
+    age = time.time() - stat.st_mtime
+    if age > LOCK_STALE_SECONDS:
+        return True
+    try:
         raw = json.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return True
+        # 刚创建的锁文件可能尚未刷完 JSON，仅在超过宽限期后视作损坏死锁。
+        return age > 2.0
     pid = raw.get("pid") if isinstance(raw, dict) else None
-    if _is_strict_int(pid) and int(pid) > 0 and not _is_pid_alive(int(pid)):
-        return True
-    return (time.time() - stat.st_mtime) > LOCK_STALE_SECONDS
+    if _is_strict_int(pid) and int(pid) > 0:
+        return not _is_pid_alive(int(pid))
+    return age > 2.0
 
 
 def _unlink_if_stale_lock(lock_path: Path) -> None:
