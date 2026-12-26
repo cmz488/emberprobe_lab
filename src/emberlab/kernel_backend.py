@@ -1535,6 +1535,35 @@ class PersistentKernelClient:
 
         return get_run_record(self._workspace, run_id)
 
+    def replay_run(
+        self,
+        parent_run_id: str,
+        *,
+        tolerance: Any = None,
+        require_input: bool = False,
+        require_integrity_manifest: bool = False,
+        inspect_only: bool = False,
+        reexecute_incomplete: bool = False,
+        experiment_name: str | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """基于当前连接工程的持久副本离线重放指定父运行。"""
+        self._ensure_open()
+        from emberlab.replay import replay_run
+
+        return replay_run(
+            self._workspace,
+            parent_run_id,
+            tolerance=tolerance,
+            require_input=require_input,
+            require_integrity_manifest=require_integrity_manifest,
+            inspect_only=inspect_only,
+            reexecute_incomplete=reexecute_incomplete,
+            experiment_name=experiment_name,
+            auto_start=False,
+            timeout_s=timeout_s,
+        )
+
     def interrupt(self, *, timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> KernelInterruptResult:
         """中断当前持久化 Kernel 正在运行的前台计算。"""
         self._ensure_open()

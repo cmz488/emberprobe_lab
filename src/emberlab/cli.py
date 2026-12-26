@@ -53,6 +53,13 @@ from emberlab.raw_verification import (
     render_raw_verification_markdown,
     verify_bundle,
 )
+from emberlab.replay import (
+    DEFAULT_REPLAY_ABS_TOL,
+    DEFAULT_REPLAY_REL_TOL,
+    ReplayRunResult,
+    ReplayToleranceConfig,
+    replay_run,
+)
 from emberlab.run_store import (
     RunSummary,
     SolidifiedRunResult,
@@ -395,6 +402,105 @@ def _build_parser() -> argparse.ArgumentParser:
         "--run-id",
         default=None,
         help="可选：查看指定 run_id 的完整固化快照与日志摘要",
+    )
+
+    replay_parser = subparsers.add_parser(
+        "replay",
+        help="脱离设备从持久副本离线重放既有固化运行，产生关联新运行并按容差比对差异",
+    )
+    replay_parser.add_argument(
+        "workspace",
+        nargs="?",
+        default=None,
+        help="工程工作区目录（省略时默认当前目录）；仅传单个位置参数且未传 --run-id 时视为 run_id",
+    )
+    replay_parser.add_argument(
+        "run_id_pos",
+        nargs="?",
+        default=None,
+        help="可选位置参数：要重放的父运行标识 run_id",
+    )
+    replay_parser.add_argument(
+        "--run-id",
+        dest="run_id",
+        default=None,
+        help="要重放的父运行标识 run_id",
+    )
+    replay_parser.add_argument(
+        "--abs-tol",
+        type=float,
+        default=DEFAULT_REPLAY_ABS_TOL,
+        help="预登记数值绝对容差（默认 1e-9）",
+    )
+    replay_parser.add_argument(
+        "--rel-tol",
+        type=float,
+        default=DEFAULT_REPLAY_REL_TOL,
+        help="预登记数值相对容差（默认 1e-6）",
+    )
+    replay_parser.add_argument(
+        "--tolerance",
+        default=None,
+        help="可选：预登记容差配置（JSON 对象字符串或工程内 JSON/TOML 文件）",
+    )
+    replay_parser.add_argument(
+        "--require-input",
+        action="store_true",
+        help="要求父运行必须包含持久化录制输入副本，缺失则列缺并阻断",
+    )
+    replay_parser.add_argument(
+        "--require-integrity",
+        action="store_true",
+        help="要求父运行必须包含 integrity.json 完整性清单，旧运行缺少时拒绝重放",
+    )
+    replay_parser.add_argument(
+        "--inspect-only",
+        action="store_true",
+        help="仅只读检视父运行持久材料与证据完整性，不执行代码且不创建新运行",
+    )
+    replay_parser.add_argument(
+        "--reexecute-incomplete",
+        action="store_true",
+        help="对 interrupted/timeout 父运行强制重新执行，而非仅保留未完成证据",
+    )
+    replay_parser.add_argument(
+        "--strict-stdout",
+        action="store_true",
+        help="将标准输出差异纳入容差判定",
+    )
+    replay_parser.add_argument(
+        "--strict-figures",
+        action="store_true",
+        help="将静态图表字节哈希差异纳入容差判定",
+    )
+    replay_parser.add_argument(
+        "--name",
+        default=None,
+        help="可选：为重放产生的新运行指定实验名称",
+    )
+    replay_parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        default=True,
+        help="若后端已停止则先按需启动隔离后端（默认开启）",
+    )
+    replay_parser.add_argument(
+        "--no-auto-start",
+        action="store_false",
+        dest="auto_start",
+        help="后端未运行时直接返回错误，不自动启动",
+    )
+    replay_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="单次重放执行超时秒数（省略时遵循工程上限默认）",
+    )
+    replay_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以 JSON 格式输出结构化重放与差异报告",
     )
 
     verify_parser = subparsers.add_parser(
@@ -1152,6 +1258,8 @@ def _format_solidified_run_text(result: SolidifiedRunResult) -> str:
         f"实验名称：{result.experiment_name} | 固化目录：{result.run_dir}",
         f"代码快照：{result.code.snapshot_file} (sha256={result.code.sha256[:12]}...)",
     ]
+    if result.parent_run_id:
+        lines.append(f"父运行标识：{result.parent_run_id}")
     if result.code.source_path:
         lines.append(f"原脚本路径：{result.code.source_path}")
     if result.input.present:
@@ -1184,9 +1292,10 @@ def _format_runs_list_text(items: Sequence[RunSummary]) -> str:
     lines = [f"共找到 {len(items)} 条固化运行记录（按时间倒序）："]
     for item in items:
         src = item.source_path or "<snippet>"
+        parent_tag = f" | parent={item.parent_run_id}" if item.parent_run_id else ""
         lines.append(
             f"- {item.run_id} | {item.status} | {item.mode} | {item.experiment_name} | "
-            f"{src} | sha256={item.code_sha256[:12]}"
+            f"{src} | sha256={item.code_sha256[:12]}{parent_tag}"
         )
     return "\n".join(lines)
 
@@ -1263,6 +1372,108 @@ def _run_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_replay_cli_target(args: argparse.Namespace) -> tuple[Path, str]:
+    """解析 emberlab replay 的工作区与目标 run_id，兼容单参数与 --run-id 用法。"""
+    if args.run_id is not None:
+        if args.run_id_pos is not None:
+            raise ValueError("请勿同时通过位置参数与 --run-id 指定父运行标识。")
+        return (Path(args.workspace or "."), str(args.run_id))
+    if args.workspace is not None and args.run_id_pos is not None:
+        return (Path(args.workspace), str(args.run_id_pos))
+    if args.workspace is not None:
+        return (Path("."), str(args.workspace))
+    raise ValueError("请指定要重放的父运行标识 run_id。")
+
+
+def _build_replay_tolerance(args: argparse.Namespace, ws: Path) -> ReplayToleranceConfig:
+    """结合 --tolerance 配置与命令行开关构造预登记容差对象。"""
+    if args.tolerance is not None and str(args.tolerance).strip():
+        raw_tol = _parse_cli_config(args.tolerance, ws) or {}
+        if args.strict_stdout:
+            raw_tol["strict_stdout"] = True
+        if args.strict_figures:
+            raw_tol["strict_figures"] = True
+        return ReplayToleranceConfig.from_mapping(raw_tol)
+    return ReplayToleranceConfig(
+        abs_tol=args.abs_tol,
+        rel_tol=args.rel_tol,
+        strict_stdout=args.strict_stdout,
+        strict_figures=args.strict_figures,
+    )
+
+
+def _replay_exit_code(result: ReplayRunResult) -> int:
+    """将离线重放结果结论映射为一致的 CLI 退出码。"""
+    if result.verdict == "matched":
+        return 0
+    if result.verdict == "inspect_only":
+        return 0 if result.materials.executable else 1
+    if result.replay_status == "interrupted":
+        return 130
+    return 1
+
+
+def _format_replay_text(result: ReplayRunResult) -> str:
+    """将离线重放结论、父子标识、缺项/篡改明细与容差差异渲染为中文文本。"""
+    lines = [
+        f"重放结论：{result.verdict} | "
+        f"父运行：{result.parent_run_id}（状态：{result.parent_status}）",
+        f"新运行标识：{result.replay_run_id or '<未创建>'} | "
+        f"重放状态：{result.replay_status or '<未执行>'} | 已执行代码：{result.code_executed}",
+        f"离线守卫：hardware_allowed={result.offline_guard.hardware_access_allowed} | "
+        f"blocked_attempts={len(result.offline_guard.blocked_attempts)}",
+    ]
+    if result.materials.missing_items:
+        lines.append("缺失材料：")
+        for item in result.materials.missing_items:
+            lines.append(f"  - [{item.category}] {item.path}：{item.reason}")
+    if result.materials.tampered_items:
+        lines.append("篡改/完整性异常：")
+        for item in result.materials.tampered_items:
+            lines.append(f"  - [{item.category}] {item.path}：{item.reason}")
+    if result.materials.warnings:
+        lines.append("完整性与环境提示：")
+        for warn in result.materials.warnings:
+            lines.append(f"  - {warn}")
+    if result.diff is not None:
+        lines.append(
+            f"容差比对：within_tolerance={result.diff.within_tolerance} | "
+            f"数值项={len(result.diff.numeric_comparisons)} | "
+            f"差异项={len(result.diff.value_differences)}"
+        )
+        for diff_item in result.diff.value_differences[:10]:
+            lines.append(f"  - {diff_item.field_path} ({diff_item.kind})：{diff_item.reason}")
+    lines.append(f"说明：{result.summary}")
+    return "\n".join(lines)
+
+
+def _run_replay(args: argparse.Namespace) -> int:
+    """执行 emberlab replay 子命令，脱离设备从持久副本创建重放运行并输出差异报告。"""
+    try:
+        ws, parent_run_id = _resolve_replay_cli_target(args)
+        tol = _build_replay_tolerance(args, ws)
+        result = replay_run(
+            ws,
+            parent_run_id,
+            tolerance=tol,
+            require_input=args.require_input,
+            require_integrity_manifest=args.require_integrity,
+            inspect_only=args.inspect_only,
+            reexecute_incomplete=args.reexecute_incomplete,
+            experiment_name=args.name,
+            auto_start=args.auto_start,
+            timeout_s=args.timeout,
+        )
+    except (KernelBackendError, ValueError, OSError) as exc:
+        return _print_error(exc, as_json=args.as_json)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_replay_text(result))
+    return _replay_exit_code(result)
+
+
 def _run_mcp_dispatch(args: argparse.Namespace) -> int:
     """执行 emberlab mcp-dispatch 子命令，面向现有 EmberProbe Bridge 转发单次计算请求。"""
     raw = sys.stdin.read()
@@ -1284,6 +1495,7 @@ COMMAND_DISPATCH = {
     "restart": _run_restart,
     "submit": _run_submit,
     "runs": _run_runs,
+    "replay": _run_replay,
     "verify-raw": _run_verify_raw,
     "mcp-dispatch": _run_mcp_dispatch,
 }

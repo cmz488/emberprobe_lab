@@ -573,7 +573,10 @@ class HttpBridgeRpcClient:
         timeout_s: float | None = None,
     ) -> Mapping[str, object]:
         """向本地 Agent Bridge 发送单次 JSON-RPC 请求并归一化传输异常。"""
+        from emberlab._offline_guard import assert_hardware_allowed
+
         cleaned_method = _validate_method_name(method)
+        assert_hardware_allowed("HttpBridgeRpcClient.call", target=cleaned_method)
         if self._closed:
             return _build_transport_error_envelope(
                 "BRIDGE_UNAVAILABLE",
@@ -954,6 +957,9 @@ def check_realtime_capability(
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
 ) -> BridgeRealtimeCapability:
     """通过契约客户端查询 capabilities 并评估是否具备完整实时订阅能力。"""
+    from emberlab._offline_guard import assert_hardware_allowed
+
+    assert_hardware_allowed("check_realtime_capability", target=rpc_client.source_ref)
     envelope = rpc_client.call("capabilities", {}, timeout_s=timeout_s)
     err = envelope.get("error") if isinstance(envelope, Mapping) else None
     code = err.get("code") if isinstance(err, Mapping) else None
@@ -1005,6 +1011,9 @@ def inspect_workspace_realtime(
     transport: Any = None,
 ) -> WorkspaceRealtimeStatus:
     """检查指定工作区的 Bridge 发现与实时能力，缺失时给出明确原因且确认离线录制可用。"""
+    from emberlab._offline_guard import assert_hardware_allowed
+
+    assert_hardware_allowed("inspect_workspace_realtime", target=str(workspace))
     workspace_path = Path(workspace).expanduser().resolve()
     active_probe = probe or EmberProbeBridgeProbe(timeout_s=timeout_s, transport=transport)
     located = active_probe.locate(workspace_path)
@@ -1441,6 +1450,9 @@ class BridgeLiveSource:
         max_boundaries: int = DEFAULT_TRACKER_MAX_BOUNDARIES,
     ) -> BridgeLiveSource:
         """先验能力再创建独立订阅，并校验显式会话绑定、预算门槛与契约字段。"""
+        from emberlab._offline_guard import assert_hardware_allowed
+
+        assert_hardware_allowed("BridgeLiveSource.connect", target=str(workspace or ""))
         normalized_channels = _normalize_subscribe_channels(channels)
         if start_position not in ("latest", "earliest"):
             raise ValueError(f"start_position 必须为 latest 或 earliest：{start_position}")
