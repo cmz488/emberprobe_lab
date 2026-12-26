@@ -22,12 +22,17 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, BinaryIO
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from jupyter_client import BlockingKernelClient, KernelManager
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
 
 from emberlab._kernel_launcher import INTERRUPT_FILE_ENV
+from emberlab._task_manager import (
+    ProjectTaskManager,
+    TaskConflictError,
+    TaskNotFoundError,
+)
 from emberlab.kernel_backend import (
     BACKEND_ID_HEADER,
     BACKEND_STATE_SCHEMA_VERSION,
@@ -42,6 +47,7 @@ from emberlab.kernel_backend import (
     workspace_key,
     write_private_json_atomic,
 )
+from emberlab.live_stream import RealtimeCapabilityError
 from emberlab.run_store import (
     PreparedRun,
     RunPreparationFailedError,
@@ -356,6 +362,11 @@ class ProjectKernelBackend:
         self._serving = False
         self._last_state_change = "后端正在初始化。"
         self._server: BackendHTTPServer | None = None
+        self._task_manager = ProjectTaskManager(
+            workspace=self.workspace,
+            project_name=self.project_name,
+            backend_id=self.backend_id,
+        )
 
     def attach_server(self, server: BackendHTTPServer) -> None:
         """绑定 HTTP 服务器实例并记录实际监听端口。"""
@@ -554,6 +565,7 @@ class ProjectKernelBackend:
             "dead": "工程后端在线，但持久化 Kernel 已意外退出，可执行 emberlab restart 恢复。",
             "stopped": "工程后端正在停止。",
         }
+        task_summary = self._task_manager.summary_counts()
         with self._state_lock:
             return {
                 "workspace": str(self.workspace),
@@ -569,6 +581,7 @@ class ProjectKernelBackend:
                 "started_at": self.started_at,
                 "kernel_started_at": self._kernel_started_at,
                 "last_state_change": self._last_state_change,
+                "task_summary": task_summary,
                 "summary": summary_map.get(kstate, "工程后端正在运行。"),
             }
 
@@ -932,6 +945,43 @@ class ProjectKernelBackend:
         """只读返回当前工程指定 run_id 的完整固化运行记录。"""
         return get_run_record(self.workspace, run_id).to_dict()
 
+    def submit_task(self, body: dict[str, Any]) -> dict[str, object]:
+        """在当前工程后端提交并托管独立后台分析任务。"""
+        return self._task_manager.submit_task(body)
+
+    def list_tasks_payload(self) -> dict[str, object]:
+        """列出当前工程全部后台分析任务摘要（活跃与历史合并）。"""
+        return self._task_manager.list_tasks_payload()
+
+    def get_task_payload(self, task_id: str) -> dict[str, object]:
+        """查询当前工程指定后台任务详情。"""
+        return self._task_manager.get_task_payload(task_id)
+
+    def get_task_results_payload(
+        self,
+        task_id: str,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, object]:
+        """查询当前工程指定后台任务的窗口结果列表。"""
+        return self._task_manager.get_task_results_payload(task_id, limit=limit)
+
+    def pause_task(self, task_id: str, body: dict[str, Any]) -> dict[str, object]:
+        """暂停指定后台任务，不影响其他任务与持久化 Kernel。"""
+        return self._task_manager.pause_task(task_id, body)
+
+    def resume_task(self, task_id: str, body: dict[str, Any]) -> dict[str, object]:
+        """恢复手动暂停的后台任务。"""
+        return self._task_manager.resume_task(task_id, body)
+
+    def confirm_task_recovery(self, task_id: str, body: dict[str, Any]) -> dict[str, object]:
+        """人工核对确认跨会话或断连边界后开启新分段恢复后台任务。"""
+        return self._task_manager.confirm_recovery(task_id, body)
+
+    def stop_task(self, task_id: str, body: dict[str, Any]) -> dict[str, object]:
+        """停止指定后台任务并释放订阅，不影响其他任务与上游原采样。"""
+        return self._task_manager.stop_task(task_id, body)
+
     def execute(
         self,
         code: str,
@@ -1129,7 +1179,8 @@ class ProjectKernelBackend:
         server.shutdown()
 
     def cleanup(self) -> None:
-        """停止托管 Kernel 并删除当前工程的状态与连接文件。"""
+        """停止活动后台任务、托管 Kernel 并删除当前工程的状态与连接文件。"""
+        self._task_manager.shutdown_all()
         with self._lifecycle_lock:
             self._stopping = True
             self._shutdown_current_kernel_unlocked()
@@ -1236,23 +1287,83 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
 
+    def _handle_get_tasks(self) -> None:
+        """处理 GET /v1/tasks 列表请求。"""
+        try:
+            data = self.server.backend.list_tasks_payload()
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+
+    def _handle_get_task_detail(self, task_id: str) -> None:
+        """处理 GET /v1/tasks/<task_id> 详情请求。"""
+        try:
+            data = self.server.backend.get_task_payload(task_id)
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
+            return
+        except TaskNotFoundError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "TASK_NOT_FOUND", str(exc))
+            return
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+
+    def _handle_get_task_results(self, task_id: str, query_str: str) -> None:
+        """处理 GET /v1/tasks/<task_id>/results 窗口结果查询请求。"""
+        qs = parse_qs(query_str)
+        limit: int | None = None
+        if "limit" in qs and qs["limit"]:
+            try:
+                limit = int(qs["limit"][0])
+            except ValueError:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", "limit 必须为整数。")
+                return
+        try:
+            data = self.server.backend.get_task_results_payload(task_id, limit=limit)
+        except ProjectAuthorizationError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
+            return
+        except TaskNotFoundError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "TASK_NOT_FOUND", str(exc))
+            return
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
+
     def do_GET(self) -> None:
-        """处理 GET /v1/status 及只读运行查询路由。"""
+        """处理 GET /v1/status、运行查询与后台任务查询路由。"""
         if not self._authorize():
             return
-        if self.path == "/v1/status":
+        parsed = urlsplit(self.path)
+        route = parsed.path
+        if route == "/v1/status":
             self._send_json(HTTPStatus.OK, {"ok": True, "data": self.server.backend.status_dict()})
             return
-        if self.path == "/v1/runs":
+        if route == "/v1/runs":
             self._handle_get_runs()
             return
-        if self.path.startswith("/v1/runs/"):
-            self._handle_get_run_detail(unquote(self.path[len("/v1/runs/") :]))
+        if route.startswith("/v1/runs/"):
+            self._handle_get_run_detail(unquote(route[len("/v1/runs/") :]))
+            return
+        if route == "/v1/tasks":
+            self._handle_get_tasks()
+            return
+        if route.startswith("/v1/tasks/"):
+            tail = route[len("/v1/tasks/") :]
+            if tail.endswith("/results"):
+                task_id = unquote(tail[: -len("/results")])
+                self._handle_get_task_results(task_id, parsed.query)
+                return
+            self._handle_get_task_detail(unquote(tail))
             return
         self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
 
     def do_POST(self) -> None:
-        """分发执行、脚本提交、中断、重置与停机 POST 控制请求。"""
+        """分发执行、脚本提交、后台任务控制、中断、重置与停机 POST 控制请求。"""
         if not self._authorize():
             return
         body = self._read_json_body()
@@ -1260,14 +1371,23 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             data = self._dispatch_post(body)
+        except TaskNotFoundError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "TASK_NOT_FOUND", str(exc))
+            return
         except KeyError:
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "未知接口路径。")
             return
         except ProjectAuthorizationError as exc:
             self._send_error_json(HTTPStatus.FORBIDDEN, exc.code, str(exc))
             return
+        except TaskConflictError as exc:
+            self._send_error_json(HTTPStatus.CONFLICT, exc.code, str(exc))
+            return
         except KernelBusyTimeoutError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "KERNEL_BUSY", str(exc))
+            return
+        except RealtimeCapabilityError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, exc.diagnostic.code, str(exc))
             return
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", str(exc))
@@ -1277,25 +1397,49 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "data": data})
 
+    def _dispatch_task_post(self, route: str, body: dict[str, Any]) -> dict[str, object]:
+        """分发 /v1/tasks/* POST 后台任务提交与控制请求。"""
+        backend = self.server.backend
+        if route == "/v1/tasks/submit":
+            return backend.submit_task(body)
+        tail = route[len("/v1/tasks/") :]
+        parts = tail.split("/")
+        if len(parts) != 2:
+            raise KeyError(route)
+        task_id = unquote(parts[0])
+        action = parts[1]
+        if action == "pause":
+            return backend.pause_task(task_id, body)
+        if action == "resume":
+            return backend.resume_task(task_id, body)
+        if action == "confirm-recovery":
+            return backend.confirm_task_recovery(task_id, body)
+        if action == "stop":
+            return backend.stop_task(task_id, body)
+        raise KeyError(route)
+
     def _dispatch_post(self, body: dict[str, Any]) -> dict[str, object]:
         """按路径调用后端对应控制方法并返回响应 data 对象。"""
         backend = self.server.backend
-        if self.path == "/v1/kernel/execute":
+        route = urlsplit(self.path).path
+        if route == "/v1/kernel/execute":
             code = body.get("code")
             if not isinstance(code, str):
                 raise ValueError("code 必须为字符串。")
             timeout = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_EXECUTE_TIMEOUT_S)
             return backend.execute(code, timeout_s=timeout)
-        if self.path == "/v1/runs/submit":
+        if route == "/v1/runs/submit":
             return backend.submit_run(body)
-        if self.path == "/v1/kernel/interrupt":
+        if route.startswith("/v1/tasks/"):
+            return self._dispatch_task_post(route, body)
+        if route == "/v1/kernel/interrupt":
             return backend.interrupt()
-        if self.path == "/v1/kernel/restart":
+        if route == "/v1/kernel/restart":
             timeout = _parse_positive_timeout(body.get("timeout_s"), DEFAULT_START_TIMEOUT_S)
             return backend.restart(timeout_s=timeout)
-        if self.path == "/v1/backend/stop":
+        if route == "/v1/backend/stop":
             return backend.request_stop()
-        raise KeyError(self.path)
+        raise KeyError(route)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

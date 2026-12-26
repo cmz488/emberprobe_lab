@@ -11,6 +11,12 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
+from emberlab._cli_takeover import (
+    register_takeover_subcommands,
+    run_export,
+    run_inspect_vars,
+    run_tasks,
+)
 from emberlab.doctor import CheckResult, DiagnosticReport, diagnose
 from emberlab.kernel_backend import (
     DEFAULT_EXECUTE_TIMEOUT_S,
@@ -272,6 +278,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="启用真机验收门禁：若缺少真实 MCU/普通传感器成对验证则返回非零退出码",
     )
+    register_takeover_subcommands(subparsers)
     return parser
 
 
@@ -343,6 +350,13 @@ def _format_backend_status_text(status: BackendStatus) -> str:
         )
     if status.active_execution_id:
         lines.append(f"活动前台执行：{status.active_execution_id}")
+    if status.task_summary:
+        ts = status.task_summary
+        lines.append(
+            f"后台任务：总数 {ts.get('total', 0)} | 运行中 {ts.get('running', 0)} | "
+            f"已暂停 {ts.get('paused', 0)} | 待确认 {ts.get('awaiting_reconfirm', 0)} | "
+            f"失败 {ts.get('failed', 0)} | 过期 {ts.get('stale', 0)}"
+        )
     if status.last_state_change:
         lines.append(f"最近状态变化：{status.last_state_change}")
     if status.summary:
@@ -885,6 +899,11 @@ def _run_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_tasks_cli(args: argparse.Namespace) -> int:
+    """转发 emberlab tasks 子命令并注入工作区路径与配置解析器。"""
+    return run_tasks(args, _parse_cli_config, _resolve_cli_workspace_path)
+
+
 COMMAND_DISPATCH = {
     "init": _run_init,
     "doctor": _run_doctor,
@@ -896,6 +915,9 @@ COMMAND_DISPATCH = {
     "restart": _run_restart,
     "submit": _run_submit,
     "runs": _run_runs,
+    "inspect-vars": run_inspect_vars,
+    "tasks": _run_tasks_cli,
+    "export": run_export,
     "verify-raw": _run_verify_raw,
 }
 

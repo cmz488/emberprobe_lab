@@ -1,0 +1,60 @@
+{
+  "ticket": "T20",
+  "issue": "#21",
+  "platform": "Linux-7.3.9-arch1-1-x86_64-with-glibc2.44",
+  "python_version": "3.12.12",
+  "hardware_executed": false,
+  "hardware_verified": false,
+  "a3_hardware_status": "unverified",
+  "a4_hardware_status": "unverified",
+  "real_credentials_used": false,
+  "permissions_modified": false,
+  "bridge_write_methods_called": [],
+  "variable_inspection": {
+    "bridge_connected": true,
+    "realtime_capable": true,
+    "invoked_readonly_methods": [
+      "capabilities",
+      "variables.list",
+      "watch.list",
+      "chart.panels.list",
+      "chart.history.status",
+      "sampling.status",
+      "variables.read"
+    ],
+    "variable_count": 2
+  },
+  "takeover_checks": {
+    "human_read_agent_kernel_context": true,
+    "old_task_snapshot_sha_preserved": true,
+    "old_task_version_after_edit_and_restart": "v1",
+    "new_task_version_after_edit": "v2",
+    "recovery_new_segment_id": "seg-002",
+    "silent_stitching_occurred": false,
+    "unsubscribed_count": 4
+  },
+  "offline_no_ai_exports": {
+    "stale_task_export": {
+      "ai_used": false,
+      "has_stale_data": true,
+      "alert_codes": [
+        "STALE_DATA",
+        "HARDWARE_UNVERIFIED"
+      ]
+    },
+    "failed_task_export": {
+      "ai_used": false,
+      "has_error": true,
+      "alert_codes": [
+        "TASK_ERROR",
+        "STALE_DATA",
+        "HARDWARE_UNVERIFIED"
+      ]
+    }
+  },
+  "pending_real_hardware_items": [
+    "真实 MCU + 普通传感器持续采样下，经真实 EmberProbe MCP 查验变量并提交滚动脚本，完成 A3 实机签收。",
+    "真实 VS Code + 兼容 EmberProbe 扩展关闭波形图表与退出外部 AI 对话后，核对后台任务持续更新与上游采样零阻塞。",
+    "真实设备会话中断/重刷固件场景下，验证人工无 AI 接管、跨会话核对确认分段恢复与离线导出全链路实机签收（留待 T23）。"
+  ]
+}

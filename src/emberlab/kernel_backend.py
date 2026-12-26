@@ -118,10 +118,11 @@ class BackendStatus:
     recovered_stale_state: bool = False
     last_state_change: str = ""
     summary: str = ""
+    task_summary: Mapping[str, int] | None = None
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的无凭据字典。"""
-        return {
+        payload: dict[str, object] = {
             "workspace": str(self.workspace),
             "project_name": self.project_name,
             "state": self.state,
@@ -141,6 +142,9 @@ class BackendStatus:
             "last_state_change": self.last_state_change,
             "summary": self.summary,
         }
+        if self.task_summary is not None:
+            payload["task_summary"] = dict(self.task_summary)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -648,6 +652,12 @@ def _status_from_payload(
     )
     raw_pid = data.get("pid")
     raw_kpid = data.get("kernel_pid")
+    raw_ts = data.get("task_summary")
+    task_summary = (
+        {str(k): int(v) for k, v in raw_ts.items() if _is_strict_int(v)}
+        if isinstance(raw_ts, Mapping)
+        else None
+    )
     return BackendStatus(
         workspace=workspace,
         project_name=str(data.get("project_name") or project_name),
@@ -669,6 +679,7 @@ def _status_from_payload(
         recovered_stale_state=recovered_stale_state,
         last_state_change=str(data.get("last_state_change") or ""),
         summary=str(data.get("summary") or "工程后端与持久化 Kernel 正在运行。"),
+        task_summary=task_summary,
     )
 
 
@@ -1240,6 +1251,27 @@ class PersistentKernelClient:
         from emberlab.run_store import get_run_record
 
         return get_run_record(self._workspace, run_id)
+
+    def list_tasks(self) -> tuple[Any, ...]:
+        """列出当前工程全部后台分析任务摘要。"""
+        self._ensure_open()
+        from emberlab.background_tasks import list_background_tasks
+
+        return list_background_tasks(self._workspace)
+
+    def get_task(self, task_id: str) -> Any:
+        """查询当前工程指定后台任务详情。"""
+        self._ensure_open()
+        from emberlab.background_tasks import get_background_task
+
+        return get_background_task(self._workspace, task_id)
+
+    def get_task_results(self, task_id: str, *, limit: int | None = None) -> tuple[Any, ...]:
+        """查询当前工程指定后台任务的窗口分析结果。"""
+        self._ensure_open()
+        from emberlab.background_tasks import get_background_task_results
+
+        return get_background_task_results(self._workspace, task_id, limit=limit)
 
     def interrupt(self, *, timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S) -> KernelInterruptResult:
         """中断当前持久化 Kernel 正在运行的前台计算。"""

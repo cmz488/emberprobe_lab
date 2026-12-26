@@ -1,0 +1,686 @@
+"""EmberProbe Lab v0.1 T20 本地无设备回环与人工接管验证脚本（对应 Issue #21 / A3、A4 软件项）。
+
+全程仅在 /tmp 临时目录使用隔离测试工程与本地 127.0.0.1 回环 HTTP Bridge，不操作真实设备、
+不使用真实凭据、不修改其他工程或现有用户服务。
+明确声明 hardware_executed = False、hardware_verified = False，模拟与回环绝不等于真机实测。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import emberlab
+from emberlab.kernel_backend import stop_backend
+
+PENDING_REAL_HARDWARE_ITEMS: tuple[str, ...] = (
+    (
+        "真实 MCU + 普通传感器持续采样下，经真实 EmberProbe MCP 查验变量并提交滚动脚本，"
+        "完成 A3 实机签收。"
+    ),
+    (
+        "真实 VS Code + 兼容 EmberProbe 扩展关闭波形图表与退出外部 AI 对话后，"
+        "核对后台任务持续更新与上游采样零阻塞。"
+    ),
+    (
+        "真实设备会话中断/重刷固件场景下，验证人工无 AI 接管、"
+        "跨会话核对确认分段恢复与离线导出全链路实机签收（留待 T23）。"
+    ),
+)
+
+
+def _emberlab_exe() -> Path:
+    """定位当前虚拟环境内的 emberlab 可执行文件。"""
+    scripts_dir = Path(sys.executable).parent
+    name = "emberlab.exe" if os.name == "nt" else "emberlab"
+    return scripts_dir / name
+
+
+def _run_cli(
+    *args: str,
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """以独立子进程执行 emberlab CLI。"""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [str(_emberlab_exe()), *args],
+        cwd=cwd,
+        env=env,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=45.0,
+        check=False,
+    )
+
+
+def _wait_until(predicate: Any, *, timeout_s: float = 12.0, desc: str) -> Any:
+    """短间隔轮询等待条件满足，超时抛出 RuntimeError。"""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        val = predicate()
+        if val:
+            return val
+        time.sleep(0.05)
+    raise RuntimeError(f"等待超时（{timeout_s:.1f}s）：{desc}")
+
+
+class _LocalLoopbackBridge:
+    """隔离在本地 127.0.0.1 的无硬件回环 Bridge，用于 T20 软件端到端复演。"""
+
+    def __init__(self, workspace: Path, registry_dir: Path) -> None:
+        self.workspace = workspace
+        self.registry_dir = registry_dir
+        self.token = f"t20-loopback-{secrets.token_hex(8)}"
+        self.instance_id = secrets.token_hex(16)
+        self.lock = threading.Lock()
+        self.session_id = "sess-t20-verify-01"
+        self.firmware = "loopback-fw@1.0.0"
+        self.write_methods_called: list[str] = []
+        self.unsubscribed_ids: list[str] = []
+        self._batch_seq = 9
+        self._sub_seq = 0
+        self._subs: dict[str, dict[str, Any]] = {}
+        self._batches: dict[str, list[dict[str, Any]]] = {self.session_id: []}
+        self._changed_subs: set[str] = set()
+        self._server = self._build_server()
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def _build_server(self) -> ThreadingHTTPServer:
+        """构造仅监听 127.0.0.1 临时端口的回环 HTTP 服务。"""
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                if self.headers.get("Authorization", "") != f"Bearer {owner.token}":
+                    err = {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "bad"}}
+                    self._send(401, err)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                method_name = str(body.get("method") or "")
+                resp = owner._dispatch(method_name, dict(body.get("params") or {}))
+                self._send(200, resp)
+
+            def _send(self, code: int, payload: dict[str, object]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+
+    def start(self) -> None:
+        """启动本地回环监听并写入隔离注册表条目。"""
+        self._thread.start()
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "protocol": 2,
+            "minClientProtocol": 1,
+            "instanceId": self.instance_id,
+            "hostApp": "T20-Loopback-Verifier",
+            "pid": os.getpid(),
+            "host": "127.0.0.1",
+            "port": self.port,
+            "token": self.token,
+            "primaryWorkspace": str(self.workspace),
+            "workspaceFolders": [str(self.workspace)],
+        }
+        (self.registry_dir / f"{self.instance_id}.json").write_text(
+            json.dumps(entry, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def stop(self) -> None:
+        """关闭本地回环监听。"""
+        self._server.shutdown()
+        self._server.server_close()
+
+    def push_sample(self, *, timestamp: float, value: float, session_id: str | None = None) -> int:
+        """向目标会话注入单条有效测试样本。"""
+        with self.lock:
+            sid = session_id or self.session_id
+            self._batch_seq += 1
+            seq = self._batch_seq
+            self._batches.setdefault(sid, []).append(
+                {"batch_seq": seq, "timestamp": timestamp, "value": value}
+            )
+            return seq
+
+    def switch_session(self, *, new_session_id: str, new_firmware: str) -> None:
+        """触发会话与固件切换事件。"""
+        with self.lock:
+            self._changed_subs.update(self._subs.keys())
+            self.session_id = new_session_id
+            self.firmware = new_firmware
+            self._batches.setdefault(new_session_id, [])
+
+    def _readonly_response(self, method: str) -> dict[str, object] | None:
+        """响应现有基线只读方法。"""
+        if method == "capabilities":
+            return {
+                "ok": True,
+                "result": {
+                    "protocol": 2,
+                    "minClientProtocol": 1,
+                    "methods": [
+                        "capabilities",
+                        "config.get",
+                        "variables.list",
+                        "variables.read",
+                        "watch.list",
+                        "chart.panels.list",
+                        "chart.history.status",
+                        "sampling.status",
+                        "lab.subscribe",
+                        "lab.pull",
+                        "lab.history.query",
+                        "lab.unsubscribe",
+                    ],
+                },
+            }
+        if method == "config.get":
+            return {"ok": True, "result": {"workspaceTrusted": True}}
+        if method == "variables.list":
+            return {
+                "ok": True,
+                "result": {
+                    "variables": [
+                        {
+                            "variable": "motor.speed",
+                            "valueType": "float64",
+                            "address": "0x20000100",
+                        },
+                        {
+                            "variable": "sensor.raw",
+                            "valueType": "uint16",
+                            "address": "0x20000108",
+                        },
+                    ]
+                },
+            }
+        if method == "variables.read":
+            return {
+                "ok": True,
+                "result": {
+                    "values": {
+                        "motor.speed": {"ok": True, "value": 100.0},
+                        "sensor.raw": {"ok": True, "value": 1024},
+                    }
+                },
+            }
+        if method == "watch.list":
+            return {"ok": True, "result": {"items": ["motor.speed", "sensor.raw"]}}
+        if method == "chart.panels.list":
+            return {"ok": True, "result": {"panels": [{"id": "p1", "channels": ["motor.speed"]}]}}
+        if method == "chart.history.status":
+            return {
+                "ok": True,
+                "result": {
+                    "historyRevision": 0,
+                    "series": [{"variable": "motor.speed", "earliestTime": 1.0, "sampleCount": 3}],
+                },
+            }
+        if method == "sampling.status":
+            return {
+                "ok": True,
+                "result": {
+                    "running": True,
+                    "sessionId": self.session_id,
+                    "firmware": self.firmware,
+                },
+            }
+        return None
+
+    def _subscribe(self, params: dict[str, Any]) -> dict[str, object]:
+        """响应 lab.subscribe 建立独立订阅。"""
+        with self.lock:
+            self._sub_seq += 1
+            sub_id = f"sub-t20-v-{self._sub_seq:02d}"
+            sid = self.session_id
+            existing = self._batches.get(sid, [])
+            init_seq = existing[-1]["batch_seq"] if existing else self._batch_seq
+            init_cur = f"cur:{sid}:rev0:seq{init_seq}"
+            self._subs[sub_id] = {"session_id": sid, "cursor": init_cur, "idx": len(existing)}
+            return {
+                "ok": True,
+                "result": {
+                    "interface_status": "proposed",
+                    "subscription_id": sub_id,
+                    "consumer_id": str(params.get("consumer_id") or "emberlab"),
+                    "history_revision": 0,
+                    "initial_cursor": init_cur,
+                    "independent_of_chart_ui": True,
+                    "session": {
+                        "session_id": sid,
+                        "source_id": "emberprobe://loopback/t20-verify",
+                        "source_kind": "bridge_live",
+                        "version": "1",
+                        "clock_source": "device_monotonic",
+                        "time_source_role": "device_sampling",
+                        "time_unit": "s",
+                        "status": "active",
+                        "firmware": self.firmware,
+                        "boundaries": [],
+                    },
+                    "channels": [
+                        {
+                            "channel_id": "speed",
+                            "name": "转速",
+                            "variable": "motor.speed",
+                            "value_type": "float64",
+                            "unit": "rpm",
+                            "quantity": "angular_velocity",
+                            "observed_since": 0.0,
+                            "expected_interval": 1.0,
+                            "chart_visible": True,
+                            "available": True,
+                        }
+                    ],
+                    "rejected_channels": [],
+                },
+            }
+
+    def _pull(self, params: dict[str, Any]) -> dict[str, object]:
+        """响应 lab.pull 增量拉取。"""
+        sub_id = str(params.get("subscription_id") or "")
+        with self.lock:
+            sub = self._subs.get(sub_id)
+            if sub is None:
+                return {"ok": False, "error": {"code": "SUBSCRIPTION_NOT_FOUND", "message": "gone"}}
+            if sub_id in self._changed_subs:
+                return {
+                    "ok": False,
+                    "error": {
+                        "code": "SESSION_CHANGED",
+                        "message": "会话与固件已变更",
+                        "details": {
+                            "session_id": sub["session_id"],
+                            "subscription_id": sub_id,
+                            "current_session_id": self.session_id,
+                            "current_firmware": self.firmware,
+                        },
+                    },
+                }
+            sid = sub["session_id"]
+            bucket = self._batches.get(sid, [])
+            idx = int(sub["idx"])
+            cur = str(params.get("cursor") or sub["cursor"])
+            if idx >= len(bucket):
+                return {
+                    "ok": True,
+                    "result": {
+                        "interface_status": "proposed",
+                        "session_id": sid,
+                        "subscription_id": sub_id,
+                        "history_revision": 0,
+                        "cursor": cur,
+                        "next_cursor": cur,
+                        "poll_status": "timeout",
+                        "timed_out": True,
+                        "has_more": False,
+                        "clock_source": "device_monotonic",
+                        "time_source_role": "device_sampling",
+                        "time_unit": "s",
+                        "atomic_sync_guaranteed": False,
+                        "missing_sample_count": None,
+                        "batches": [],
+                    },
+                }
+            item = bucket[idx]
+            sub["idx"] = idx + 1
+            seq = int(item["batch_seq"])
+            ts = float(item["timestamp"])
+            next_cur = f"cur:{sid}:rev0:seq{seq}"
+            sub["cursor"] = next_cur
+            return {
+                "ok": True,
+                "result": {
+                    "interface_status": "proposed",
+                    "session_id": sid,
+                    "subscription_id": sub_id,
+                    "history_revision": 0,
+                    "cursor": cur,
+                    "next_cursor": next_cur,
+                    "poll_status": "batches",
+                    "timed_out": False,
+                    "has_more": sub["idx"] < len(bucket),
+                    "clock_source": "device_monotonic",
+                    "time_source_role": "device_sampling",
+                    "time_unit": "s",
+                    "atomic_sync_guaranteed": False,
+                    "missing_sample_count": None,
+                    "batches": [
+                        {
+                            "batch_seq": seq,
+                            "session_id": sid,
+                            "subscription_id": sub_id,
+                            "cursor": next_cur,
+                            "clock_source": "device_monotonic",
+                            "time_source_role": "device_sampling",
+                            "time_unit": "s",
+                            "received_at": 1000.0 + seq,
+                            "discontinuous": False,
+                            "boundary_reason": None,
+                            "atomic_sync_guaranteed": False,
+                            "samples": [
+                                {
+                                    "channel_id": "speed",
+                                    "timestamp": ts,
+                                    "value": float(item["value"]),
+                                    "valid": True,
+                                    "missing": False,
+                                    "probe_read_at": ts - 0.001,
+                                    "host_received_at": ts + 0.002,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, object]:
+        """分发本地回环 RPC 方法。"""
+        if method in ("variables.write", "sampling.start", "sampling.stop", "chart.history.clear"):
+            with self.lock:
+                self.write_methods_called.append(method)
+        readonly = self._readonly_response(method)
+        if readonly is not None:
+            return readonly
+        if method == "lab.subscribe":
+            return self._subscribe(params)
+        if method == "lab.pull":
+            return self._pull(params)
+        if method == "lab.unsubscribe":
+            sub_id = str(params.get("subscription_id") or "")
+            with self.lock:
+                self._subs.pop(sub_id, None)
+                self.unsubscribed_ids.append(sub_id)
+            return {"ok": True, "result": {"released": True, "sampling_stopped": False}}
+        return {"ok": False, "error": {"code": "METHOD_NOT_FOUND", "message": method}}
+
+
+def _prepare_isolated_workspace(root: Path) -> Path:
+    """在 /tmp 下初始化隔离测试工程并写入 channels.toml。"""
+    ws = root / "isolated_t20_project"
+    ws.mkdir(parents=True, exist_ok=True)
+    proc = _run_cli("init", str(ws), "--json", cwd=ws)
+    if proc.returncode != 0:
+        raise RuntimeError(f"初始化隔离工程失败：{proc.stderr}")
+    (ws / "emberlab" / "channels.toml").write_text(
+        'schema_version = 1\n\n'
+        '[channels.speed]\n'
+        'variable = "motor.speed"\n'
+        'name = "电机转速"\n'
+        'quantity = "angular_velocity"\n'
+        'unit = "rpm"\n'
+        'scale = 1.0\n'
+        'offset = 0.0\n'
+        'role = "measured_output"\n'
+        'confirmation_status = "confirmed"\n',
+        encoding="utf-8",
+    )
+    return ws
+
+
+def _cleanup_loopback(ws: Path, bridge: _LocalLoopbackBridge) -> None:
+    """停机清理隔离工程后端并关闭本地回环监听。"""
+    with contextlib.suppress(Exception):
+        stop_backend(ws, timeout_s=8.0)
+    bridge.stop()
+
+
+def run_loopback_verification() -> dict[str, object]:
+    """在系统临时目录（Linux 为 /tmp）执行完整 T20 本地回环任务接管与无 AI 导出验证。"""
+    temp_root = tempfile.gettempdir()
+    with tempfile.TemporaryDirectory(prefix="emberlab-t20-verify-", dir=temp_root) as tmp_raw:
+        tmp_dir = Path(tmp_raw)
+        ws = _prepare_isolated_workspace(tmp_dir)
+        reg_dir = tmp_dir / "registry"
+        bridge = _LocalLoopbackBridge(ws, reg_dir)
+        bridge.start()
+        env = {"EMBERPROBE_BRIDGE_REGISTRY": str(reg_dir)}
+        try:
+            return _execute_takeover_scenario(ws, tmp_dir, bridge, env)
+        finally:
+            _cleanup_loopback(ws, bridge)
+
+
+def _execute_takeover_scenario(
+    ws: Path,
+    tmp_dir: Path,
+    bridge: _LocalLoopbackBridge,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """依次验证变量只读查验、Agent 提交退出、人工接管与离线无 AI 导出。"""
+    inspect_proc = _run_cli("inspect-vars", str(ws), "--json", cwd=ws, extra_env=env)
+    inspect_data = json.loads(inspect_proc.stdout)
+
+    script_path = ws / "emberlab" / "scripts" / "rolling_speed.py"
+    v1_code = (
+        "def analyze(window, state, config):\n"
+        "    vals = window.series['speed'].to_numpy(valid_only=True)['values']\n"
+        "    return {'version': 'v1', 'mean_speed': round(float(vals.mean()), 4)}\n"
+    )
+    script_path.write_text(v1_code, encoding="utf-8")
+    v1_sha = hashlib.sha256(v1_code.encode("utf-8")).hexdigest()
+
+    fail_script = ws / "emberlab" / "scripts" / "fail_task.py"
+    fail_script.write_text(
+        "def analyze(window, state, config):\n"
+        "    step = int(state.get('step', 0)) + 1\n"
+        "    state['step'] = step\n"
+        "    if step >= 2:\n"
+        "        raise RuntimeError('回环注入异常：第2窗校验失败')\n"
+        "    vals = window.series['speed'].to_numpy(valid_only=True)['values']\n"
+        "    return {'step': step, 'last': float(vals[-1])}\n",
+        encoding="utf-8",
+    )
+
+    _run_cli(
+        "submit", str(ws), "-c", "handoff_note = 'agent_context_ok'", "--auto-start", "--json",
+        cwd=ws, extra_env=env,
+    )
+    roll_detail = json.loads(
+        _run_cli(
+            "tasks", "submit", str(ws), "-s", "emberlab/scripts/rolling_speed.py",
+            "--mode", "rolling", "--channels", "motor.speed",
+            "--stale-after", "0.25", "--poll-interval", "0.02", "--pull-timeout-ms", "30",
+            "--json", cwd=ws, extra_env=env,
+        ).stdout
+    )
+    roll_id = roll_detail["task_id"]
+
+    fail_detail = json.loads(
+        _run_cli(
+            "tasks", "submit", str(ws), "-s", "emberlab/scripts/fail_task.py",
+            "--mode", "cumulative", "--channels", "motor.speed",
+            "--poll-interval", "0.02", "--pull-timeout-ms", "30",
+            "--json", cwd=ws, extra_env=env,
+        ).stdout
+    )
+    fail_id = fail_detail["task_id"]
+
+    bridge.push_sample(timestamp=1.0, value=100.0)
+    bridge.push_sample(timestamp=2.0, value=120.0)
+    _wait_until(
+        lambda: (
+            len(emberlab.get_background_task_results(ws, roll_id)) >= 2
+            and emberlab.get_background_task(ws, fail_id).state == "failed"
+        ),
+        desc="初始两窗结果与报错任务失败状态落地",
+    )
+
+    # 人工无 AI 接管：读取 Kernel 上下文、编辑脚本提交 V2、暂停/恢复、等待过期与跨会话确认
+    ctx_proc = _run_cli(
+        "connect", str(ws), "-c", "print(handoff_note)", "--json", cwd=ws, extra_env=env
+    )
+    ctx_stdout = json.loads(ctx_proc.stdout)["stdout"].strip()
+    _run_cli("restart", str(ws), "--json", cwd=ws, extra_env=env)
+
+    script_path.write_text(v1_code.replace("'v1'", "'v2'"), encoding="utf-8")
+    v2_id = json.loads(
+        _run_cli(
+            "tasks", "submit", str(ws), "-s", "emberlab/scripts/rolling_speed.py",
+            "--mode", "rolling", "--channels", "motor.speed",
+            "--poll-interval", "0.02", "--pull-timeout-ms", "30",
+            "--json", cwd=ws, extra_env=env,
+        ).stdout
+    )["task_id"]
+
+    bridge.push_sample(timestamp=3.0, value=140.0)
+    _wait_until(
+        lambda: (
+            len(emberlab.get_background_task_results(ws, roll_id)) >= 3
+            and len(emberlab.get_background_task_results(ws, v2_id)) >= 1
+        ),
+        desc="Kernel 重置与脚本编辑后旧任务保持 v1、新任务产出 v2",
+    )
+    old_latest = emberlab.get_background_task(ws, roll_id).latest_result
+    new_latest = emberlab.get_background_task(ws, v2_id).latest_result
+    assert old_latest is not None and old_latest.custom_output is not None
+    assert new_latest is not None and new_latest.custom_output is not None
+    old_latest_ver = old_latest.custom_output["version"]
+    new_latest_ver = new_latest.custom_output["version"]
+
+    _run_cli("tasks", "pause", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
+    _run_cli("tasks", "resume", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
+    _run_cli("tasks", "stop", str(ws), "--task-id", v2_id, "--json", cwd=ws, extra_env=env)
+
+    _wait_until(
+        lambda: emberlab.get_background_task(ws, roll_id).is_stale is True,
+        timeout_s=5.0,
+        desc="roll 任务超时进入过期状态",
+    )
+    bridge.switch_session(new_session_id="sess-t20-verify-02", new_firmware="loopback-fw@2.0.0")
+    _wait_until(
+        lambda: emberlab.get_background_task(ws, roll_id).state == "awaiting_reconfirm",
+        timeout_s=5.0,
+        desc="会话切换进入 awaiting_reconfirm",
+    )
+    confirm_out = json.loads(
+        _run_cli(
+            "tasks", "confirm-recovery", str(ws), "--task-id", roll_id,
+            "--by", "engineer_human",
+            "--expected-session", "sess-t20-verify-02",
+            "--expected-firmware", "loopback-fw@2.0.0",
+            "--json", cwd=ws, extra_env=env,
+        ).stdout
+    )
+    bridge.push_sample(timestamp=1.0, value=250.0, session_id="sess-t20-verify-02")
+    _wait_until(
+        lambda: any(
+            r.segment_id == "seg-002"
+            for r in emberlab.get_background_task_results(ws, roll_id)
+        ),
+        desc="确认恢复后独立 seg-002 产出结果",
+    )
+    _wait_until(
+        lambda: emberlab.get_background_task(ws, roll_id).is_stale is True,
+        timeout_s=5.0,
+        desc="新段再次超时以便离线导出检验过期提示",
+    )
+
+    # 停机后完全离线无 AI 导出
+    _run_cli("stop", str(ws), "--json", cwd=ws)
+    out_dir = tmp_dir / "exports"
+    roll_exp = json.loads(
+        _run_cli(
+            "export", str(ws), "--task-id", roll_id, "--format", "markdown",
+            "-o", str(out_dir / "roll.md"), "--json", cwd=ws,
+        ).stdout
+    )
+    fail_exp = json.loads(
+        _run_cli(
+            "export", str(ws), "--task-id", fail_id, "--format", "json",
+            "-o", str(out_dir / "fail.json"), "--json", cwd=ws,
+        ).stdout
+    )
+
+    return {
+        "ticket": "T20",
+        "issue": "#21",
+        "platform": platform.platform(),
+        "python_version": platform.python_version(),
+        "hardware_executed": False,
+        "hardware_verified": False,
+        "a3_hardware_status": "unverified",
+        "a4_hardware_status": "unverified",
+        "real_credentials_used": False,
+        "permissions_modified": False,
+        "bridge_write_methods_called": list(bridge.write_methods_called),
+        "variable_inspection": {
+            "bridge_connected": inspect_data["bridge_connected"],
+            "realtime_capable": inspect_data["realtime_capable"],
+            "invoked_readonly_methods": inspect_data["invoked_readonly_methods"],
+            "variable_count": len(inspect_data["variables"]),
+        },
+        "takeover_checks": {
+            "human_read_agent_kernel_context": ctx_stdout == "agent_context_ok",
+            "old_task_snapshot_sha_preserved": (
+                emberlab.get_background_task(ws, roll_id).code_sha256 == v1_sha
+            ),
+            "old_task_version_after_edit_and_restart": old_latest_ver,
+            "new_task_version_after_edit": new_latest_ver,
+            "recovery_new_segment_id": confirm_out["confirmation"]["new_segment_id"],
+            "silent_stitching_occurred": confirm_out["confirmation"]["silent_stitching_occurred"],
+            "unsubscribed_count": len(bridge.unsubscribed_ids),
+        },
+        "offline_no_ai_exports": {
+            "stale_task_export": {
+                "ai_used": roll_exp["ai_used"],
+                "has_stale_data": roll_exp["has_stale_data"],
+                "alert_codes": [a["code"] for a in roll_exp["alerts"]],
+            },
+            "failed_task_export": {
+                "ai_used": fail_exp["ai_used"],
+                "has_error": fail_exp["has_error"],
+                "alert_codes": [a["code"] for a in fail_exp["alerts"]],
+            },
+        },
+        "pending_real_hardware_items": list(PENDING_REAL_HARDWARE_ITEMS),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """运行 T20 本地无设备回环验证并可选写入 JSON 证据文件。"""
+    parser = argparse.ArgumentParser(description="T20 本地无设备回环任务接管验证脚本")
+    parser.add_argument("--output", default="", help="可选：写入结构化 JSON 证据文件路径")
+    args = parser.parse_args(argv)
+
+    report = run_loopback_verification()
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
