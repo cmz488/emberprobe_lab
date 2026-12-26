@@ -118,6 +118,7 @@ def _verify_boundary_rejections(
     ws_a: Path,
     ws_b: Path,
     b_script: Path,
+    b_backend_pid: int,
 ) -> dict[str, str]:
     """验证跨工程脚本、受限路径、产物越界、配额超限与运行期文件守卫均被拒绝。"""
     codes: dict[str, str] = {}
@@ -163,6 +164,23 @@ def _verify_boundary_rejections(
         system_res = client_a.execute("import os; os.system('echo blocked')")
         codes["runtime_guard_os_system"] = (
             system_res.error.ename if system_res.error else system_res.status
+        )
+        ctypes_res = client_a.execute(
+            "import ctypes, _ctypes; _ctypes.dlsym(ctypes.pythonapi._handle, 'system')"
+        )
+        codes["runtime_guard_ctypes_dlsym_handle"] = (
+            ctypes_res.error.ename if ctypes_res.error else ctypes_res.status
+        )
+        if os.name != "nt":
+            fork_res = client_a.execute("import subprocess; subprocess._fork_exec()")
+        else:
+            fork_res = client_a.execute("import _winapi; _winapi.CreateProcess()")
+        codes["runtime_guard_lowlevel_process"] = (
+            fork_res.error.ename if fork_res.error else fork_res.status
+        )
+        kill_res = client_a.execute(f"import os, signal; os.kill({b_backend_pid}, signal.SIGTERM)")
+        codes["runtime_guard_os_kill"] = (
+            kill_res.error.ename if kill_res.error else kill_res.status
         )
         big_res = client_a.execute("'R' * 20000")
         codes["large_result_truncated"] = str(
@@ -307,7 +325,7 @@ def _execute_in_temp_root(root: Path) -> dict[str, object]:
             var_iso_b = cb.execute("print(shared, 'a_only' in globals())").stdout.strip()
 
         auth_checks = _probe_auth_rejections(rec_a, rec_b, ws_a, ws_b, fake_bearer)
-        boundary_checks = _verify_boundary_rejections(ws_a, ws_b, b_script)
+        boundary_checks = _verify_boundary_rejections(ws_a, ws_b, b_script, int(rec_b["pid"]))
         fault_checks = _verify_task_and_fault_isolation(ws_a, ws_b, st_b0)
 
         canaries = [str(rec_a["token"]), str(rec_b["token"]), fake_bearer]
@@ -413,6 +431,9 @@ def _assert_report_passed(report: dict[str, object]) -> None:
         "runtime_guard_read_other_backend_json": "PermissionError",
         "runtime_guard_subprocess": "PermissionError",
         "runtime_guard_os_system": "PermissionError",
+        "runtime_guard_ctypes_dlsym_handle": "PermissionError",
+        "runtime_guard_lowlevel_process": "PermissionError",
+        "runtime_guard_os_kill": "PermissionError",
         "large_result_truncated": "True",
     }
 

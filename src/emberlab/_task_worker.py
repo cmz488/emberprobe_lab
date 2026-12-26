@@ -259,7 +259,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ctrl = _TaskControlChannel(args.parent_pid)
     limit_status = apply_process_resource_limits(limits)
-    install_workspace_audit_guard(workspace, runtime_dir)
+    install_workspace_audit_guard(
+        workspace,
+        runtime_dir,
+        allow_parent_probe_pid=args.parent_pid if args.parent_pid > 0 else None,
+    )
 
     start_ts = time.monotonic()
     status, raw_out, raw_err, error_obj = _execute_task_code(

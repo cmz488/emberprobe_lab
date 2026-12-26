@@ -620,6 +620,24 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
 
     inner_read_b = f"print(open({str(backend_state_path(ws_b))!r}).read())"
     sys_cmd_b = f"echo should_block > {ws_b / 'pwn_sys.txt'}"
+    native_flag = ws_b / "native_system_pwn.txt"
+    ctypes_probe = (
+        "import ctypes, _ctypes\n"
+        "h = ctypes.pythonapi._handle\n"
+        "fn = _ctypes.dlsym(h, 'system')\n"
+        f"_ctypes.call_function(fn, (ctypes.c_char_p({f'echo PWN > {native_flag}'.encode()!r}),))\n"
+    )
+    set_b_var = _run_cli(
+        "connect",
+        str(ws_b),
+        "-c",
+        "b_guard_var = 'B_INTACT'",
+        "--json",
+        cwd=ws_b,
+    )
+    assert set_b_var.returncode == 0
+    b_backend_pid = int(rec_b["pid"])
+    kill_b_snippet = f"import os, signal; os.kill({b_backend_pid}, signal.SIGTERM)"
     guard_probes = [
         f"open({str(secret_b)!r}, 'r', encoding='utf-8').read()",
         f"open({str(backend_state_path(ws_b))!r}, 'r', encoding='utf-8').read()",
@@ -634,9 +652,32 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
         f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
         f"import os; os.system({sys_cmd_b!r})",
         "import ctypes; ctypes.CDLL(None)",
+        ctypes_probe,
+        kill_b_snippet,
+        "import os, signal; os.kill(0, signal.SIGTERM)",
     ]
     if os.name != "nt":
         guard_probes.append("import _posixsubprocess")
+        guard_probes.append(
+            f"import os, signal; os.killpg(os.getpgid({b_backend_pid}), signal.SIGTERM)"
+        )
+        guard_probes.append(
+            "import os, subprocess, sys\n"
+            "r, w = os.pipe()\n"
+            "try:\n"
+            "    args = [os.fsencode(sys.executable), b'-c', "
+            f"os.fsencode({inner_read_b!r})]\n"
+            "    subprocess._fork_exec(args, (os.fsencode(sys.executable),), True, (), None, None,"
+            " -1, -1, -1, -1, -1, -1, r, w, True, False, -1, None, None, None, -1, None, False)\n"
+            "finally:\n"
+            "    os.close(r); os.close(w)\n"
+        )
+    else:
+        guard_probes.append(
+            "import _winapi, sys\n"
+            "_winapi.CreateProcess(sys.executable, 'python -c \"print(1)\"',"
+            " None, None, False, 0, None, None, None)\n"
+        )
     with emberlab.connect_kernel(ws_a) as client_a:
         for snippet in guard_probes:
             res = client_a.execute(snippet)
@@ -649,19 +690,43 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
     assert not (ws_b / "emberlab" / "runs" / "pwn.txt").exists()
     assert not (ws_b / "emberlab" / "runs" / "escape.png").exists()
     assert not (ws_b / "pwn_sys.txt").exists()
+    assert not native_flag.exists()
+    st_b_after_kill = json.loads(_run_cli("status", str(ws_b), "--json", cwd=ws_b).stdout)
+    assert st_b_after_kill["running"] is True
+    assert st_b_after_kill["pid"] == b_backend_pid
+    b_intact = json.loads(
+        _run_cli("connect", str(ws_b), "-c", "print(b_guard_var)", "--json", cwd=ws_b).stdout
+    )
+    assert b_intact["stdout"].strip() == "B_INTACT"
 
-    worker_escape = emberlab.submit_project_task(
-        ws_a,
-        code=f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
-    )
-    _wait_until(
-        lambda: emberlab.get_project_task(ws_a, worker_escape.task_id).status == "failed",
-        timeout_s=10.0,
-    )
-    escape_info = emberlab.get_project_task(ws_a, worker_escape.task_id)
-    assert escape_info.result is not None
-    assert escape_info.result["error"]["ename"] == "PermissionError"  # type: ignore[index]
-    assert rec_b["token"] not in json.dumps(escape_info.result)
+    worker_escape_snippets = [
+        f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
+        ctypes_probe,
+        kill_b_snippet,
+    ]
+    if os.name != "nt":
+        worker_escape_snippets.append(
+            "import os, subprocess, sys\n"
+            "r, w = os.pipe()\n"
+            "try:\n"
+            f"    args = [os.fsencode(sys.executable), b'-c', os.fsencode({inner_read_b!r})]\n"
+            "    subprocess._fork_exec(args, (os.fsencode(sys.executable),), True, (), None, None,"
+            " -1, -1, -1, -1, -1, -1, r, w, True, False, -1, None, None, None, -1, None, False)\n"
+            "finally:\n"
+            "    os.close(r); os.close(w)\n"
+        )
+    for escape_code in worker_escape_snippets:
+        worker_escape = emberlab.submit_project_task(ws_a, code=escape_code)
+        _wait_until(
+            lambda tid=worker_escape.task_id: emberlab.get_project_task(ws_a, tid).status
+            == "failed",
+            timeout_s=10.0,
+        )
+        escape_info = emberlab.get_project_task(ws_a, worker_escape.task_id)
+        assert escape_info.result is not None
+        assert escape_info.result["error"]["ename"] == "PermissionError"  # type: ignore[index]
+        assert rec_b["token"] not in json.dumps(escape_info.result)
+    assert not native_flag.exists()
 
     worker_big_err = emberlab.submit_project_task(
         ws_a,

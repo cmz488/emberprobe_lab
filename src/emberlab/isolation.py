@@ -149,9 +149,15 @@ _BLOCKED_EXEC_AUDIT_EVENTS = frozenset(
         "os.fork",
         "os.forkpty",
         "os.spawn",
+        "os.startfile",
+        "os.killpg",
+        "signal.pthread_kill",
         "pty.spawn",
+        "_winapi.CreateProcess",
         "ctypes.dlopen",
         "ctypes.dlsym",
+        "ctypes.dlsym/handle",
+        "ctypes.call_function",
     }
 )
 _BLOCKED_IMPORT_MODULES = frozenset({"_posixsubprocess"})
@@ -1116,9 +1122,20 @@ def _is_write_open(mode: object, flags: object) -> bool:
 class _WorkspaceAuditGuard:
     """基于 PEP 578 sys.addaudithook 的工程文件边界运行期守卫。"""
 
-    def __init__(self, workspace: Path, runtime_dir: Path) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        runtime_dir: Path,
+        *,
+        allow_parent_probe_pid: int | None = None,
+    ) -> None:
         self._workspace = workspace.expanduser().resolve()
         self._runtime_dir = runtime_dir.expanduser().resolve()
+        self._allow_parent_probe_pid = (
+            allow_parent_probe_pid
+            if allow_parent_probe_pid is not None and allow_parent_probe_pid > 0
+            else None
+        )
         self._allowed_runtime_rw = tuple(
             (self._runtime_dir / sub).resolve()
             for sub in (
@@ -1175,10 +1192,28 @@ class _WorkspaceAuditGuard:
             return
         self._deny(raw_path, "写入" if is_write else "读取")
 
+    def _check_os_kill(self, args: tuple[Any, ...]) -> None:
+        """拦截跨进程与进程组信号发送，仅允许任务工作进程对自身父进程执行信号 0 存活探测。"""
+        if len(args) >= 2:
+            pid, sig = args[0], args[1]
+            is_parent_probe = (
+                self._allow_parent_probe_pid is not None
+                and _is_strict_int(pid)
+                and _is_strict_int(sig)
+                and int(pid) == self._allow_parent_probe_pid
+                and int(sig) == 0
+            )
+            if is_parent_probe:
+                return
+        raise PermissionError("禁止在受控工程执行环境内向其他进程发送信号：os.kill")
+
     def handle_event(self, event: str, args: tuple[Any, ...]) -> None:
-        """PEP 578 审计回调入口：拦截进程创建、原生加载与越界文件操作。"""
-        if event in _BLOCKED_EXEC_AUDIT_EVENTS:
+        """PEP 578 审计回调入口：拦截进程创建、跨进程信号、全部 ctypes 调用与越界文件操作。"""
+        if event in _BLOCKED_EXEC_AUDIT_EVENTS or event.startswith("ctypes."):
             raise PermissionError(f"禁止在受控工程执行环境内调用高风险操作：{event}")
+        if event == "os.kill":
+            self._check_os_kill(args)
+            return
         if event == "import" and args and str(args[0]) in _BLOCKED_IMPORT_MODULES:
             raise PermissionError(f"禁止在受控工程执行环境内导入底层进程模块：{args[0]}")
         if event == "open" and len(args) >= 3:
@@ -1199,20 +1234,85 @@ class _WorkspaceAuditGuard:
             self._check_access(args[1], is_write=True)
 
 
-def _scrub_lowlevel_process_modules() -> None:
-    """移除已缓存的 _posixsubprocess 句柄，避免用户代码绕过 subprocess.Popen 审计事件。"""
-    sys.modules.pop("_posixsubprocess", None)
+def _make_blocked_exec_stub(label: str) -> Any:
+    """构造拒绝调用的底层进程派生替代函数，统一抛出 PermissionError。"""
+
+    def _blocked(*_args: object, **_kwargs: object) -> Any:
+        raise PermissionError(f"禁止在受控工程执行环境内调用底层进程派生接口：{label}")
+
+    return _blocked
+
+
+def _scrub_subprocess_aliases() -> None:
+    """清理已加载 subprocess 模块中缓存的 _fork_exec 与底层进程派生别名。"""
     subproc_mod = sys.modules.get("subprocess")
-    if subproc_mod is not None and hasattr(subproc_mod, "_posixsubprocess"):
-        subproc_mod._posixsubprocess = None  # type: ignore[attr-defined]
+    if subproc_mod is None:
+        return
+    deny_fork = _make_blocked_exec_stub("subprocess._fork_exec")
+    for attr_name, attr_val in list(vars(subproc_mod).items()):
+        mod_name = getattr(attr_val, "__module__", "")
+        fn_name = getattr(attr_val, "__name__", "")
+        is_lowlevel = (
+            attr_name in ("_fork_exec", "_posixsubprocess")
+            or mod_name == "_posixsubprocess"
+            or fn_name == "fork_exec"
+        )
+        if is_lowlevel:
+            setattr(subproc_mod, attr_name, deny_fork)
 
 
-def install_workspace_audit_guard(workspace: Path, runtime_dir: Path) -> None:
-    """预加载基础 ctypes 后安装不可移除的工程文件、进程创建与原生加载审计钩子。"""
+def _scrub_winapi_create_process() -> None:
+    """在 Windows 下将已加载 _winapi.CreateProcess 替换为拒绝函数。"""
+    if sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import _winapi
+
+        _winapi.CreateProcess = _make_blocked_exec_stub("_winapi.CreateProcess")  # type: ignore[attr-defined]
+
+
+def _prewarm_windows_runtime_ctypes() -> None:
+    """在 Windows 启用 ctypes.* 审计拦截前预解析内核轮询与父进程探活所需的 kernel32 符号。"""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    for sym in (
+        "WaitForMultipleObjects",
+        "ResetEvent",
+        "OpenProcess",
+        "GetExitCodeProcess",
+        "CloseHandle",
+    ):
+        with contextlib.suppress(AttributeError):
+            getattr(kernel32, sym)
+
+
+def _scrub_lowlevel_process_modules() -> None:
+    """移除已缓存的 _posixsubprocess 句柄并封堵 subprocess._fork_exec 与 _winapi.CreateProcess。"""
+    sys.modules.pop("_posixsubprocess", None)
+    _scrub_subprocess_aliases()
+    _scrub_winapi_create_process()
+
+
+def install_workspace_audit_guard(
+    workspace: Path,
+    runtime_dir: Path,
+    *,
+    allow_parent_probe_pid: int | None = None,
+) -> None:
+    """预加载基础 ctypes 后安装不可移除的工程文件、进程派生、信号与原生调用审计钩子。"""
     with contextlib.suppress(Exception):
         import ctypes  # noqa: F401
+
+        _prewarm_windows_runtime_ctypes()
     _scrub_lowlevel_process_modules()
-    guard = _WorkspaceAuditGuard(workspace, runtime_dir)
+    guard = _WorkspaceAuditGuard(
+        workspace,
+        runtime_dir,
+        allow_parent_probe_pid=allow_parent_probe_pid,
+    )
     sys.addaudithook(guard.handle_event)
 
 
