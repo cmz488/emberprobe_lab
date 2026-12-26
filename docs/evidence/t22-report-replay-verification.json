@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-26T08:46:36.311862+00:00",
+  "platform": "Linux 7.3.9-arch1-1 (x86_64)",
+  "python_version": "3.12.12",
+  "hardware_executed": false,
+  "real_credentials_used": false,
+  "isolated_temp_projects_only": true,
+  "passed": true,
+  "checks": {
+    "damping_report_exported_figures": 2,
+    "damping_replay_verdict": "matched",
+    "damping_offline_verify_passed": true,
+    "damping_evidence_origin": "simulated_recording",
+    "damping_retest_count": 4,
+    "pid_report_exported_figures": 2,
+    "pid_replay_verdict": "matched",
+    "pid_offline_verify_passed": true,
+    "pid_ranking_verified": true,
+    "pid_evidence_origin": "simulated_recording",
+    "pid_retest_count": 1,
+    "anti_spoofing_blocked": true,
+    "parent_runs_sha256_unchanged": true,
+    "hardware_accessed": false
+  },
+  "unverified_items": [
+    "真实机械教学台与真实 MCU 传感器的实机自由衰减采样与 A11 阻尼报告实测验证。",
+    "真实受控教学对象的实机开环辨识、留出验证与人工确认后的台架 PID 闭环实测验证（A10/A12/A13）。",
+    "真实 MCU 实测运行记录在断开硬件并重启后端后的实机 A7 报告重放验收。"
+  ]
+}
