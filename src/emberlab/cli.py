@@ -357,6 +357,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="要求父运行必须包含持久化录制输入副本，缺失则列缺并阻断",
     )
     replay_parser.add_argument(
+        "--require-integrity",
+        action="store_true",
+        help="要求父运行必须包含 integrity.json 完整性清单，旧运行缺少时拒绝重放",
+    )
+    replay_parser.add_argument(
         "--inspect-only",
         action="store_true",
         help="仅只读检视父运行持久材料与证据完整性，不执行代码且不创建新运行",
@@ -1240,6 +1245,10 @@ def _format_replay_text(result: ReplayRunResult) -> str:
         lines.append("篡改/完整性异常：")
         for item in result.materials.tampered_items:
             lines.append(f"  - [{item.category}] {item.path}：{item.reason}")
+    if result.materials.warnings:
+        lines.append("完整性与环境提示：")
+        for warn in result.materials.warnings:
+            lines.append(f"  - {warn}")
     if result.diff is not None:
         lines.append(
             f"容差比对：within_tolerance={result.diff.within_tolerance} | "
@@ -1262,6 +1271,7 @@ def _run_replay(args: argparse.Namespace) -> int:
             parent_run_id,
             tolerance=tol,
             require_input=args.require_input,
+            require_integrity_manifest=args.require_integrity,
             inspect_only=args.inspect_only,
             reexecute_incomplete=args.reexecute_incomplete,
             experiment_name=args.name,

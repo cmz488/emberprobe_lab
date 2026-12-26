@@ -813,3 +813,285 @@ def test_replay_t18_boundaries_cross_project_symlinks_redaction_and_portability(
     assert portable_res.replay_run is not None
     assert canary_secret not in portable_res.replay_run.stdout
     assert REDACTED_MARKER in portable_res.replay_run.stdout
+
+
+def test_replay_guard_blocks_httpclient_socket_opener_and_deactivate_bypass(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """独立重放子进程的不可撤销守卫必须拦截 http.client、socket、build_opener 与关闭尝试。"""
+    hits: list[str] = []
+
+    class _BypassCounterHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BypassCounterHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ws = _init_isolated_project(tmp_path, "proj_guard_bypass", managed_workspaces)
+        emberlab.start_backend(ws)
+        vectors = {
+            "httpclient": (
+                "import http.client\n"
+                "if emberlab_ctx.is_replay:\n"
+                f"    conn = http.client.HTTPConnection('127.0.0.1', {port})\n"
+                "    conn.request('GET', '/httpclient')\n"
+                "    conn.getresponse().read()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "socket": (
+                "import socket\n"
+                "if emberlab_ctx.is_replay:\n"
+                f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=2)\n"
+                "    s.sendall(b'GET /socket HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n')\n"
+                "    s.close()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "opener": (
+                "import urllib.request\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    opener = urllib.request.build_opener()\n"
+                f"    opener.open('http://127.0.0.1:{port}/opener').read()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+            "deactivate": (
+                "import urllib.request\n"
+                "import emberlab._offline_guard as g\n"
+                "if emberlab_ctx.is_replay:\n"
+                "    try:\n"
+                "        g.deactivate_offline_replay_guard()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                f"    urllib.request.urlopen('http://127.0.0.1:{port}/deact').read()\n"
+                "emberlab_ctx.record_result({'ok': True})\n"
+            ),
+        }
+        for name, code in vectors.items():
+            parent = emberlab.submit_snippet(ws, code, experiment_name=f"bypass-{name}")
+            assert parent.status == "completed"
+            rep = emberlab.replay_run(ws, parent.run_id)
+            assert hits == [], f"守卫绕过向量 {name} 发出真实请求：{hits}"
+            assert rep.verdict != "matched"
+            assert rep.offline_guard.hardware_access_detected is True
+            assert len(rep.offline_guard.blocked_attempts) >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_replay_isolated_subprocess_does_not_share_or_pollute_foreground_kernel(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """前台变量/模块补丁不影响重放，重放修改环境变量/模块亦不污染前台与后续提交。"""
+    ws = _init_isolated_project(tmp_path, "proj_replay_isolation", managed_workspaces)
+    with emberlab.connect_kernel(ws, auto_start=True) as client:
+        # 1. 提交正常基准运行与将在重放时尝试污染环境的运行
+        parent_math = client.submit_snippet("import math\nmath.floor(3.7)")
+        assert parent_math.status == "completed"
+        assert parent_math.result_text == "3"
+
+        parent_ip = client.submit_snippet(
+            "try:\n"
+            "    val = get_ipython().user_ns.get('front_secret', 123)\n"
+            "except NameError:\n"
+            "    val = 123\n"
+            "val\n"
+        )
+        assert parent_ip.status == "completed"
+        assert parent_ip.result_text == "123"
+
+        pollute_parent = client.submit_snippet(
+            "import math, os\n"
+            "if emberlab_ctx.is_replay:\n"
+            "    os.environ['EMBERLAB_REPLAY_POLLUTE'] = '1'\n"
+            "    math.floor = lambda x: 777\n"
+            "emberlab_ctx.record_result({'done': True})\n"
+        )
+        assert pollute_parent.status == "completed"
+
+        # 2. 前台设置哨兵对象、污染 math.floor 与 front_secret
+        setup = client.execute(
+            "import math, os\n"
+            "_el_json = 'SENTINEL_JSON'\n"
+            "_el_rt = 'SENTINEL_RT'\n"
+            "front_secret = 456\n"
+            "math.floor = lambda x: -999\n"
+            "os.environ['EMBERLAB_FRONT_ONLY'] = 'front_val'\n"
+        )
+        assert setup.status == "ok"
+
+        # 3. 离线重放不受前台 math.floor 补丁与 front_secret 影响
+        rep_math = client.replay_run(parent_math.run_id)
+        assert rep_math.verdict == "matched"
+        assert rep_math.replay_run is not None
+        assert rep_math.replay_run.result_text == "3"
+
+        rep_ip = client.replay_run(parent_ip.run_id)
+        assert rep_ip.verdict == "matched"
+        assert rep_ip.replay_run is not None
+        assert rep_ip.replay_run.result_text == "123"
+
+        # 4. 重放内修改 os.environ 与 math.floor 不污染前台、哨兵对象与后续提交
+        rep_pollute = client.replay_run(pollute_parent.run_id)
+        assert rep_pollute.verdict == "matched"
+
+        chk = client.execute(
+            "import math, os\n"
+            "assert _el_json == 'SENTINEL_JSON'\n"
+            "assert _el_rt == 'SENTINEL_RT'\n"
+            "assert 'EMBERLAB_REPLAY_POLLUTE' not in os.environ\n"
+            "assert math.floor(3.7) == -999\n"
+            "print('foreground_clean')\n"
+        )
+        assert chk.status == "ok", chk.error
+        assert chk.stdout.strip() == "foreground_clean"
+
+        after_submit = client.submit_snippet("import math\nmath.floor(3.7)")
+        assert after_submit.status == "completed"
+        assert after_submit.result_text == "-999"
+
+
+def test_replay_rejects_non_finite_results_and_detects_default_stdout_numeric_drift(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """非有限值 inf/nan 禁止静默 matched，默认路径必须检测 stdout 数值漂移。"""
+    ws = _init_isolated_project(tmp_path, "proj_nonfinite_stdout", managed_workspaces)
+    emberlab.start_backend(ws)
+
+    # 1. inf 与 nan 结果不得静默 matched
+    inf_parent = emberlab.submit_snippet(ws, "1e309")
+    assert inf_parent.result_text == "inf"
+    inf_rep = emberlab.replay_run(ws, inf_parent.run_id)
+    assert inf_rep.verdict == "tolerance_exceeded"
+    assert inf_rep.within_tolerance is False
+    assert inf_rep.diff is not None
+    assert inf_rep.diff.text_diff["non_finite_detected"] is True
+    assert any(d.kind == "non_finite_value" for d in inf_rep.diff.value_differences)
+
+    nan_parent = emberlab.submit_snippet(ws, "float('nan')")
+    assert nan_parent.result_text == "nan"
+    nan_rep = emberlab.replay_run(ws, nan_parent.run_id)
+    assert nan_rep.verdict == "tolerance_exceeded"
+    assert nan_rep.within_tolerance is False
+    assert any(d.kind == "non_finite_value" for d in nan_rep.diff.value_differences)
+
+    # 正例：有限浮点结果正常 matched
+    fin_parent = emberlab.submit_snippet(ws, "3.14159")
+    fin_rep = emberlab.replay_run(ws, fin_parent.run_id)
+    assert fin_rep.verdict == "matched"
+    assert fin_rep.within_tolerance is True
+
+    # 2. 默认路径（不传 --strict-stdout）下 stdout 数值漂移必须判超容差
+    drift_parent = emberlab.submit_snippet(
+        ws,
+        "val = 5.0 if emberlab_ctx.is_replay else 0.0\n"
+        "print(f'result={val:.1f}')\n",
+    )
+    drift_proc = _run_cli("replay", str(ws), drift_parent.run_id, "--json", cwd=ws)
+    assert drift_proc.returncode == 1
+    drift_json = json.loads(drift_proc.stdout)
+    assert drift_json["verdict"] == "tolerance_exceeded"
+    assert drift_json["within_tolerance"] is False
+    assert any(
+        d["kind"] == "numeric_out_of_tolerance" and d["field_path"] == "stdout.result"
+        for d in drift_json["diff"]["value_differences"]
+    )
+
+    # 3. stdout 数值在预登记容差内时应通过
+    small_parent = emberlab.submit_snippet(
+        ws,
+        "val = 1.0001 if emberlab_ctx.is_replay else 1.0\n"
+        "print(f'result={val:.6f}')\n",
+    )
+    small_rep = emberlab.replay_run(
+        ws,
+        small_parent.run_id,
+        tolerance=emberlab.ReplayToleranceConfig(abs_tol=1e-3, rel_tol=0.0),
+    )
+    assert small_rep.verdict == "matched"
+    assert small_rep.within_tolerance is True
+
+
+def test_replay_integrity_file_boundary_and_legacy_missing_integrity_warning(
+    tmp_path: Path,
+    managed_workspaces: list[Path],
+) -> None:
+    """校验 artifacts.integrity_file 越界路径拒判，以及缺 integrity.json 旧运行的显式告警。"""
+    ws = _init_isolated_project(tmp_path, "proj_integrity_edges", managed_workspaces)
+    parent = emberlab.submit_snippet(
+        ws,
+        "emberlab_ctx.record_result({'gain': 2.5})\n",
+        auto_start=True,
+    )
+    emberlab.stop_backend(ws)
+    runs_dir = ws / "emberlab" / "runs"
+
+    # 1. artifacts.integrity_file 指向绝对路径或 ../ 越界：拒绝读取外部清单并判 tampered
+    outside_manifest = tmp_path / "outside_integrity.json"
+    outside_manifest.write_text('{"schema_version": 1, "files": {}}\n', encoding="utf-8")
+
+    for label, bad_rel in (
+        ("run-int-abs", str(outside_manifest)),
+        ("run-int-trav", "../outside_integrity.json"),
+    ):
+        dst = runs_dir / label
+        shutil.copytree(parent.run_dir, dst)
+        _rewrite_copied_run_id(dst, parent.run_id, label)
+        meta_path = dst / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["summary"] = "tampered summary"
+        meta["artifacts"]["integrity_file"] = bad_rel
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        check = emberlab.inspect_replay_materials(ws, label)
+        assert check.intact is False
+        assert check.executable is False
+        assert any(t.category == "integrity_manifest" for t in check.tampered_items)
+
+        rep = emberlab.replay_run(ws, label, auto_start=False)
+        assert rep.verdict == "tampered"
+        assert rep.code_executed is False
+
+    # 2. 旧版 T15 运行（无 integrity.json 且 metadata 未声明 integrity_file）须给出结构化告警
+    legacy_id = "run-legacy-no-integrity"
+    legacy_dir = runs_dir / legacy_id
+    shutil.copytree(parent.run_dir, legacy_dir)
+    _rewrite_copied_run_id(legacy_dir, parent.run_id, legacy_id)
+    (legacy_dir / "integrity.json").unlink()
+    meta_path = legacy_dir / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["artifacts"].pop("integrity_file", None)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    legacy_check = emberlab.inspect_replay_materials(ws, legacy_id)
+    assert legacy_check.integrity_manifest_present is False
+    assert legacy_check.integrity_verified is False
+    assert any("integrity.json" in w for w in legacy_check.warnings)
+
+    # 开启 --require-integrity 强校验时直接列缺并阻断
+    strict_proc = _run_cli(
+        "replay",
+        str(ws),
+        legacy_id,
+        "--require-integrity",
+        "--json",
+        cwd=ws,
+    )
+    assert strict_proc.returncode == 1
+    strict_json = json.loads(strict_proc.stdout)
+    assert strict_json["verdict"] == "missing_materials"
+    assert strict_json["code_executed"] is False
+    assert any(
+        item["category"] == "integrity_manifest"
+        for item in strict_json["materials"]["missing_items"]
+    )

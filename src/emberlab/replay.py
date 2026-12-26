@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -59,6 +60,17 @@ REPLAY_REPORT_FILENAME = "replay_report.json"
 DEFAULT_REPLAY_ABS_TOL = 1e-9
 DEFAULT_REPLAY_REL_TOL = 1e-6
 _PREVIEW_MAX_CHARS = 400
+_NON_FINITE_WRAPPER_RE = re.compile(
+    r"^(?:np\.)?float\d*\(\s*([+-]?(?:inf(?:inity)?|nan))\s*\)$",
+    re.IGNORECASE,
+)
+_STDOUT_NUM_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s,;(\[{]))"
+    r"(?:([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*)?"
+    r"([+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?|nan))"
+    r"(?=$|[\s,;)\]}%])",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 ReplayVerdict = Literal[
     "matched",
@@ -87,15 +99,19 @@ def _is_numeric_scalar(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _try_parse_finite_float(text: str | None) -> float | None:
-    """尝试将表达式结果文本解析为有限浮点数，非数值文本返回 None。"""
+def _parse_float_scalar_text(text: str | None) -> tuple[bool, float | None]:
+    """解析表达式结果文本中的数值（含 inf/-inf/nan 与 numpy 包装），返回 (是否数值, 值)。"""
     if text is None or not text.strip():
-        return None
+        return (False, None)
+    stripped = text.strip()
     try:
-        num = float(text.strip())
+        return (True, float(stripped))
     except ValueError:
-        return None
-    return num if math.isfinite(num) else None
+        pass
+    matched = _NON_FINITE_WRAPPER_RE.fullmatch(stripped)
+    if matched is not None:
+        return (True, float(matched.group(1)))
+    return (False, None)
 
 
 @dataclass(frozen=True)
@@ -250,6 +266,8 @@ class ReplayMaterialCheck:
     warnings: tuple[str, ...]
     checked_files: tuple[str, ...]
     summary: str
+    integrity_manifest_present: bool = True
+    integrity_verified: bool = True
 
     def to_dict(self) -> dict[str, object]:
         """转换为可 JSON 序列化的材料核验字典。"""
@@ -260,6 +278,8 @@ class ReplayMaterialCheck:
             "complete": self.complete,
             "intact": self.intact,
             "executable": self.executable,
+            "integrity_manifest_present": self.integrity_manifest_present,
+            "integrity_verified": self.integrity_verified,
             "missing_items": [item.to_dict() for item in self.missing_items],
             "tampered_items": [item.to_dict() for item in self.tampered_items],
             "warnings": list(self.warnings),
@@ -554,35 +574,120 @@ def _check_hashed_file(
     return resolved
 
 
+def _resolve_integrity_manifest_path(
+    run_dir: Path,
+    declared: object,
+    tampered_items: list[ReplayTamperItem],
+) -> tuple[Path | None, bool]:
+    """用 _resolve_safe_run_subpath 校验 artifacts.integrity_file，严禁读取运行目录外文件。"""
+    if declared is None:
+        default_path = run_dir / INTEGRITY_MANIFEST_FILENAME
+        if default_path.is_symlink():
+            tampered_items.append(
+                ReplayTamperItem(
+                    category="integrity_manifest",
+                    path=INTEGRITY_MANIFEST_FILENAME,
+                    expected="regular_file",
+                    actual="symlink",
+                    reason="integrity.json 为符号链接，已拒绝读取。",
+                )
+            )
+            return (None, True)
+        return (default_path if default_path.is_file() else None, False)
+
+    if not isinstance(declared, str) or not declared.strip():
+        tampered_items.append(
+            ReplayTamperItem(
+                category="integrity_manifest",
+                path=str(declared),
+                expected=INTEGRITY_MANIFEST_FILENAME,
+                actual=str(declared),
+                reason="metadata.json 中的 artifacts.integrity_file 非法。",
+            )
+        )
+        return (None, True)
+
+    rel = declared.strip()
+    try:
+        resolved = _resolve_safe_run_subpath(
+            run_dir,
+            rel,
+            "artifacts.integrity_file",
+            require_exists=False,
+        )
+    except ValueError as exc:
+        tampered_items.append(
+            ReplayTamperItem(
+                category="integrity_manifest",
+                path=rel,
+                expected=INTEGRITY_MANIFEST_FILENAME,
+                actual=rel,
+                reason=f"artifacts.integrity_file 路径越界或非法，已拒绝读取：{exc}",
+            )
+        )
+        return (None, True)
+
+    norm_rel = Path(rel.replace("\\", "/")).as_posix()
+    if norm_rel != INTEGRITY_MANIFEST_FILENAME:
+        tampered_items.append(
+            ReplayTamperItem(
+                category="integrity_manifest",
+                path=rel,
+                expected=INTEGRITY_MANIFEST_FILENAME,
+                actual=norm_rel,
+                reason="artifacts.integrity_file 仅允许指向运行目录根部 integrity.json。",
+            )
+        )
+        return (None, True)
+
+    if not resolved.is_file():
+        tampered_items.append(
+            ReplayTamperItem(
+                category="integrity_manifest",
+                path=rel,
+                expected="file_present",
+                actual="missing",
+                reason="metadata.json 声明了 integrity.json 但文件缺失，完整性链路已破坏。",
+            )
+        )
+        return (None, True)
+    return (resolved, False)
+
+
 def _verify_integrity_manifest(
     run_dir: Path,
     meta: Mapping[str, Any],
     missing_items: list[ReplayMissingItem],
     tampered_items: list[ReplayTamperItem],
+    warnings: list[str],
     checked_files: list[str],
-) -> None:
-    """校验运行目录内声明或存在的 integrity.json，捕获元数据与结果文件的静默篡改。"""
+    *,
+    require_integrity_manifest: bool = False,
+) -> bool:
+    """校验 integrity.json 并严防路径越界，返回是否存在有效完整性清单。"""
     artifacts = meta.get("artifacts") if isinstance(meta.get("artifacts"), Mapping) else {}
-    declared = artifacts.get("integrity_file")
-    integrity_rel = str(declared) if isinstance(declared, str) and declared.strip() else None
-    manifest_path = run_dir / (integrity_rel or INTEGRITY_MANIFEST_FILENAME)
-    if manifest_path.is_symlink():
-        raise BoundaryViolationError(
-            "拒绝读取符号链接完整性清单 integrity.json。",
-            code="RUN_ARTIFACT_SYMLINK_REJECTED",
+    manifest_path, failed_resolve = _resolve_integrity_manifest_path(
+        run_dir,
+        artifacts.get("integrity_file"),
+        tampered_items,
+    )
+    if failed_resolve:
+        return False
+    if manifest_path is None:
+        warnings.append(
+            "缺少完整性清单 integrity.json，旧运行无法校验 metadata.json 与 results.json "
+            "数值的完整性与防篡改。"
         )
-    if not manifest_path.is_file():
-        if integrity_rel is not None:
-            tampered_items.append(
-                ReplayTamperItem(
+        if require_integrity_manifest:
+            missing_items.append(
+                ReplayMissingItem(
                     category="integrity_manifest",
-                    path=integrity_rel,
-                    expected="file_present",
-                    actual="missing",
-                    reason="metadata.json 声明了 integrity.json 但文件缺失，完整性链路已破坏。",
+                    path=INTEGRITY_MANIFEST_FILENAME,
+                    required=True,
+                    reason="已要求完整性清单校验，但父运行缺少 integrity.json。",
                 )
             )
-        return
+        return False
 
     checked_files.append(manifest_path.name)
     try:
@@ -597,7 +702,7 @@ def _verify_integrity_manifest(
                 reason=f"integrity.json 无法解析：{exc}",
             )
         )
-        return
+        return False
     files_map = manifest.get("files") if isinstance(manifest, dict) else None
     if not isinstance(files_map, Mapping):
         tampered_items.append(
@@ -609,7 +714,7 @@ def _verify_integrity_manifest(
                 reason="integrity.json 缺少合法的 files 映射表。",
             )
         )
-        return
+        return False
     for rel, entry in files_map.items():
         _verify_one_integrity_entry(
             run_dir,
@@ -619,6 +724,7 @@ def _verify_integrity_manifest(
             tampered_items,
             checked_files,
         )
+    return True
 
 
 def _verify_one_integrity_entry(
@@ -629,7 +735,7 @@ def _verify_one_integrity_entry(
     tampered_items: list[ReplayTamperItem],
     checked_files: list[str],
 ) -> None:
-    """校验 integrity.json 中的单个固化文件条目。"""
+    """校验 integrity.json 中的单个固化文件条目，拒绝越界路径。"""
     if not isinstance(entry, Mapping):
         tampered_items.append(
             ReplayTamperItem(
@@ -644,18 +750,29 @@ def _verify_one_integrity_entry(
     exp_sha = str(entry["sha256"]) if isinstance(entry.get("sha256"), str) else None
     raw_sz = entry.get("size_bytes")
     exp_size = int(raw_sz) if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) else None
-    _check_hashed_file(
-        run_dir,
-        rel,
-        category="integrity_file",
-        expected_sha256=exp_sha,
-        expected_size=exp_size,
-        required=True,
-        missing_reason=f"完整性清单登记的文件缺失：{rel}",
-        missing_items=missing_items,
-        tampered_items=tampered_items,
-        checked_files=checked_files,
-    )
+    try:
+        _check_hashed_file(
+            run_dir,
+            rel,
+            category="integrity_file",
+            expected_sha256=exp_sha,
+            expected_size=exp_size,
+            required=True,
+            missing_reason=f"完整性清单登记的文件缺失：{rel}",
+            missing_items=missing_items,
+            tampered_items=tampered_items,
+            checked_files=checked_files,
+        )
+    except ValueError as exc:
+        tampered_items.append(
+            ReplayTamperItem(
+                category="integrity_manifest",
+                path=rel,
+                expected="safe_run_subpath",
+                actual=rel,
+                reason=f"integrity.json 包含越界或非法路径：{exc}",
+            )
+        )
 
 
 def _cross_check_meta_and_results(
@@ -1099,6 +1216,7 @@ def _inspect_parent_run(
     parent_run_id: str,
     *,
     require_input: bool = False,
+    require_integrity_manifest: bool = False,
 ) -> tuple[SolidifiedRunResult, ReplayMaterialCheck]:
     """在已校验的工程策略下加载父运行并完成全量只读材料与防篡改检查。"""
     safe_id = validate_run_id(parent_run_id)
@@ -1124,7 +1242,15 @@ def _inspect_parent_run(
         checked_files.append("results.json")
 
     _cross_check_meta_and_results(parent_dir, safe_id, meta, results, tampered_items)
-    _verify_integrity_manifest(parent_dir, meta, missing_items, tampered_items, checked_files)
+    has_integrity = _verify_integrity_manifest(
+        parent_dir,
+        meta,
+        missing_items,
+        tampered_items,
+        warnings,
+        checked_files,
+        require_integrity_manifest=require_integrity_manifest,
+    )
     _check_config_and_dep_materials(
         parent_dir,
         record,
@@ -1148,11 +1274,13 @@ def _inspect_parent_run(
     complete = not any(item.required for item in dedup_missing)
     intact = len(dedup_tampered) == 0
     executable = complete and intact
+    integrity_verified = has_integrity and intact
 
     summary = _build_material_summary(
         safe_id,
         complete=complete,
         intact=intact,
+        integrity_manifest_present=has_integrity,
         missing_items=dedup_missing,
         tampered_items=dedup_tampered,
     )
@@ -1163,6 +1291,8 @@ def _inspect_parent_run(
         complete=complete,
         intact=intact,
         executable=executable,
+        integrity_manifest_present=has_integrity,
+        integrity_verified=integrity_verified,
         missing_items=dedup_missing,
         tampered_items=dedup_tampered,
         warnings=tuple(warnings),
@@ -1177,6 +1307,7 @@ def _build_material_summary(
     *,
     complete: bool,
     intact: bool,
+    integrity_manifest_present: bool,
     missing_items: tuple[ReplayMissingItem, ...],
     tampered_items: tuple[ReplayTamperItem, ...],
 ) -> str:
@@ -1194,6 +1325,11 @@ def _build_material_summary(
             f"父运行 {parent_run_id} 缺少 {len(req)} 项必需持久材料"
             f"（{paths}），未用当前数据顶替。"
         )
+    if not integrity_manifest_present:
+        return (
+            f"父运行 {parent_run_id} 快照与输入文件齐备，但缺少完整性清单 integrity.json，"
+            "旧运行无法校验 metadata.json 与 results.json 的防篡改完整性。"
+        )
     return f"父运行 {parent_run_id} 全部持久材料完整且哈希校验通过，可离线重放。"
 
 
@@ -1202,10 +1338,16 @@ def inspect_replay_materials(
     parent_run_id: str,
     *,
     require_input: bool = False,
+    require_integrity_manifest: bool = False,
 ) -> ReplayMaterialCheck:
     """只读检视授权工程内指定运行的持久副本完整性与防篡改状态（不执行代码、不启动后端）。"""
     policy = load_execution_policy(workspace)
-    _record, check = _inspect_parent_run(policy, parent_run_id, require_input=require_input)
+    _record, check = _inspect_parent_run(
+        policy,
+        parent_run_id,
+        require_input=require_input,
+        require_integrity_manifest=require_integrity_manifest,
+    )
     return check
 
 
@@ -1498,6 +1640,158 @@ def _normalize_run_text(text: str, run: SolidifiedRunResult) -> str:
     return normalized
 
 
+def _extract_stdout_numbers(text: str) -> tuple[str, list[tuple[str, float]]]:
+    """抽取标准输出中的数值标记（含 inf/nan）并生成将数值替换为 <NUM> 的骨架文本。"""
+    tokens: list[tuple[str, float]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_label = match.group(1)
+        raw_num = match.group(2)
+        val = float(raw_num)
+        idx = len(tokens)
+        field_name = f"stdout.{raw_label}" if raw_label else f"stdout[{idx}]"
+        tokens.append((field_name, val))
+        if raw_label:
+            return match.group(0)[: match.start(2) - match.start(0)] + "<NUM>"
+        return "<NUM>"
+
+    skeleton = _STDOUT_NUM_RE.sub(_replace, text)
+    return (skeleton, tokens)
+
+
+def _check_stdout_non_finite(
+    p_tokens: list[tuple[str, float]],
+    r_tokens: list[tuple[str, float]],
+    diffs_out: list[ValueDifferenceItem],
+) -> bool:
+    """检查标准输出抽取到的数值标记是否包含非有限值（NaN/Inf）。"""
+    found = False
+    for name, val in p_tokens:
+        if not math.isfinite(val):
+            found = True
+            diffs_out.append(
+                ValueDifferenceItem(
+                    field_path=name,
+                    kind="non_finite_value",
+                    parent_value=str(val),
+                    replay_value=None,
+                    reason=f"父运行标准输出包含非有限数值（{name}={val}），禁止静默判为一致。",
+                )
+            )
+    for name, val in r_tokens:
+        if not math.isfinite(val):
+            found = True
+            diffs_out.append(
+                ValueDifferenceItem(
+                    field_path=name,
+                    kind="non_finite_value",
+                    parent_value=None,
+                    replay_value=str(val),
+                    reason=f"重放标准输出包含非有限数值（{name}={val}），禁止静默判为一致。",
+                )
+            )
+    return found
+
+
+def _compare_stdout_with_policy(
+    norm_p_out: str,
+    norm_r_out: str,
+    parent_stdout: str,
+    replay_stdout: str,
+    tolerance: ReplayToleranceConfig,
+    numeric_out: list[NumericComparisonItem],
+    diffs_out: list[ValueDifferenceItem],
+) -> tuple[bool, bool]:
+    """按默认数值容差解析或严格文本策略比对标准输出，返回 (stdout_matched, non_finite)。"""
+    p_skel, p_tokens = _extract_stdout_numbers(norm_p_out)
+    r_skel, r_tokens = _extract_stdout_numbers(norm_r_out)
+    non_finite = _check_stdout_non_finite(p_tokens, r_tokens, diffs_out)
+    if non_finite:
+        return (False, True)
+    if norm_p_out == norm_r_out:
+        return (True, False)
+    if tolerance.strict_stdout:
+        diffs_out.append(
+            ValueDifferenceItem(
+                field_path="stdout",
+                kind="stdout_mismatch",
+                parent_value=parent_stdout[:_PREVIEW_MAX_CHARS],
+                replay_value=replay_stdout[:_PREVIEW_MAX_CHARS],
+                reason="严格 stdout 比对模式下标准输出与父运行不一致。",
+            )
+        )
+        return (False, False)
+
+    if p_skel == r_skel and len(p_tokens) == len(r_tokens) > 0:
+        before = len(diffs_out)
+        for (p_name, p_val), (_r_name, r_val) in zip(p_tokens, r_tokens, strict=True):
+            _compare_numeric_pair(p_name, p_val, r_val, tolerance, numeric_out, diffs_out)
+        return (len(diffs_out) == before, False)
+
+    diffs_out.append(
+        ValueDifferenceItem(
+            field_path="stdout",
+            kind="stdout_mismatch",
+            parent_value=parent_stdout[:_PREVIEW_MAX_CHARS],
+            replay_value=replay_stdout[:_PREVIEW_MAX_CHARS],
+            reason="标准输出内容与父运行不一致（已归一化工作区与 run_id），不得静默判为一致。",
+        )
+    )
+    return (False, False)
+
+
+def _compare_result_text_value(
+    parent: SolidifiedRunResult,
+    replay: SolidifiedRunResult,
+    tolerance: ReplayToleranceConfig,
+    numeric_out: list[NumericComparisonItem],
+    diffs_out: list[ValueDifferenceItem],
+) -> tuple[bool, bool]:
+    """比对表达式结果文本，拦截 NaN/Inf 并支持数值容差与路径归一化文本比对。"""
+    p_is_num, p_num = _parse_float_scalar_text(parent.result_text)
+    r_is_num, r_num = _parse_float_scalar_text(replay.result_text)
+    p_non_fin = p_is_num and p_num is not None and not math.isfinite(p_num)
+    r_non_fin = r_is_num and r_num is not None and not math.isfinite(r_num)
+    if p_non_fin or r_non_fin:
+        diffs_out.append(
+            ValueDifferenceItem(
+                field_path="result_text",
+                kind="non_finite_value",
+                parent_value=parent.result_text,
+                replay_value=replay.result_text,
+                reason="表达式结果包含非有限数值（NaN/Inf），禁止静默判为容差内一致。",
+            )
+        )
+        return (False, True)
+    if p_is_num and r_is_num and p_num is not None and r_num is not None:
+        before_diffs = len(diffs_out)
+        _compare_numeric_pair("result_text", p_num, r_num, tolerance, numeric_out, diffs_out)
+        return (len(diffs_out) == before_diffs, False)
+
+    norm_p_res = (
+        _normalize_run_text(parent.result_text, parent)
+        if parent.result_text is not None
+        else None
+    )
+    norm_r_res = (
+        _normalize_run_text(replay.result_text, replay)
+        if replay.result_text is not None
+        else None
+    )
+    if norm_p_res == norm_r_res:
+        return (True, False)
+    diffs_out.append(
+        ValueDifferenceItem(
+            field_path="result_text",
+            kind="text_mismatch",
+            parent_value=parent.result_text,
+            replay_value=replay.result_text,
+            reason="表达式结果文本与父运行不一致。",
+        )
+    )
+    return (False, False)
+
+
 def _compare_result_text_and_streams(
     parent: SolidifiedRunResult,
     replay: SolidifiedRunResult,
@@ -1505,58 +1799,35 @@ def _compare_result_text_and_streams(
     numeric_out: list[NumericComparisonItem],
     diffs_out: list[ValueDifferenceItem],
 ) -> dict[str, object]:
-    """比对表达式结果文本及 stdout/stderr（自动归一化 run_dir/workspace/run_id 占位符）。"""
-    p_num = _try_parse_finite_float(parent.result_text)
-    r_num = _try_parse_finite_float(replay.result_text)
-    if p_num is not None and r_num is not None:
-        before_diffs = len(diffs_out)
-        _compare_numeric_pair("result_text", p_num, r_num, tolerance, numeric_out, diffs_out)
-        result_text_matched = len(diffs_out) == before_diffs
-    else:
-        norm_p_res = (
-            _normalize_run_text(parent.result_text, parent)
-            if parent.result_text is not None
-            else None
-        )
-        norm_r_res = (
-            _normalize_run_text(replay.result_text, replay)
-            if replay.result_text is not None
-            else None
-        )
-        result_text_matched = norm_p_res == norm_r_res
-        if not result_text_matched:
-            diffs_out.append(
-                ValueDifferenceItem(
-                    field_path="result_text",
-                    kind="text_mismatch",
-                    parent_value=parent.result_text,
-                    replay_value=replay.result_text,
-                    reason="表达式结果文本与父运行不一致。",
-                )
-            )
-
+    """比对表达式结果文本及 stdout/stderr（检测非有限值并默认按容差校验 stdout 数值）。"""
+    result_text_matched, res_non_finite = _compare_result_text_value(
+        parent,
+        replay,
+        tolerance,
+        numeric_out,
+        diffs_out,
+    )
     norm_p_out = _normalize_run_text(parent.stdout, parent)
     norm_r_out = _normalize_run_text(replay.stdout, replay)
-    stdout_matched = norm_p_out == norm_r_out
+    stdout_matched, out_non_finite = _compare_stdout_with_policy(
+        norm_p_out,
+        norm_r_out,
+        parent.stdout,
+        replay.stdout,
+        tolerance,
+        numeric_out,
+        diffs_out,
+    )
     stderr_matched = _normalize_run_text(parent.stderr, parent) == _normalize_run_text(
         replay.stderr,
         replay,
     )
-    if tolerance.strict_stdout and not stdout_matched:
-        diffs_out.append(
-            ValueDifferenceItem(
-                field_path="stdout",
-                kind="stdout_mismatch",
-                parent_value=parent.stdout[:_PREVIEW_MAX_CHARS],
-                replay_value=replay.stdout[:_PREVIEW_MAX_CHARS],
-                reason="严格 stdout 比对模式下标准输出与父运行不一致。",
-            )
-        )
     return {
         "result_text_matched": result_text_matched,
         "stdout_matched": stdout_matched,
         "stderr_matched": stderr_matched,
         "raw_stdout_identical": parent.stdout == replay.stdout,
+        "non_finite_detected": res_non_finite or out_non_finite,
     }
 
 
@@ -2322,6 +2593,8 @@ def _deserialize_replay_result(data: Mapping[str, Any]) -> ReplayRunResult:
         complete=bool(mat["complete"]),
         intact=bool(mat["intact"]),
         executable=bool(mat["executable"]),
+        integrity_manifest_present=bool(mat.get("integrity_manifest_present", True)),
+        integrity_verified=bool(mat.get("integrity_verified", True)),
         missing_items=tuple(
             ReplayMissingItem(
                 category=str(i["category"]),
@@ -2473,6 +2746,7 @@ def replay_run(
     *,
     tolerance: ReplayToleranceConfig | None = None,
     require_input: bool = False,
+    require_integrity_manifest: bool = False,
     inspect_only: bool = False,
     reexecute_incomplete: bool = False,
     experiment_name: str | None = None,
@@ -2487,6 +2761,7 @@ def replay_run(
         policy,
         parent_run_id,
         require_input=require_input,
+        require_integrity_manifest=require_integrity_manifest,
     )
 
     if inspect_only:
@@ -2544,6 +2819,7 @@ def replay_run(
         "parent_run_id": parent.run_id,
         "tolerance": tol.to_dict(),
         "require_input": require_input,
+        "require_integrity_manifest": require_integrity_manifest,
         "reexecute_incomplete": reexecute_incomplete,
     }
     if experiment_name is not None:
