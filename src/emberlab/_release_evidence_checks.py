@@ -11,6 +11,7 @@ from emberlab.release_evidence import (
     CRITERION_SPECS,
     DEFAULT_CROSS_PLATFORM_ABS_TOL,
     DEFAULT_CROSS_PLATFORM_REL_TOL,
+    EXPECTED_FIXED_CASE_IDS,
     RELEASE_EVIDENCE_SCHEMA_VERSION,
     REQUIRED_CRITERIA_IDS,
     VALID_CI_SOFTWARE_STATUSES,
@@ -21,16 +22,21 @@ from emberlab.release_evidence import (
     CrossPlatformCaseComparison,
     CrossPlatformComparisonResult,
     FixedRecordingReplayRecord,
+    FixedReplayCaseSpec,
     InstallStartChecks,
     MetricComparisonRow,
     PlatformReplayEvidence,
     ReleaseEvidenceBundle,
     ReleaseEvidenceReport,
     UpstreamBuildSummary,
+    expected_fixed_replay_specs,
 )
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+CI_RUN_URL_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/\d+$"
+)
 SENSITIVE_REPLAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bearer_token", re.compile(r"Bearer\s+\S+", re.IGNORECASE)),
     ("github_token", re.compile(r"\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+")),
@@ -40,22 +46,6 @@ SENSITIVE_REPLAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("windows_temp_path", re.compile(r"(AppData\\Local\\Temp|[A-Za-z]:\\Windows\\Temp)", re.I)),
     ("github_runner_win_path", re.compile(r"[A-Za-z]:\\a\\[^\s\"']+")),
     ("tmp_path_leak", re.compile(r"/tmp/[^\s\"']+")),
-)
-PLACEHOLDER_HARDWARE_PATTERNS: tuple[str, ...] = (
-    "未实机",
-    "无真实",
-    "模拟",
-    "回环",
-    "synthetic",
-    "simulated",
-    "loopback",
-    "fixture",
-    "placeholder",
-    "tbd",
-    "n/a",
-    "none",
-    "待补",
-    "待实测",
 )
 
 
@@ -223,8 +213,8 @@ def parse_platform_replay_evidence(
     exec_env = _req_str(raw, "execution_environment", ctx)
     if exec_env not in VALID_EXECUTION_ENVIRONMENTS:
         raise ValueError(f"{ctx}.execution_environment 非法：{exec_env}")
-    commit_sha = _opt_str(raw, "git_commit_sha", ctx)
-    if commit_sha is not None and not COMMIT_SHA_RE.match(commit_sha):
+    commit_sha = _req_str(raw, "git_commit_sha", ctx)
+    if not COMMIT_SHA_RE.match(commit_sha):
         raise ValueError(f"{ctx}.git_commit_sha 格式非法：{commit_sha}")
     replays_raw = raw.get("replays")
     if not isinstance(replays_raw, list) or not replays_raw:
@@ -246,7 +236,7 @@ def parse_platform_replay_evidence(
         git_commit_sha=commit_sha,
         execution_environment=exec_env,
         ci_run_url=_opt_str(raw, "ci_run_url", ctx),
-        ci_job_url=_opt_str(raw, "ci_job_url", ctx),
+        ci_job_name=_opt_str(raw, "ci_job_name", ctx),
         hardware_executed=_req_bool(raw, "hardware_executed", ctx),
         hardware_verified=_req_bool(raw, "hardware_verified", ctx),
         real_credentials_used=_req_bool(raw, "real_credentials_used", ctx),
@@ -344,6 +334,15 @@ def parse_release_evidence_bundle(raw: dict[str, Any]) -> ReleaseEvidenceBundle:
     )
 
 
+def _match_sensitive_patterns(text: str, field_path: str) -> list[str]:
+    """检查单个字符串是否包含未脱敏路径或令牌特征。"""
+    hits: list[str] = []
+    for label, pattern in SENSITIVE_REPLAY_PATTERNS:
+        if pattern.search(text):
+            hits.append(f"{field_path} 检出未脱敏敏感模式（{label}）。")
+    return hits
+
+
 def _expand_sensitive_node(
     path: str,
     cur: Any,
@@ -369,15 +368,6 @@ def _scan_sensitive_leaks(obj: Any, prefix: str) -> list[str]:
         path, cur = stack.pop()
         leaks.extend(_expand_sensitive_node(path, cur, stack))
     return leaks
-
-
-def _match_sensitive_patterns(text: str, field_path: str) -> list[str]:
-    """检查单个字符串是否包含未脱敏路径或令牌特征。"""
-    hits: list[str] = []
-    for label, pattern in SENSITIVE_REPLAY_PATTERNS:
-        if pattern.search(text):
-            hits.append(f"{field_path} 检出未脱敏敏感模式（{label}）。")
-    return hits
 
 
 def _validate_install_and_start(label: str, checks: InstallStartChecks) -> list[str]:
@@ -410,11 +400,59 @@ def _validate_install_and_start(label: str, checks: InstallStartChecks) -> list[
     return issues
 
 
+def _validate_replay_against_repo_spec(
+    label: str,
+    rec: FixedRecordingReplayRecord,
+    spec: FixedReplayCaseSpec,
+) -> list[str]:
+    """将单条重放记录严格绑定至仓库实际固定录制样本的规范 SHA-256 与元数据。"""
+    issues: list[str] = []
+    if rec.recording_canonical_sha256 != spec.recording_canonical_sha256:
+        issues.append(
+            f"{label}.{rec.case_id} 主录制规范 SHA-256 与仓库固定样本不匹配"
+            f"（实得 {rec.recording_canonical_sha256}，预期 {spec.recording_canonical_sha256}）。"
+        )
+    if rec.auxiliary_recording_canonical_sha256 != spec.auxiliary_recording_canonical_sha256:
+        issues.append(
+            f"{label}.{rec.case_id} 辅助留出录制规范 SHA-256 与仓库固定样本不匹配。"
+        )
+    if rec.dataset_id != spec.dataset_id:
+        issues.append(
+            f"{label}.{rec.case_id} dataset_id={rec.dataset_id!r} 与固定样本"
+            f"（{spec.dataset_id!r}）不符。"
+        )
+    if rec.session_id != spec.session_id:
+        issues.append(
+            f"{label}.{rec.case_id} session_id={rec.session_id!r} 与固定样本"
+            f"（{spec.session_id!r}）不符。"
+        )
+    if rec.firmware != spec.firmware:
+        issues.append(
+            f"{label}.{rec.case_id} firmware={rec.firmware!r} 与固定样本"
+            f"（{spec.firmware!r}）不符。"
+        )
+    if rec.evidence_origin != spec.evidence_origin:
+        issues.append(
+            f"{label}.{rec.case_id} evidence_origin={rec.evidence_origin!r} 必须为"
+            f" {spec.evidence_origin!r}。"
+        )
+    if set(rec.numeric_outputs.keys()) != set(spec.expected_numeric_keys):
+        issues.append(f"{label}.{rec.case_id} 数值输出键集与固定样本预期不一致。")
+    if spec.requires_report_verify and rec.report_offline_verify_passed is not True:
+        issues.append(f"{label}.{rec.case_id} 缺少通过的 report_offline_verify_passed=true。")
+    if spec.requires_ranking and (
+        rec.ranking_verified is not True or len(rec.candidate_ranking) < 2
+    ):
+        issues.append(f"{label}.{rec.case_id} 缺少有效的 PID 候选排序复核记录。")
+    return issues
+
+
 def _validate_single_replay_record(
     label: str,
     rec: FixedRecordingReplayRecord,
+    specs: dict[str, FixedReplayCaseSpec],
 ) -> list[str]:
-    """核对单平台上单条固定录制离线重放记录的完整性与隔离红线。"""
+    """核对单平台上单条固定录制离线重放记录的完整性、仓库样本绑定与隔离红线。"""
     issues: list[str] = []
     if rec.parent_run_id == rec.replay_run_id:
         issues.append(f"{label}.{rec.case_id} 重放未生成独立子 run_id。")
@@ -430,14 +468,34 @@ def _validate_single_replay_record(
         issues.append(f"{label}.{rec.case_id} 离线报告复核未通过。")
     if rec.ranking_verified is False:
         issues.append(f"{label}.{rec.case_id} PID 候选排序复核未通过。")
+    spec = specs.get(rec.case_id)
+    if spec is None:
+        issues.append(f"{label} 包含未登记的固定重放用例：{rec.case_id}")
+    else:
+        issues.extend(_validate_replay_against_repo_spec(label, rec, spec))
+    return issues
+
+
+def _validate_provenance_fields(label: str, evidence: PlatformReplayEvidence) -> list[str]:
+    """核对单平台来源元数据（CI 链接格式、作业名与本地隔离约束）。"""
+    issues: list[str] = []
+    if evidence.execution_environment == "ci_github_actions":
+        if not evidence.ci_run_url or not CI_RUN_URL_RE.match(evidence.ci_run_url):
+            issues.append(f"{label} 声明 CI 来源但缺少合法 GitHub Actions ci_run_url。")
+        if not evidence.ci_job_name:
+            issues.append(f"{label} 声明 CI 来源但缺少 ci_job_name。")
+        return issues
+    if evidence.ci_run_url is not None or evidence.ci_job_name is not None:
+        issues.append(f"{label} 声明 local_isolated 时不应伪造 ci_run_url 或 ci_job_name。")
     return issues
 
 
 def _validate_platform_evidence(
     evidence: PlatformReplayEvidence,
     expected_os: str,
+    specs: dict[str, FixedReplayCaseSpec],
 ) -> list[str]:
-    """核对单个平台证据的基本身份、无硬件边界、脱敏状态及全部重放项。"""
+    """核对单个平台证据的基本身份、来源、无硬件边界、脱敏状态及固定用例绑定。"""
     label = f"{expected_os}({evidence.os_name})"
     issues: list[str] = []
     if evidence.os_name != expected_os:
@@ -450,14 +508,63 @@ def _validate_platform_evidence(
         issues.append(f"{label} 无硬件离线重放禁止声明 hardware_executed/hardware_verified=true。")
     if evidence.real_credentials_used or not evidence.isolated_temp_projects_only:
         issues.append(f"{label} 违反零真实凭据或隔离临时工程红线。")
+    issues.extend(_validate_provenance_fields(label, evidence))
     issues.extend(_validate_install_and_start(label, evidence.install_and_start))
+
     seen_cases: set[str] = set()
     for rec in evidence.replays:
         if rec.case_id in seen_cases:
             issues.append(f"{label} 存在重复的重放用例：{rec.case_id}")
         seen_cases.add(rec.case_id)
-        issues.extend(_validate_single_replay_record(label, rec))
+        issues.extend(_validate_single_replay_record(label, rec, specs))
+
+    expected_set = set(EXPECTED_FIXED_CASE_IDS)
+    if seen_cases != expected_set:
+        missing = sorted(expected_set - seen_cases)
+        extra = sorted(seen_cases - expected_set)
+        issues.append(f"{label} 固定重放用例集合不匹配（缺失 {missing}，多余 {extra}）。")
     issues.extend(_scan_sensitive_leaks(evidence.to_dict(), label))
+    return issues
+
+
+def _python_minor(version: str) -> str:
+    """提取 Python 版本号的主次版本（如 3.12）。"""
+    parts = version.split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else version
+
+
+def _validate_cross_platform_provenance(
+    linux_ev: PlatformReplayEvidence,
+    win_ev: PlatformReplayEvidence,
+) -> list[str]:
+    """核对 Linux 与 Windows 双平台证据来自同一代码提交、同一包版本与一致运行来源。"""
+    issues: list[str] = []
+    if linux_ev.git_commit_sha != win_ev.git_commit_sha:
+        issues.append(
+            f"双平台 git_commit_sha 不一致：Linux={linux_ev.git_commit_sha} vs "
+            f"Windows={win_ev.git_commit_sha}"
+        )
+    if linux_ev.package_version != win_ev.package_version:
+        issues.append(
+            f"双平台 package_version 不一致：Linux={linux_ev.package_version} vs "
+            f"Windows={win_ev.package_version}"
+        )
+    if linux_ev.install_and_start.cli_version_output != win_ev.install_and_start.cli_version_output:
+        issues.append("双平台 emberlab --version 输出不一致。")
+    if _python_minor(linux_ev.python_version) != _python_minor(win_ev.python_version):
+        issues.append(
+            f"双平台 Python 主次版本不一致：Linux={linux_ev.python_version} vs "
+            f"Windows={win_ev.python_version}"
+        )
+    both_ci = (
+        linux_ev.execution_environment == "ci_github_actions"
+        and win_ev.execution_environment == "ci_github_actions"
+    )
+    if both_ci and linux_ev.ci_run_url != win_ev.ci_run_url:
+        issues.append(
+            f"双平台 CI 来源未指向同一 GitHub Actions Run："
+            f"Linux={linux_ev.ci_run_url} vs Windows={win_ev.ci_run_url}"
+        )
     return issues
 
 
@@ -547,6 +654,7 @@ def _compare_case_pair(
         recording_sha256_matched=rec_match,
         recording_canonical_sha256=linux_rec.recording_canonical_sha256,
         auxiliary_recording_sha256_matched=aux_match,
+        auxiliary_recording_canonical_sha256=linux_rec.auxiliary_recording_canonical_sha256,
         script_sha256_matched=script_match,
         script_sha256=linux_rec.script_sha256,
         ranking_matched=rank_match,
@@ -565,10 +673,12 @@ def compare_cross_platform_replays(
     abs_tol: float = DEFAULT_CROSS_PLATFORM_ABS_TOL,
     rel_tol: float = DEFAULT_CROSS_PLATFORM_REL_TOL,
 ) -> CrossPlatformComparisonResult:
-    """核对 Linux 与 Windows 双平台安装、启动与同一固定录制重放的 SHA 与数值一致性。"""
+    """核对 Linux 与 Windows 双平台来源、安装启动与绑定仓库固定样本的 SHA 与数值一致性。"""
+    specs = expected_fixed_replay_specs()
     issues: list[str] = []
-    issues.extend(_validate_platform_evidence(linux_evidence, "Linux"))
-    issues.extend(_validate_platform_evidence(windows_evidence, "Windows"))
+    issues.extend(_validate_platform_evidence(linux_evidence, "Linux", specs))
+    issues.extend(_validate_platform_evidence(windows_evidence, "Windows", specs))
+    issues.extend(_validate_cross_platform_provenance(linux_evidence, windows_evidence))
 
     linux_map = {rec.case_id: rec for rec in linux_evidence.replays}
     win_map = {rec.case_id: rec for rec in windows_evidence.replays}
@@ -578,13 +688,14 @@ def compare_cross_platform_replays(
         )
 
     comparisons: list[CrossPlatformCaseComparison] = []
-    for case_id in sorted(set(linux_map.keys()) & set(win_map.keys())):
-        comp = _compare_case_pair(linux_map[case_id], win_map[case_id], abs_tol, rel_tol)
-        comparisons.append(comp)
-        issues.extend(comp.issues)
+    for case_id in EXPECTED_FIXED_CASE_IDS:
+        if case_id in linux_map and case_id in win_map:
+            comp = _compare_case_pair(linux_map[case_id], win_map[case_id], abs_tol, rel_tol)
+            comparisons.append(comp)
+            issues.extend(comp.issues)
 
-    if not comparisons:
-        issues.append("双平台缺少共同的固定录制重放用例。")
+    if len(comparisons) != len(EXPECTED_FIXED_CASE_IDS):
+        issues.append("双平台未完整覆盖全部 3 组固定录制重放用例。")
 
     return CrossPlatformComparisonResult(
         passed=not issues,
@@ -594,10 +705,15 @@ def compare_cross_platform_replays(
         windows_platform=windows_evidence.platform_label,
         linux_python_version=linux_evidence.python_version,
         windows_python_version=windows_evidence.python_version,
+        linux_package_version=linux_evidence.package_version,
+        windows_package_version=windows_evidence.package_version,
+        git_commit_sha=linux_evidence.git_commit_sha,
         linux_execution_environment=linux_evidence.execution_environment,
         windows_execution_environment=windows_evidence.execution_environment,
         linux_ci_run_url=linux_evidence.ci_run_url,
         windows_ci_run_url=windows_evidence.ci_run_url,
+        linux_ci_job_name=linux_evidence.ci_job_name,
+        windows_ci_job_name=windows_evidence.ci_job_name,
         hardware_executed=linux_evidence.hardware_executed or windows_evidence.hardware_executed,
         hardware_verified=linux_evidence.hardware_verified and windows_evidence.hardware_verified,
         abs_tol=abs_tol,
@@ -607,14 +723,8 @@ def compare_cross_platform_replays(
     )
 
 
-def _has_placeholder_hardware_marker(text: str) -> bool:
-    """检查实机硬件描述是否包含占位、模拟或无真实硬件字样。"""
-    lowered = text.lower()
-    return any(marker in lowered for marker in PLACEHOLDER_HARDWARE_PATTERNS)
-
-
 def _validate_criterion_entry(entry: CriterionEvidenceEntry) -> list[str]:
-    """按 v0.1 规格核对单条 A1–A14 验收项的状态自洽性与反伪造红线。"""
+    """按 v0.1 规格核对单条 A1–A14 验收项，严格禁止纯声明式文本宣称实机通过。"""
     issues: list[str] = []
     spec = CRITERION_SPECS.get(entry.criterion_id)
     if spec is None:
@@ -628,31 +738,17 @@ def _validate_criterion_entry(entry: CriterionEvidenceEntry) -> list[str]:
     if entry.hardware_required and entry.hardware_status == "not_required":
         issues.append(f"{entry.criterion_id} 规格要求实机验证，禁止标为 not_required。")
     if entry.hardware_status == "verified":
-        issues.extend(_validate_claimed_hardware_verified(entry))
+        issues.append(
+            f"{entry.criterion_id} 在离线汇总包中声称 hardware_status='verified'；"
+            "本离线核对器不接受纯文本声明作为实机签收凭据，须由独立实机资料包"
+            "（verify-raw / verify-online --require-hardware）与人工台架复核完成。"
+        )
     if entry.hardware_status == "unverified" and not entry.unverified_gaps:
         issues.append(f"{entry.criterion_id} 标记为 unverified 但未列出具体未验证缺口。")
-    if entry.hardware_status != "verified" and entry.hardware_platforms_covered:
+    if entry.hardware_platforms_covered:
         issues.append(
-            f"{entry.criterion_id} 未通过实机验证却声明实机覆盖平台："
-            f"{list(entry.hardware_platforms_covered)}"
-        )
-    return issues
-
-
-def _validate_claimed_hardware_verified(entry: CriterionEvidenceEntry) -> list[str]:
-    """对声称已实机通过的条目执行防模拟伪装审查。"""
-    issues: list[str] = []
-    if not entry.hardware_platforms_covered:
-        issues.append(f"{entry.criterion_id} 声称实机通过但 hardware_platforms_covered 为空。")
-    if _has_placeholder_hardware_marker(entry.hardware_profile):
-        issues.append(
-            f"{entry.criterion_id} 声称实机通过但 hardware_profile 含占位或模拟字样："
-            f"{entry.hardware_profile}"
-        )
-    if _has_placeholder_hardware_marker(entry.firmware_info):
-        issues.append(
-            f"{entry.criterion_id} 声称实机通过但 firmware_info 含占位或模拟字样："
-            f"{entry.firmware_info}"
+            f"{entry.criterion_id} 在离线软件汇总包中声明了实机覆盖平台"
+            f" {list(entry.hardware_platforms_covered)}，缺少可核验独立实机资料包，已拒收。"
         )
     return issues
 
@@ -697,12 +793,12 @@ def _check_claimed_release_honesty(
     actual_release_status: str,
     actual_all_passed: bool,
 ) -> list[str]:
-    """拦截任何在未满足实机条件时伪称 v0.1 已发布或全部通过的声明。"""
+    """拦截任何企图通过改写声明字段绕过实机发布门禁的行为。"""
     issues: list[str] = []
     if bundle.claimed_release_ready != actual_release_ready:
         issues.append(
-            f"声明的 claimed_release_ready={bundle.claimed_release_ready} 与核对结论"
-            f"（{actual_release_ready}）冲突，未满足全部实机证据时禁止标为已发布通过。"
+            f"声明的 claimed_release_ready={bundle.claimed_release_ready} 与离线发布门禁结论"
+            f"（{actual_release_ready}）冲突；无独立实机签收凭据时禁止标为已发布通过。"
         )
     if bundle.claimed_all_criteria_passed != actual_all_passed:
         issues.append(
@@ -723,7 +819,7 @@ def verify_release_evidence_bundle(
     abs_tol: float = DEFAULT_CROSS_PLATFORM_ABS_TOL,
     rel_tol: float = DEFAULT_CROSS_PLATFORM_REL_TOL,
 ) -> ReleaseEvidenceReport:
-    """只读执行双平台重放核对、A1–A14 完整性核对与发布门禁防伪造判定。"""
+    """只读执行双平台固定样本核对、A1–A14 完整性核对与离线发布阻断门禁。"""
     cross = compare_cross_platform_replays(
         bundle.linux_replay,
         bundle.windows_replay,
@@ -731,27 +827,22 @@ def verify_release_evidence_bundle(
         rel_tol=rel_tol,
     )
     issues: list[str] = list(cross.issues)
-    crit_issues, unverified_ids, unverified_summary, ci_plats, hw_plats = (
-        _validate_criteria_matrix(bundle.criteria)
+    crit_issues, unverified_ids, unverified_summary, ci_plats, _ = _validate_criteria_matrix(
+        bundle.criteria
     )
     issues.extend(crit_issues)
     if bundle.upstream_build.upstream_pr_submitted:
         issues.append("本任务禁止向上游提交 PR，upstream_pr_submitted 不应为 true。")
 
-    required_hw_unmet = [
-        c.criterion_id
-        for c in bundle.criteria
-        if c.hardware_required and c.hardware_status != "verified"
-    ]
+    # 离线软件汇总核对器不接受纯声明式 JSON 文本开放实机发布，恒定阻断发布就绪标记。
     pre_claim_sw_ok = cross.passed and not issues
-    actual_release_ready = pre_claim_sw_ok and not required_hw_unmet and bool(hw_plats)
-    actual_all_passed = actual_release_ready
-    if not pre_claim_sw_ok:
-        actual_status = "release_blocked_verification_failed"
-    elif actual_release_ready:
-        actual_status = "release_ready"
-    else:
-        actual_status = "release_blocked_unverified_hardware"
+    actual_release_ready = False
+    actual_all_passed = False
+    actual_status = (
+        "release_blocked_unverified_hardware"
+        if pre_claim_sw_ok
+        else "release_blocked_verification_failed"
+    )
 
     honesty_issues = _check_claimed_release_honesty(
         bundle,
@@ -762,8 +853,6 @@ def verify_release_evidence_bundle(
     issues.extend(honesty_issues)
     if honesty_issues:
         actual_status = "release_blocked_verification_failed"
-        actual_release_ready = False
-        actual_all_passed = False
 
     software_ok = cross.passed and not issues
     return ReleaseEvidenceReport(
@@ -773,13 +862,13 @@ def verify_release_evidence_bundle(
         verified_at=datetime.now(UTC).isoformat(),
         software_verification_passed=software_ok,
         cross_platform_passed=cross.passed,
-        all_criteria_passed=actual_all_passed,
-        release_ready=actual_release_ready,
+        all_criteria_passed=False,
+        release_ready=False,
         release_status=actual_status,
         ci_platforms_covered=tuple(sorted(ci_plats | {"Linux", "Windows"}))
         if cross.passed
         else tuple(sorted(ci_plats)),
-        hardware_platforms_covered=tuple(sorted(hw_plats)),
+        hardware_platforms_covered=(),
         unverified_criteria_ids=tuple(unverified_ids),
         cross_platform=cross,
         upstream_build=bundle.upstream_build,
@@ -791,7 +880,7 @@ def verify_release_evidence_bundle(
 
 
 def _render_cross_platform_section(cross: CrossPlatformComparisonResult) -> list[str]:
-    """渲染双平台安装、启动与固定录制重放比对小节。"""
+    """渲染双平台安装、启动与固定录制重放比对小节（含完整 64 位 SHA-256）。"""
     lines = [
         "## 1. 跨平台安装、启动与同一固定录制离线重放核对（Linux / Windows）",
         "",
@@ -799,27 +888,39 @@ def _render_cross_platform_section(cross: CrossPlatformComparisonResult) -> list
         "| --- | --- | --- | --- |",
         f"| 操作系统与架构 | `{cross.linux_platform}` | "
         f"`{cross.windows_platform}` | 双平台独立执行 |",
-        f"| Python 版本 | `{cross.linux_python_version}` | "
-        f"`{cross.windows_python_version}` | 锁文件环境一致 |",
-        f"| 执行来源 | `{cross.linux_execution_environment}` | "
-        f"`{cross.windows_execution_environment}` | 仅普通 CI / 隔离测试（非真机） |",
-        f"| CI 运行记录 | {cross.linux_ci_run_url or '本地隔离运行'} | "
-        f"{cross.windows_ci_run_url or '待 CI 记录'} | 脱敏保留证据 |",
+        f"| Python / 包版本 | `{cross.linux_python_version}` / `{cross.linux_package_version}` | "
+        f"`{cross.windows_python_version}` / `{cross.windows_package_version}` | 锁定环境一致 |",
+        f"| 同一 Git 提交 SHA | `{cross.git_commit_sha}` | `{cross.git_commit_sha}` | 完全一致 |",
+        f"| 执行来源 | `{cross.linux_execution_environment}` "
+        f"(`{cross.linux_ci_job_name or '-'}`) | "
+        f"`{cross.windows_execution_environment}` (`{cross.windows_ci_job_name or '-'}`) | "
+        "仅普通 CI / 隔离测试（非真机） |",
+        f"| CI Run 链接 | {cross.linux_ci_run_url or '本地隔离运行'} | "
+        f"{cross.windows_ci_run_url or '本地隔离运行'} | 脱敏保留证据 |",
         "",
-        "### 固定录制规范 SHA-256 与数值一致性明细",
+        "### 固定录制完整 64 位规范 SHA-256 与数值一致性明细",
         "",
-        "| 用例 | 数据集 | 固定录制 SHA-256（前 16 位） | 脚本 SHA-256（前 16 位） "
-        "| SHA 一致 | 排序一致 | 数值容差一致 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 用例 | 数据集 | 主录制完整规范 SHA-256 | 辅助留出完整规范 SHA-256 | "
+        "脚本 SHA-256 | SHA/排序/容差 |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for case in cross.cases:
-        sha_ok = case.recording_sha256_matched and case.auxiliary_recording_sha256_matched
+        all_ok = (
+            case.recording_sha256_matched
+            and case.auxiliary_recording_sha256_matched
+            and case.script_sha256_matched
+            and case.ranking_matched
+            and case.all_metrics_within_tolerance
+        )
+        aux_cell = (
+            f"`{case.auxiliary_recording_canonical_sha256}`"
+            if case.auxiliary_recording_canonical_sha256
+            else "—"
+        )
         lines.append(
             f"| `{case.case_id}` | `{case.dataset_id}` | "
-            f"`{case.recording_canonical_sha256[:16]}` | `{case.script_sha256[:16]}` | "
-            f"{'是' if sha_ok else '否'} | "
-            f"{'是' if case.ranking_matched else '否'} | "
-            f"{'是' if case.all_metrics_within_tolerance else '否'} |"
+            f"`{case.recording_canonical_sha256}` | {aux_cell} | "
+            f"`{case.script_sha256}` | {'全部一致' if all_ok else '存在差异'} |"
         )
     lines.extend(
         [
@@ -867,11 +968,10 @@ def render_release_evidence_markdown(report: ReleaseEvidenceReport) -> str:
     hw_plats = ", ".join(report.hardware_platforms_covered) or "无（0 个平台完成实机验收）"
     ci_plats = ", ".join(report.ci_platforms_covered) or "无"
     release_banner = (
-        "**已满足全部实机与跨平台门禁，可标记发布通过**"
-        if report.release_ready
-        else "**禁止标为已发布通过（`release_ready = false`，"
+        "**禁止标为已发布通过（`release_ready = false`，"
         f"`release_status = {report.release_status}`）："
-        "尚有实机证据未验证，模拟与 CI 回环不等于真机实测**"
+        "尚有实机证据未验证，模拟与 CI 回环不等于真机实测；"
+        "本离线核对器仅作 A1–A14 软件汇总与未实机阻断，不接受纯文本声明开放发布**"
     )
     sw_flag = str(report.software_verification_passed).lower()
     cp_flag = str(report.cross_platform_passed).lower()
@@ -889,6 +989,10 @@ def render_release_evidence_markdown(report: ReleaseEvidenceReport) -> str:
         f"- **上游基线与构建**：`{report.upstream_build.repo}` @ "
         f"`{report.upstream_build.baseline_commit}`（`{report.upstream_build.version_label}`）",
         f"- **与上游正式版差异**：{report.upstream_build.diff_from_official_release}",
+        "- **离线核对可信边界**：JSON 中的 `ci_run_url` 与 `git_commit_sha` "
+        "在本工具内执行格式与双平台一致性核对，权威 CI 运行记录以 GitHub Actions 页面为准；"
+        "真机签收须另行通过独立实机资料包（`verify-raw` / `verify-online --require-hardware`）"
+        "与人工台架复核完成。",
         "",
     ]
     lines.extend(_render_cross_platform_section(report.cross_platform))

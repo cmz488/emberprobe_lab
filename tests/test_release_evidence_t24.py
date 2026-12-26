@@ -14,9 +14,12 @@ from typing import Any
 import pytest
 
 import emberlab
+from emberlab._release_evidence_checks import _scan_sensitive_leaks
 from emberlab.release_evidence import (
+    EXPECTED_FIXED_CASE_IDS,
     REQUIRED_CRITERIA_IDS,
     compare_cross_platform_replays,
+    expected_fixed_replay_specs,
     load_release_evidence_bundle,
     parse_platform_replay_evidence,
     parse_release_evidence_bundle,
@@ -64,11 +67,19 @@ def _make_platform_doc(
     machine: str,
     exec_env: str = "ci_github_actions",
     ci_run_url: str | None = "https://github.com/cmz488/emberprobe_lab/actions/runs/999",
+    ci_job_name: str | None = None,
 ) -> dict[str, Any]:
-    """构造单平台脱敏安装、启动与固定录制离线重放测试样例。"""
-    sha_rec = "a" * 64
-    sha_aux = "b" * 64
+    """构造绑定仓库真实固定录制样本的单平台脱敏证据样例。"""
+    specs = expected_fixed_replay_specs()
+    t_spec = specs["temperature_stats_replay"]
+    d_spec = specs["mechanical_damping_report_replay"]
+    p_spec = specs["thermal_pid_report_replay"]
     sha_script = "c" * 64
+    resolved_job = (
+        ci_job_name
+        if ci_job_name is not None
+        else (f"test-and-smoke ({os_name})" if exec_env == "ci_github_actions" else None)
+    )
     return {
         "schema_version": 1,
         "generated_at": "2026-12-26T12:00:00+00:00",
@@ -80,8 +91,8 @@ def _make_platform_doc(
         "package_version": "0.1.0",
         "git_commit_sha": "1234567890abcdef1234567890abcdef12345678",
         "execution_environment": exec_env,
-        "ci_run_url": ci_run_url,
-        "ci_job_url": None,
+        "ci_run_url": ci_run_url if exec_env == "ci_github_actions" else None,
+        "ci_job_name": resolved_job,
         "hardware_executed": False,
         "hardware_verified": False,
         "real_credentials_used": False,
@@ -106,12 +117,12 @@ def _make_platform_doc(
         },
         "replays": [
             {
-                "case_id": "temperature_stats_replay",
-                "dataset_id": "sample-thermal-recording-v1",
-                "session_id": "rec-thermal-001",
-                "firmware": "stm32f4-thermal-demo@0.1.0",
-                "evidence_origin": "simulated_recording",
-                "recording_canonical_sha256": sha_rec,
+                "case_id": t_spec.case_id,
+                "dataset_id": t_spec.dataset_id,
+                "session_id": t_spec.session_id,
+                "firmware": t_spec.firmware,
+                "evidence_origin": t_spec.evidence_origin,
+                "recording_canonical_sha256": t_spec.recording_canonical_sha256,
                 "auxiliary_recording_canonical_sha256": None,
                 "script_sha256": sha_script,
                 "snapshot_code_sha256": sha_script,
@@ -127,18 +138,26 @@ def _make_platform_doc(
                 "ranking_verified": None,
                 "candidate_ranking": [],
                 "numeric_outputs": {
+                    "moving_avg_last_c": 28.0,
+                    "temperature_max_c": 30.0,
                     "temperature_mean_c": 25.0,
+                    "temperature_min_c": 20.0,
+                    "temperature_std_c": 3.7416573867739413,
                     "temperature_valid_count": 6.0,
+                    "voltage_invalid_count": 1.0,
+                    "voltage_mean_v": 3.3,
+                    "voltage_missing_count": 1.0,
+                    "voltage_valid_count": 4.0,
                 },
             },
             {
-                "case_id": "thermal_pid_report_replay",
-                "dataset_id": "sample-thermal-step-fit-v1",
-                "session_id": "rec-thermal-step-fit-001",
-                "firmware": "stm32f4-thermal-bench@0.2.0",
-                "evidence_origin": "simulated_recording",
-                "recording_canonical_sha256": sha_rec,
-                "auxiliary_recording_canonical_sha256": sha_aux,
+                "case_id": d_spec.case_id,
+                "dataset_id": d_spec.dataset_id,
+                "session_id": d_spec.session_id,
+                "firmware": d_spec.firmware,
+                "evidence_origin": d_spec.evidence_origin,
+                "recording_canonical_sha256": d_spec.recording_canonical_sha256,
+                "auxiliary_recording_canonical_sha256": None,
                 "script_sha256": sha_script,
                 "snapshot_code_sha256": sha_script,
                 "parent_run_id": f"run-parent-{os_name.lower()}-2",
@@ -150,11 +169,48 @@ def _make_platform_doc(
                 "hardware_access_allowed": False,
                 "blocked_hardware_attempts": 0,
                 "report_offline_verify_passed": True,
-                "ranking_verified": True,
-                "candidate_ranking": ["cand-003", "cand-001", "baseline"],
+                "ranking_verified": None,
+                "candidate_ranking": [],
                 "numeric_outputs": {
-                    "model_gain": 1.25,
-                    "holdout_rmse": 0.12,
+                    "damped_freq_hz": 2.1461611647832393,
+                    "damping_ratio": 0.04689186424650234,
+                    "fit_rmse": 0.640975302148642,
+                    "natural_freq_hz": 2.1485246030744243,
+                    "ready_for_tuning": 0.0,
+                },
+            },
+            {
+                "case_id": p_spec.case_id,
+                "dataset_id": p_spec.dataset_id,
+                "session_id": p_spec.session_id,
+                "firmware": p_spec.firmware,
+                "evidence_origin": p_spec.evidence_origin,
+                "recording_canonical_sha256": p_spec.recording_canonical_sha256,
+                "auxiliary_recording_canonical_sha256": (
+                    p_spec.auxiliary_recording_canonical_sha256
+                ),
+                "script_sha256": sha_script,
+                "snapshot_code_sha256": sha_script,
+                "parent_run_id": f"run-parent-{os_name.lower()}-3",
+                "replay_run_id": f"run-replay-{os_name.lower()}-3",
+                "parent_dir_sha256_unchanged": True,
+                "replay_verdict": "matched",
+                "within_tolerance": True,
+                "code_executed": True,
+                "hardware_access_allowed": False,
+                "blocked_hardware_attempts": 0,
+                "report_offline_verify_passed": True,
+                "ranking_verified": True,
+                "candidate_ranking": ["baseline", "cand-010", "cand-002"],
+                "numeric_outputs": {
+                    "baseline_iae": 438.18424667645104,
+                    "best_candidate_iae": 18.860462008009748,
+                    "candidate_count": 11.0,
+                    "holdout_bias": 0.023547067001113673,
+                    "holdout_r2": 0.9998046662898146,
+                    "holdout_rmse": 0.0950342534028087,
+                    "model_gain": 0.8004427907759966,
+                    "model_tau": 2.203480471733748,
                 },
             },
         ],
@@ -178,21 +234,21 @@ def _make_honest_bundle() -> dict[str, Any]:
 
 
 def test_cross_platform_comparison_accepts_matching_linux_and_windows() -> None:
-    """Linux 与 Windows 使用同一固定录制且数值在容差内时核对通过。"""
+    """Linux 与 Windows 使用仓库绑定固定录制且数值在容差内时核对通过。"""
     linux_ev = parse_platform_replay_evidence(
         _make_platform_doc(os_name="Linux", platform_label="Linux 6.8 (x86_64)", machine="x86_64")
     )
     win_doc = _make_platform_doc(
         os_name="Windows", platform_label="Windows 10 (AMD64)", machine="AMD64"
     )
-    win_doc["replays"][1]["numeric_outputs"]["holdout_rmse"] += 1e-12
+    win_doc["replays"][2]["numeric_outputs"]["holdout_rmse"] += 1e-12
     win_ev = parse_platform_replay_evidence(win_doc)
 
     result = compare_cross_platform_replays(linux_ev, win_ev)
     assert result.passed is True
     assert result.hardware_executed is False
     assert result.hardware_verified is False
-    assert len(result.cases) == 2
+    assert [c.case_id for c in result.cases] == list(EXPECTED_FIXED_CASE_IDS)
     assert all(case.recording_sha256_matched for case in result.cases)
     assert all(case.all_metrics_within_tolerance for case in result.cases)
 
@@ -208,14 +264,67 @@ def test_cross_platform_comparison_accepts_matching_linux_and_windows() -> None:
             ),
         ),
         (
+            "both_sides_arbitrary_sha_not_matching_repo_sample",
+            lambda l_doc, w_doc: (
+                l_doc["replays"][0].__setitem__("recording_canonical_sha256", "a" * 64),
+                w_doc["replays"][0].__setitem__("recording_canonical_sha256", "a" * 64),
+            ),
+        ),
+        (
+            "both_sides_arbitrary_case_id_rejected",
+            lambda l_doc, w_doc: (
+                l_doc["replays"][0].__setitem__("case_id", "c1"),
+                w_doc["replays"][0].__setitem__("case_id", "c1"),
+            ),
+        ),
+        (
+            "both_sides_wrong_dataset_metadata_rejected",
+            lambda l_doc, w_doc: (
+                l_doc["replays"][0].__setitem__("dataset_id", "fake-dataset"),
+                w_doc["replays"][0].__setitem__("dataset_id", "fake-dataset"),
+            ),
+        ),
+        (
             "aux_recording_sha_mismatch",
-            lambda l_doc, w_doc: w_doc["replays"][1].__setitem__(
+            lambda l_doc, w_doc: w_doc["replays"][2].__setitem__(
                 "auxiliary_recording_canonical_sha256", "e" * 64
             ),
         ),
         (
             "script_sha_mismatch",
             lambda l_doc, w_doc: w_doc["replays"][0].__setitem__("script_sha256", "d" * 64),
+        ),
+        (
+            "git_commit_sha_mismatch",
+            lambda l_doc, w_doc: (
+                l_doc.__setitem__("git_commit_sha", "1111111"),
+                w_doc.__setitem__("git_commit_sha", "2222222"),
+            ),
+        ),
+        (
+            "package_version_mismatch",
+            lambda l_doc, w_doc: w_doc.__setitem__("package_version", "0.2.0"),
+        ),
+        (
+            "python_minor_version_mismatch",
+            lambda l_doc, w_doc: w_doc.__setitem__("python_version", "3.13.1"),
+        ),
+        (
+            "ci_run_url_mismatch",
+            lambda l_doc, w_doc: w_doc.__setitem__(
+                "ci_run_url", "https://github.com/cmz488/emberprobe_lab/actions/runs/888"
+            ),
+        ),
+        (
+            "ci_run_url_forged_domain",
+            lambda l_doc, w_doc: (
+                l_doc.__setitem__("ci_run_url", "https://example.com/fake/run/1"),
+                w_doc.__setitem__("ci_run_url", "https://example.com/fake/run/1"),
+            ),
+        ),
+        (
+            "ci_missing_job_name",
+            lambda l_doc, w_doc: w_doc.__setitem__("ci_job_name", None),
         ),
         (
             "numeric_drift",
@@ -225,8 +334,8 @@ def test_cross_platform_comparison_accepts_matching_linux_and_windows() -> None:
         ),
         (
             "ranking_mismatch",
-            lambda l_doc, w_doc: w_doc["replays"][1].__setitem__(
-                "candidate_ranking", ["cand-001", "cand-003", "baseline"]
+            lambda l_doc, w_doc: w_doc["replays"][2].__setitem__(
+                "candidate_ranking", ["cand-010", "baseline", "cand-002"]
             ),
         ),
         (
@@ -267,7 +376,7 @@ def test_cross_platform_comparison_rejects_tampering_and_leaks(
     mutator_name: str,
     mutate: Any,
 ) -> None:
-    """跨平台比对必须 fail-closed 拒收同平台伪装、SHA/数值漂移、硬件越界与路径凭据泄漏。"""
+    """跨平台比对必须 fail-closed 拒收同平台伪装、假样本 SHA、来源失配、数值漂移与泄漏。"""
     linux_doc = _make_platform_doc(
         os_name="Linux", platform_label="Linux 6.8 (x86_64)", machine="x86_64"
     )
@@ -307,6 +416,8 @@ def test_release_evidence_blocks_release_when_hardware_unverified_and_renders_ma
     md = render_release_evidence_markdown(report)
     assert "禁止标为已发布通过" in md
     assert "A1" in md and "A14" in md
+    temp_sha = expected_fixed_replay_specs()["temperature_stats_replay"].recording_canonical_sha256
+    assert temp_sha in md
 
     # 通过真实 CLI 验证 verify-release 与 --require-release-ready 退出码门禁。
     bundle_path = tmp_path / "bundle.json"
@@ -326,8 +437,10 @@ def test_release_evidence_blocks_release_when_hardware_unverified_and_renders_ma
     )
     assert proc_sw.returncode == 0, proc_sw.stderr
     cli_doc = json.loads(proc_sw.stdout)
+    assert cli_doc["software_verification_passed"] is True
     assert cli_doc["release_ready"] is False
     assert cli_doc["release_status"] == "release_blocked_unverified_hardware"
+    assert cli_doc["issues"] == []
     assert out_json.is_file() and out_md.is_file()
 
     proc_gate = _run_cli(
@@ -338,36 +451,55 @@ def test_release_evidence_blocks_release_when_hardware_unverified_and_renders_ma
         cwd=tmp_path,
     )
     assert proc_gate.returncode == 1
+    gate_doc = json.loads(proc_gate.stdout)
+    assert gate_doc["software_verification_passed"] is True
+    assert gate_doc["release_ready"] is False
+    assert gate_doc["release_status"] == "release_blocked_unverified_hardware"
+    assert gate_doc["issues"] == []
 
 
 def test_release_evidence_negative_self_tests_block_all_spoofing_vectors() -> None:
-    """7 组防伪造与一致性负例（含伪称已发布、伪造 A1 实机与缺项）必须全部拦截。"""
+    """10 组防伪造、仓库样本绑定与来源一致性负例必须全部拦截。"""
     bundle_doc = _make_honest_bundle()
     results = verify_release_evidence_t24.run_negative_self_tests(bundle_doc)
-    assert len(results) == 7
+    assert len(results) == 10
     assert all(item["rejected_as_expected"] for item in results)
 
 
-def test_release_evidence_allows_release_ready_only_with_complete_real_hardware() -> None:
-    """仅当 A1–A14 全部非占位真实硬件证据齐备且双平台一致时才允许 release_ready=True。"""
+def test_release_evidence_rejects_text_only_hardware_and_release_ready_spoofing(
+    tmp_path: Path,
+) -> None:
+    """仅改写声明文字（哪怕硬件/固件描述逼真）绝不可绕过门禁开放 release_ready=True。"""
     bundle_doc = _make_honest_bundle()
     for entry in bundle_doc["criteria"]:
         if entry["hardware_required"]:
             entry["hardware_status"] = "verified"
             entry["hardware_platforms_covered"] = ["Linux"]
             entry["hardware_profile"] = "STM32F407VGT6 + NTC-10k + CMSIS-DAP"
-            entry["firmware_info"] = "thermal_bench.elf@9f86d081884c7d65"
+            entry["firmware_info"] = "realistic-looking.elf@deadbeefcafebabe"
             entry["unverified_gaps"] = []
     bundle_doc["claimed_release_ready"] = True
     bundle_doc["claimed_all_criteria_passed"] = True
     bundle_doc["claimed_release_status"] = "release_ready"
 
     report = verify_release_evidence_bundle(parse_release_evidence_bundle(bundle_doc))
-    assert report.software_verification_passed is True
-    assert report.release_ready is True
-    assert report.all_criteria_passed is True
-    assert report.release_status == "release_ready"
-    assert report.hardware_platforms_covered == ("Linux",)
+    assert report.software_verification_passed is False
+    assert report.release_ready is False
+    assert report.all_criteria_passed is False
+    assert report.release_status == "release_blocked_verification_failed"
+    assert report.hardware_platforms_covered == ()
+    assert any("不接受纯文本声明" in msg for msg in report.issues)
+
+    # CLI 无论是否启用 --require-release-ready 均必须返回退出码 1。
+    spoofed = tmp_path / "spoofed_bundle.json"
+    spoofed.write_text(json.dumps(bundle_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert _run_cli("verify-release", str(spoofed), "--json", cwd=tmp_path).returncode == 1
+    assert (
+        _run_cli(
+            "verify-release", str(spoofed), "--require-release-ready", "--json", cwd=tmp_path
+        ).returncode
+        == 1
+    )
 
 
 def test_real_cli_cross_platform_install_start_and_fixed_recording_replay() -> None:
@@ -384,18 +516,13 @@ def test_real_cli_cross_platform_install_start_and_fixed_recording_replay() -> N
     assert parsed.install_and_start.init_returncode == 0
     assert parsed.install_and_start.start_backend_state == "running"
     assert parsed.install_and_start.stop_new_state == "stopped"
-    assert [r.case_id for r in parsed.replays] == [
-        "temperature_stats_replay",
-        "mechanical_damping_report_replay",
-        "thermal_pid_report_replay",
-    ]
+    assert [r.case_id for r in parsed.replays] == list(EXPECTED_FIXED_CASE_IDS)
     for rec in parsed.replays:
         assert rec.parent_dir_sha256_unchanged is True
         assert rec.replay_verdict == "matched"
         assert rec.hardware_access_allowed is False
         assert rec.blocked_hardware_attempts == 0
 
-    # 与固定样例规范 SHA-256 精确一致。
     assert parsed.replays[0].recording_canonical_sha256 == emberlab.canonical_json_sha256(
         emberlab.sample_recording_path()
     )
@@ -408,8 +535,6 @@ def test_real_cli_cross_platform_install_start_and_fixed_recording_replay() -> N
     assert parsed.replays[2].auxiliary_recording_canonical_sha256 == emberlab.canonical_json_sha256(
         emberlab.sample_thermal_step_holdout_recording_path()
     )
-    from emberlab._release_evidence_checks import _scan_sensitive_leaks
-
     assert _scan_sensitive_leaks(payload, "local_replay") == []
 
 

@@ -6,8 +6,16 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from emberlab.data import (
+    sample_mechanical_decay_recording_path,
+    sample_recording_path,
+    sample_thermal_step_fit_recording_path,
+    sample_thermal_step_holdout_recording_path,
+)
 
 RELEASE_EVIDENCE_SCHEMA_VERSION = 1
 DEFAULT_CROSS_PLATFORM_ABS_TOL = 1e-9
@@ -32,6 +40,11 @@ CRITERION_SPECS: dict[str, tuple[str, bool, tuple[str, ...]]] = {
 }
 
 REQUIRED_CRITERIA_IDS: tuple[str, ...] = tuple(CRITERION_SPECS.keys())
+EXPECTED_FIXED_CASE_IDS: tuple[str, ...] = (
+    "temperature_stats_replay",
+    "mechanical_damping_report_replay",
+    "thermal_pid_report_replay",
+)
 VALID_CI_SOFTWARE_STATUSES = frozenset({"passed", "failed", "not_applicable"})
 VALID_HARDWARE_STATUSES = frozenset({"verified", "unverified", "not_required", "failed"})
 VALID_RELEASE_STATUSES = frozenset(
@@ -55,6 +68,107 @@ def normalized_text_sha256(text: str) -> str:
     """将换行统一为 LF 后计算跨平台 SHA-256。"""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class FixedReplayCaseSpec:
+    """绑定仓库固定录制样本的预期身份、规范 SHA-256 与输出指标约束。"""
+
+    case_id: str
+    dataset_id: str
+    session_id: str
+    firmware: str
+    evidence_origin: str
+    recording_canonical_sha256: str
+    auxiliary_recording_canonical_sha256: str | None
+    expected_numeric_keys: tuple[str, ...]
+    requires_report_verify: bool
+    requires_ranking: bool
+
+
+def _build_case_spec(
+    case_id: str,
+    primary_path: Path,
+    *,
+    auxiliary_path: Path | None,
+    expected_numeric_keys: tuple[str, ...],
+    requires_report_verify: bool,
+    requires_ranking: bool,
+) -> FixedReplayCaseSpec:
+    """从仓库内置固定录制文件实时提取元数据与规范 SHA-256 绑定规格。"""
+    doc = json.loads(primary_path.read_text(encoding="utf-8"))
+    return FixedReplayCaseSpec(
+        case_id=case_id,
+        dataset_id=str(doc["dataset_id"]),
+        session_id=str(doc["session"]["session_id"]),
+        firmware=str(doc["session"]["firmware"]),
+        evidence_origin="simulated_recording",
+        recording_canonical_sha256=canonical_json_sha256(primary_path),
+        auxiliary_recording_canonical_sha256=(
+            canonical_json_sha256(auxiliary_path) if auxiliary_path is not None else None
+        ),
+        expected_numeric_keys=expected_numeric_keys,
+        requires_report_verify=requires_report_verify,
+        requires_ranking=requires_ranking,
+    )
+
+
+@lru_cache(maxsize=1)
+def expected_fixed_replay_specs() -> dict[str, FixedReplayCaseSpec]:
+    """返回绑定当前仓库固定录制样本的三组标准跨平台重放规格。"""
+    specs = (
+        _build_case_spec(
+            "temperature_stats_replay",
+            sample_recording_path(),
+            auxiliary_path=None,
+            expected_numeric_keys=(
+                "moving_avg_last_c",
+                "temperature_max_c",
+                "temperature_mean_c",
+                "temperature_min_c",
+                "temperature_std_c",
+                "temperature_valid_count",
+                "voltage_invalid_count",
+                "voltage_mean_v",
+                "voltage_missing_count",
+                "voltage_valid_count",
+            ),
+            requires_report_verify=False,
+            requires_ranking=False,
+        ),
+        _build_case_spec(
+            "mechanical_damping_report_replay",
+            sample_mechanical_decay_recording_path(),
+            auxiliary_path=None,
+            expected_numeric_keys=(
+                "damped_freq_hz",
+                "damping_ratio",
+                "fit_rmse",
+                "natural_freq_hz",
+                "ready_for_tuning",
+            ),
+            requires_report_verify=True,
+            requires_ranking=False,
+        ),
+        _build_case_spec(
+            "thermal_pid_report_replay",
+            sample_thermal_step_fit_recording_path(),
+            auxiliary_path=sample_thermal_step_holdout_recording_path(),
+            expected_numeric_keys=(
+                "baseline_iae",
+                "best_candidate_iae",
+                "candidate_count",
+                "holdout_bias",
+                "holdout_r2",
+                "holdout_rmse",
+                "model_gain",
+                "model_tau",
+            ),
+            requires_report_verify=True,
+            requires_ranking=True,
+        ),
+    )
+    return {spec.case_id: spec for spec in specs}
 
 
 @dataclass(frozen=True)
@@ -165,10 +279,10 @@ class PlatformReplayEvidence:
     python_version: str
     package_name: str
     package_version: str
-    git_commit_sha: str | None
+    git_commit_sha: str
     execution_environment: str
     ci_run_url: str | None
-    ci_job_url: str | None
+    ci_job_name: str | None
     hardware_executed: bool
     hardware_verified: bool
     real_credentials_used: bool
@@ -191,7 +305,7 @@ class PlatformReplayEvidence:
             "git_commit_sha": self.git_commit_sha,
             "execution_environment": self.execution_environment,
             "ci_run_url": self.ci_run_url,
-            "ci_job_url": self.ci_job_url,
+            "ci_job_name": self.ci_job_name,
             "hardware_executed": self.hardware_executed,
             "hardware_verified": self.hardware_verified,
             "real_credentials_used": self.real_credentials_used,
@@ -240,6 +354,7 @@ class CrossPlatformCaseComparison:
     recording_sha256_matched: bool
     recording_canonical_sha256: str
     auxiliary_recording_sha256_matched: bool
+    auxiliary_recording_canonical_sha256: str | None
     script_sha256_matched: bool
     script_sha256: str
     ranking_matched: bool
@@ -257,6 +372,7 @@ class CrossPlatformCaseComparison:
             "recording_sha256_matched": self.recording_sha256_matched,
             "recording_canonical_sha256": self.recording_canonical_sha256,
             "auxiliary_recording_sha256_matched": self.auxiliary_recording_sha256_matched,
+            "auxiliary_recording_canonical_sha256": self.auxiliary_recording_canonical_sha256,
             "script_sha256_matched": self.script_sha256_matched,
             "script_sha256": self.script_sha256,
             "ranking_matched": self.ranking_matched,
@@ -279,10 +395,15 @@ class CrossPlatformComparisonResult:
     windows_platform: str
     linux_python_version: str
     windows_python_version: str
+    linux_package_version: str
+    windows_package_version: str
+    git_commit_sha: str
     linux_execution_environment: str
     windows_execution_environment: str
     linux_ci_run_url: str | None
     windows_ci_run_url: str | None
+    linux_ci_job_name: str | None
+    windows_ci_job_name: str | None
     hardware_executed: bool
     hardware_verified: bool
     abs_tol: float
@@ -300,10 +421,15 @@ class CrossPlatformComparisonResult:
             "windows_platform": self.windows_platform,
             "linux_python_version": self.linux_python_version,
             "windows_python_version": self.windows_python_version,
+            "linux_package_version": self.linux_package_version,
+            "windows_package_version": self.windows_package_version,
+            "git_commit_sha": self.git_commit_sha,
             "linux_execution_environment": self.linux_execution_environment,
             "windows_execution_environment": self.windows_execution_environment,
             "linux_ci_run_url": self.linux_ci_run_url,
             "windows_ci_run_url": self.windows_ci_run_url,
+            "linux_ci_job_name": self.linux_ci_job_name,
+            "windows_ci_job_name": self.windows_ci_job_name,
             "hardware_executed": self.hardware_executed,
             "hardware_verified": self.hardware_verified,
             "abs_tol": self.abs_tol,
@@ -491,6 +617,7 @@ __all__ = [
     "CRITERION_SPECS",
     "DEFAULT_CROSS_PLATFORM_ABS_TOL",
     "DEFAULT_CROSS_PLATFORM_REL_TOL",
+    "EXPECTED_FIXED_CASE_IDS",
     "RELEASE_EVIDENCE_SCHEMA_VERSION",
     "REQUIRED_CRITERIA_IDS",
     "VALID_CI_SOFTWARE_STATUSES",
@@ -501,6 +628,7 @@ __all__ = [
     "CrossPlatformCaseComparison",
     "CrossPlatformComparisonResult",
     "FixedRecordingReplayRecord",
+    "FixedReplayCaseSpec",
     "InstallStartChecks",
     "MetricComparisonRow",
     "PlatformReplayEvidence",
@@ -509,6 +637,7 @@ __all__ = [
     "UpstreamBuildSummary",
     "canonical_json_sha256",
     "compare_cross_platform_replays",
+    "expected_fixed_replay_specs",
     "load_platform_replay_evidence",
     "load_release_evidence_bundle",
     "normalized_text_sha256",

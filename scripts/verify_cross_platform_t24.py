@@ -226,7 +226,7 @@ def _rmtree_with_retry(path: Path, *, timeout_s: float = 6.0) -> None:
         time.sleep(0.05)
 
 
-def _resolve_git_commit() -> str | None:
+def _resolve_git_commit() -> str:
     """读取当前仓库或 CI 注入的 Git 提交哈希（不暴露本地路径）。"""
     env_sha = os.environ.get("GITHUB_SHA", "").strip()
     if env_sha:
@@ -238,18 +238,23 @@ def _resolve_git_commit() -> str | None:
         check=False,
     )
     sha = proc.stdout.strip()
-    return sha if proc.returncode == 0 and sha else None
+    if proc.returncode != 0 or not sha:
+        raise RuntimeError("无法获取当前 Git 提交 SHA。")
+    return sha
 
 
 def _resolve_ci_metadata() -> tuple[str, str | None, str | None]:
-    """识别普通 GitHub Actions CI 或本地隔离运行环境及脱敏链接。"""
+    """识别普通 GitHub Actions CI 或本地隔离运行环境及脱敏来源信息。"""
     if os.environ.get("GITHUB_ACTIONS", "").lower() != "true":
         return ("local_isolated", None, None)
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
     run_url = f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else None
-    return ("ci_github_actions", run_url, None)
+    job_id = os.environ.get("GITHUB_JOB", "test-and-smoke").strip() or "test-and-smoke"
+    runner_os = os.environ.get("RUNNER_OS", platform.system()).strip() or platform.system()
+    job_name = f"{job_id} ({runner_os})"
+    return ("ci_github_actions", run_url, job_name)
 
 
 def _sanitized_platform_label() -> str:
@@ -628,7 +633,7 @@ def _execute_all_platform_cases(base: Path) -> tuple[dict[str, Any], list[dict[s
 
 def run_cross_platform_verification() -> dict[str, Any]:
     """在隔离临时工程执行本平台安装、启动与三组固定录制离线重放并返回脱敏证据。"""
-    exec_env, ci_run_url, ci_job_url = _resolve_ci_metadata()
+    exec_env, ci_run_url, ci_job_name = _resolve_ci_metadata()
     with tempfile.TemporaryDirectory(prefix="emberlab-t24-xplat-") as tmp_dir:
         install_checks, replays = _execute_all_platform_cases(Path(tmp_dir))
 
@@ -644,7 +649,7 @@ def run_cross_platform_verification() -> dict[str, Any]:
         "git_commit_sha": _resolve_git_commit(),
         "execution_environment": exec_env,
         "ci_run_url": ci_run_url,
-        "ci_job_url": ci_job_url,
+        "ci_job_name": ci_job_name,
         "hardware_executed": False,
         "hardware_verified": False,
         "real_credentials_used": False,

@@ -89,11 +89,25 @@ jobs:
       - name: Verify release evidence bundle and enforce hardware gate
         shell: bash
         run: |
-          uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --json
-          if uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --require-release-ready --json; then
-            echo "ERROR: release gate unexpectedly passed without real hardware verification" >&2
-            exit 1
-          fi
+          test -r artifacts/t24-v0.1-evidence-bundle.json
+          uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --json > artifacts/t24-cli-verify.json
+          set +e
+          uv run --locked emberlab verify-release artifacts/t24-v0.1-evidence-bundle.json --require-release-ready --json > artifacts/t24-cli-gate.json
+          gate_rc=$?
+          set -e
+          uv run --locked python -c '
+          import json, pathlib, sys
+          rc = int(sys.argv[1])
+          assert rc == 1, f"expected release gate exit code 1, got {rc}"
+          for name in ("artifacts/t24-cli-verify.json", "artifacts/t24-cli-gate.json"):
+              doc = json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
+              assert doc["software_verification_passed"] is True, doc
+              assert doc["cross_platform_passed"] is True, doc
+              assert doc["release_ready"] is False, doc
+              assert doc["all_criteria_passed"] is False, doc
+              assert doc["release_status"] == "release_blocked_unverified_hardware", doc
+              assert doc["issues"] == [], doc["issues"]
+          ' "$gate_rc"
 
       - name: Upload T24 cross-platform summary artifact
         uses: actions/upload-artifact@v4

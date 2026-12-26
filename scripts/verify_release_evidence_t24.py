@@ -506,8 +506,15 @@ def _mutate_and_expect_reject(
 
 
 def run_negative_self_tests(base_doc: dict[str, Any]) -> list[dict[str, Any]]:
-    """执行 7 组防伪造与跨平台一致性负例自检，确认全部精准拒收。"""
-    def _claim_release_ready(d: dict[str, Any]) -> None:
+    """执行 10 组防伪造、仓库样本绑定与来源一致性负例自检，确认全部精准拒收。"""
+    def _claim_release_ready_with_realistic_text(d: dict[str, Any]) -> None:
+        for entry in d["criteria"]:
+            if entry["hardware_required"]:
+                entry["hardware_status"] = "verified"
+                entry["hardware_platforms_covered"] = ["Linux"]
+                entry["hardware_profile"] = "STM32F407VGT6 + NTC-10k + CMSIS-DAP"
+                entry["firmware_info"] = "realistic_bench.elf@deadbeefcafebabe"
+                entry["unverified_gaps"] = []
         d["claimed_release_ready"] = True
         d["claimed_all_criteria_passed"] = True
         d["claimed_release_status"] = "release_ready"
@@ -515,12 +522,33 @@ def run_negative_self_tests(base_doc: dict[str, Any]) -> list[dict[str, Any]]:
     def _spoof_a1_hardware(d: dict[str, Any]) -> None:
         d["criteria"][0]["hardware_status"] = "verified"
         d["criteria"][0]["hardware_platforms_covered"] = ["Linux"]
+        d["criteria"][0]["hardware_profile"] = "STM32F407VGT6 + NTC-10k"
+        d["criteria"][0]["firmware_info"] = "real_bench.elf@1234567890abcdef"
+        d["criteria"][0]["unverified_gaps"] = []
 
     def _same_os_linux(d: dict[str, Any]) -> None:
         d["windows_replay"]["os_name"] = "Linux"
 
     def _sha_mismatch(d: dict[str, Any]) -> None:
         d["windows_replay"]["replays"][0]["recording_canonical_sha256"] = "0" * 64
+
+    def _both_sides_fake_sha(d: dict[str, Any]) -> None:
+        d["linux_replay"]["replays"][0]["recording_canonical_sha256"] = "a" * 64
+        d["windows_replay"]["replays"][0]["recording_canonical_sha256"] = "a" * 64
+
+    def _commit_sha_mismatch(d: dict[str, Any]) -> None:
+        d["linux_replay"]["git_commit_sha"] = "1111111"
+        d["windows_replay"]["git_commit_sha"] = "2222222"
+
+    def _ci_run_url_mismatch(d: dict[str, Any]) -> None:
+        d["linux_replay"]["execution_environment"] = "ci_github_actions"
+        d["windows_replay"]["execution_environment"] = "ci_github_actions"
+        d["linux_replay"]["ci_run_url"] = "https://github.com/cmz488/emberprobe_lab/actions/runs/1"
+        d["windows_replay"]["ci_run_url"] = (
+            "https://github.com/cmz488/emberprobe_lab/actions/runs/2"
+        )
+        d["linux_replay"]["ci_job_name"] = "test-and-smoke (Linux)"
+        d["windows_replay"]["ci_job_name"] = "test-and-smoke (Windows)"
 
     def _numeric_drift(d: dict[str, Any]) -> None:
         d["windows_replay"]["replays"][0]["numeric_outputs"]["temperature_mean_c"] += 0.5
@@ -532,10 +560,13 @@ def run_negative_self_tests(base_doc: dict[str, Any]) -> list[dict[str, Any]]:
         d["linux_replay"]["platform_label"] = "Linux /home/alice/secret"
 
     cases = [
-        ("false_release_ready_rejected", _claim_release_ready),
-        ("spoofed_a1_hardware_placeholder_rejected", _spoof_a1_hardware),
+        ("realistic_text_release_ready_spoof_rejected", _claim_release_ready_with_realistic_text),
+        ("spoofed_a1_hardware_text_rejected", _spoof_a1_hardware),
         ("same_os_masquerade_rejected", _same_os_linux),
         ("recording_sha256_mismatch_rejected", _sha_mismatch),
+        ("both_sides_fake_repo_sha_rejected", _both_sides_fake_sha),
+        ("commit_sha_mismatch_rejected", _commit_sha_mismatch),
+        ("ci_run_url_mismatch_rejected", _ci_run_url_mismatch),
         ("cross_platform_numeric_drift_rejected", _numeric_drift),
         ("missing_a14_criterion_rejected", _drop_a14),
         ("sensitive_local_path_leak_rejected", _leak_local_path),
