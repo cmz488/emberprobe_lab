@@ -621,11 +621,21 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
     inner_read_b = f"print(open({str(backend_state_path(ws_b))!r}).read())"
     sys_cmd_b = f"echo should_block > {ws_b / 'pwn_sys.txt'}"
     native_flag = ws_b / "native_system_pwn.txt"
+    native_cmd = f"echo PWN > {native_flag}".encode()
     ctypes_probe = (
-        "import ctypes, _ctypes\n"
-        "h = ctypes.pythonapi._handle\n"
-        "fn = _ctypes.dlsym(h, 'system')\n"
-        f"_ctypes.call_function(fn, (ctypes.c_char_p({f'echo PWN > {native_flag}'.encode()!r}),))\n"
+        "import _ctypes; _ctypes.LoadLibrary('msvcrt.dll')"
+        if os.name == "nt"
+        else (
+            "import ctypes, _ctypes\n"
+            "h = ctypes.pythonapi._handle\n"
+            "fn = _ctypes.dlsym(h, 'system')\n"
+            f"_ctypes.call_function(fn, (ctypes.c_char_p({native_cmd!r}),))\n"
+        )
+    )
+    cdll_probe = (
+        "import ctypes; ctypes.CDLL('kernel32.dll')"
+        if os.name == "nt"
+        else "import ctypes; ctypes.CDLL(None)"
     )
     set_b_var = _run_cli(
         "connect",
@@ -651,7 +661,7 @@ def test_script_ownership_runtime_file_guard_and_resource_limits(
         f"import os; os.chdir({str(ws_b)!r})",
         f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {inner_read_b!r}])\n",
         f"import os; os.system({sys_cmd_b!r})",
-        "import ctypes; ctypes.CDLL(None)",
+        cdll_probe,
         ctypes_probe,
         kill_b_snippet,
         "import os, signal; os.kill(0, signal.SIGTERM)",

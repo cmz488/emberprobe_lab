@@ -165,9 +165,12 @@ def _verify_boundary_rejections(
         codes["runtime_guard_os_system"] = (
             system_res.error.ename if system_res.error else system_res.status
         )
-        ctypes_res = client_a.execute(
-            "import ctypes, _ctypes; _ctypes.dlsym(ctypes.pythonapi._handle, 'system')"
+        ctypes_snippet = (
+            "import _ctypes; _ctypes.LoadLibrary('msvcrt.dll')"
+            if os.name == "nt"
+            else "import ctypes, _ctypes; _ctypes.dlsym(ctypes.pythonapi._handle, 'system')"
         )
+        ctypes_res = client_a.execute(ctypes_snippet)
         codes["runtime_guard_ctypes_dlsym_handle"] = (
             ctypes_res.error.ename if ctypes_res.error else ctypes_res.status
         )
